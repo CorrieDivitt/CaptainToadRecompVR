@@ -733,3 +733,75 @@ REPLACEMENTS['src/gfx/vulkan/draw.cpp'] += [
      '      if (ct_dump_vertex_uniforms && source)  // Captain Toad VR diagnostic (vertex kinds 0-16, pixel 32-48)\n'
      '        ct_dump_vertex_uniforms(sh->key, sh->pipelineId, uint32_t(i + 1) + (sh->vertex ? 0u : 32u), addr, '),
 ]
+
+# Captain Toad VR (runtime/ct_xr_host.cpp, CT_VR=1): the renderer's Vulkan instance and device are created
+# through the VR runtime (XR_KHR_vulkan_enable2) on the GPU the headset uses, then the VR session opens.
+# Weak calls: builds without that file, or with VR off, create them as before.
+_ct_xr_decls = (
+    '// Captain Toad VR host (CaptainToadRecomp runtime/ct_xr_host.cpp); weak: absent unless built\n'
+    '__attribute__((weak)) bool ct_xr_create_vk_instance(const VkInstanceCreateInfo*, PFN_vkGetInstanceProcAddr, VkInstance*, VkResult*);\n'
+    '__attribute__((weak)) VkPhysicalDevice ct_xr_vk_physical_device(VkInstance);\n'
+    '__attribute__((weak)) bool ct_xr_create_vk_device(VkPhysicalDevice, const VkDeviceCreateInfo*, PFN_vkGetInstanceProcAddr, VkDevice*, VkResult*);\n'
+    '__attribute__((weak)) void ct_xr_vk_ready(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t);\n')
+REPLACEMENTS['src/gfx/vulkan/backend.cpp'] += [
+    ('#include "pipeline_worker.h"\n', '#include "pipeline_worker.h"\n' + _ct_xr_decls),
+    ('  VkResult instanceResult = vkCreateInstance(&ci, nullptr, &R.instance);\n',
+     '  VkResult instanceResult = VK_SUCCESS;  // Captain Toad VR: through the VR runtime when it is on\n'
+     '  if (!(::ct_xr_create_vk_instance && ::ct_xr_create_vk_instance(&ci, vkGetInstanceProcAddr, &R.instance, &instanceResult)))\n'
+     '    instanceResult = vkCreateInstance(&ci, nullptr, &R.instance);\n'),
+    ('  const auto choice = choose_device(device_inventory, device_setting(), deviceEnv ? deviceEnv : "");\n',
+     '  auto choice = choose_device(device_inventory, device_setting(), deviceEnv ? deviceEnv : "");\n'
+     '  if (::ct_xr_vk_physical_device && !deviceEnv) {  // Captain Toad VR: the headset\'s GPU\n'
+     '    const VkPhysicalDevice headset = ::ct_xr_vk_physical_device(R.instance);\n'
+     '    for (size_t k = 0; headset && k < devices.size(); ++k)\n'
+     '      if (devices[k] == headset && device_inventory[k].usable()) { choice.index = int(k); choice.reason = "the VR headset\'s GPU"; choice.fallback.clear(); }\n'
+     '  }\n'),
+    ('  vk_check(vkCreateDevice(R.physicalDevice, &di, nullptr, &R.device),\n'
+     '           "create Vulkan device");\n',
+     '  {  // Captain Toad VR: through the VR runtime when it is on\n'
+     '    VkResult deviceResult = VK_SUCCESS;\n'
+     '    if (!(::ct_xr_create_vk_device && ::ct_xr_create_vk_device(R.physicalDevice, &di, vkGetInstanceProcAddr, &R.device, &deviceResult)))\n'
+     '      deviceResult = vkCreateDevice(R.physicalDevice, &di, nullptr, &R.device);\n'
+     '    vk_check(deviceResult, "create Vulkan device");\n'
+     '  }\n'),
+    ('  vkGetDeviceQueue(R.device, R.queueFamily, 0, &R.queue);\n',
+     '  vkGetDeviceQueue(R.device, R.queueFamily, 0, &R.queue);\n'
+     '  if (::ct_xr_vk_ready) ::ct_xr_vk_ready(R.instance, R.physicalDevice, R.device, R.queueFamily, 0);  // Captain Toad VR\n'),
+    # Captain Toad VR: the VR runtime uses the renderer's queue in its frame calls (ct_xr_host.cpp holds
+    # graphics_queue_mutex() there), so every use of that queue takes the same lock. Unlocked, the first
+    # headset test lost the device (2026-12-05).
+    ('return vkQueueSubmit(R.queue,1,&si,slot.fence);}',
+     'std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());return vkQueueSubmit(R.queue,1,&si,slot.fence);}'),
+    ('  return vkDeviceWaitIdle(R.device);\n',
+     '  std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n  return vkDeviceWaitIdle(R.device);\n'),
+    ('  vk_check(vkQueueWaitIdle(R.queue), "primary resize graphics idle");\n',
+     '  { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n'
+     '    vk_check(vkQueueWaitIdle(R.queue), "primary resize graphics idle"); }\n'),
+    ('  vk_check(vkQueueWaitIdle(R.queue), "primary surface recreation graphics idle");\n',
+     '  { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n'
+     '    vk_check(vkQueueWaitIdle(R.queue), "primary surface recreation graphics idle"); }\n'),
+    ('        vk_check(vkQueueWaitIdle(R.queue), "primary presentation semaphores idle");\n',
+     '        { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());\n'
+     '          vk_check(vkQueueWaitIdle(R.queue), "primary presentation semaphores idle"); }\n'),
+    ('[&] { return vkQueueWaitIdle(R.queue); }',
+     '[&] { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex()); return vkQueueWaitIdle(R.queue); }'),
+    # Captain Toad VR: closing the game ends the VR session first (the process ends with _Exit; left open,
+    # Virtual Desktop's runtime crashed in its own teardown, 2026-12-05)
+    ('__attribute__((weak)) void ct_xr_vk_ready(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t);\n',
+     '__attribute__((weak)) void ct_xr_vk_ready(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t);\n'
+     '__attribute__((weak)) void ct_xr_shutdown();\n'),
+    ('  screenshot::finish();  // the screenshots taken are written first\n',
+     '  screenshot::finish();  // the screenshots taken are written first\n'
+     '  if (::ct_xr_shutdown) ::ct_xr_shutdown();  // Captain Toad VR: end the VR session\n'),
+    # Captain Toad VR P4.5b: each eye's picture goes to the headset from the TV present (render thread)
+    ('__attribute__((weak)) void ct_xr_shutdown();\n',
+     '__attribute__((weak)) void ct_xr_shutdown();\n'
+     '__attribute__((weak)) void ct_xr_record();\n'
+     '__attribute__((weak)) void ct_xr_submitted();\n'),
+    ('  record_present_capture(s,index);\n',
+     '  record_present_capture(s,index);\n'
+     '  if (&s == &R.tv && ::ct_xr_record) ::ct_xr_record();  // Captain Toad VR: the eyes\' pictures\n'),
+    ('  finish_present_capture(s);\n',
+     '  finish_present_capture(s);\n'
+     '  if (&s == &R.tv && ::ct_xr_submitted) ::ct_xr_submitted();  // Captain Toad VR\n'),
+]

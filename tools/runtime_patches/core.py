@@ -71,6 +71,24 @@ REPLACEMENTS['../CMakeLists.txt'] = [
      '# Captain Toad runtime services the reference runtime lacks (CaptainToadRecomp tools/patch_runtime.py)\n'
      'set(CT_EXTRA_SOURCES "" CACHE STRING "Captain Toad runtime sources added to the game executable")\n'
      'target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n'),
+    # Captain Toad VR (runtime/ct_xr_host.cpp): the OpenXR loader, linked statically on Windows, built from the
+    # same pinned OpenXR-SDK release the reference fetches for its Quest host (cmake/OpenXR.cmake)
+    ('target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n',
+     'target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n'
+     'if(WIN32 AND NOT ANDROID)\n'
+     '  include(FetchContent)\n'
+     '  set(BUILD_TESTS OFF CACHE BOOL "" FORCE)\n'
+     '  set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)\n'
+     '  set(BUILD_CONFORMANCE_TESTS OFF CACHE BOOL "" FORCE)\n'
+     '  set(BUILD_SDK_TESTS OFF CACHE BOOL "" FORCE)\n'
+     '  set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)\n'
+     '  FetchContent_Declare(ct_openxr_sdk\n'
+     '    URL https://github.com/KhronosGroup/OpenXR-SDK/archive/refs/tags/release-1.1.63.tar.gz\n'
+     '    URL_HASH SHA256=5b8dac0608f49498fe8e95f562fe6bcf0bc781e561f137348a8c251d06a88b6f)\n'
+     '  FetchContent_MakeAvailable(ct_openxr_sdk)\n'
+     '  target_link_libraries(wwhd PRIVATE openxr_loader)\n'
+     '  target_compile_definitions(wwhd PRIVATE CT_OPENXR=1)\n'
+     'endif()\n'),
 ]
 # Dynamic resolution starts on (down to 0.75 of the internal resolution), so a scene the GPU can't
 # draw in time costs resolution instead of frame rate. The saved setting and WWHD_DYNRES_MIN still win.
