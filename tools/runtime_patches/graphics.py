@@ -648,3 +648,27 @@ REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'] = REPLACEMENTS.get('src/gfx/vulkan/s
      _ct_drc_shape[0] + '    for (uint32_t w = 854, h = 480; w >= 32; w >>= 1, h >>= 1)\n'
      '        if ((width == w || width == w + 1) && height == h) return false;\n' + _ct_drc_shape[1]),
 ]
+
+# Captain Toad VR diagnostic (runtime/ct_uniform_dump.cpp): with CT_DUMP_UNIFORMS set, F9 captures the
+# vertex-shader uniform data of every draw for a moment, to find how the game hands its camera to the
+# GPU. Called through a weak declaration: builds without that file are unchanged.
+_ct_dump_args = ('r[REGADDR::PA_CL_VPORT_XSCALE], r[REGADDR::PA_CL_VPORT_YSCALE]')
+REPLACEMENTS['src/gfx/vulkan/draw.cpp'] = [
+    ('#include "uniform_snapshot.h"\n',
+     '#include "uniform_snapshot.h"\n'
+     '// Captain Toad VR diagnostic (CaptainToadRecomp runtime/ct_uniform_dump.cpp); weak: absent unless built\n'
+     '__attribute__((weak)) void ct_dump_vertex_uniforms(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t,\n'
+     '                                                   const void*, size_t, const std::string&);\n'),
+    ('    vk::pack_uniforms_into(r, *sh, supportUniforms, sx, sy, eyeOffset, stereo::frame.convergence,\n'
+     '                           replayOut ? &supportRows : nullptr);\n',
+     '    vk::pack_uniforms_into(r, *sh, supportUniforms, sx, sy, eyeOffset, stereo::frame.convergence,\n'
+     '                           replayOut ? &supportRows : nullptr);\n'
+     '    if (ct_dump_vertex_uniforms && sh->vertex)  // Captain Toad VR diagnostic\n'
+     '      ct_dump_vertex_uniforms(sh->key, sh->pipelineId, 0, 0, ' + _ct_dump_args + ',\n'
+     '                              supportUniforms.data(), supportUniforms.size(), sh->source_text());\n'),
+    ('      const unsigned char* source = submitted ? submitted : static_cast<const unsigned char*>(addr ? mem::ptr(addr) : nullptr);\n',
+     '      const unsigned char* source = submitted ? submitted : static_cast<const unsigned char*>(addr ? mem::ptr(addr) : nullptr);\n'
+     '      if (ct_dump_vertex_uniforms && sh->vertex && source)  // Captain Toad VR diagnostic\n'
+     '        ct_dump_vertex_uniforms(sh->key, sh->pipelineId, uint32_t(i + 1), addr, ' + _ct_dump_args + ',\n'
+     '                                source, size, sh->source_text());\n'),
+]
