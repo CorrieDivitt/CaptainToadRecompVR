@@ -672,3 +672,64 @@ REPLACEMENTS['src/gfx/vulkan/draw.cpp'] = [
      '        ct_dump_vertex_uniforms(sh->key, sh->pipelineId, uint32_t(i + 1), addr, ' + _ct_dump_args + ',\n'
      '                                source, size, sh->source_text());\n'),
 ]
+
+# Captain Toad camera stereo (runtime/ct_stereo.cpp): CT uploads ViewProj + View, never the bare perspective
+# matrix the reference's stereo detector looks for, so the camera is found and every camera-derived matrix
+# is re-targeted per eye there. Called through weak declarations: builds without that file are unchanged;
+# CT_STEREO=0 hands stereo back to the reference's detector.
+_ct_stereo_decls = (
+    '// Captain Toad camera stereo (CaptainToadRecomp runtime/ct_stereo.cpp); weak: absent unless built\n'
+    '__attribute__((weak)) bool ct_stereo_active();\n'
+    '__attribute__((weak)) bool ct_stereo_apply(unsigned char*, size_t, float, float);\n'
+    '__attribute__((weak)) bool ct_stereo_block_has_camera(const unsigned char*, size_t);\n'
+    '__attribute__((weak)) void ct_stereo_note_draw(uint32_t, uint32_t, int, unsigned, int, float);\n')
+_ct_stereo_on = '(::ct_stereo_active && ::ct_stereo_active())'
+REPLACEMENTS['src/gfx/vulkan/shaders.cpp'] = [
+    ('#include "../stereo.h"\n', '#include "../stereo.h"\n' + _ct_stereo_decls),
+    ('        if (!shader.vertex || eyeOffset == 0 || available < 64) return;\n',
+     '        if (!shader.vertex || eyeOffset == 0 || available < 64 || ' + _ct_stereo_on + ') return;\n'),
+    ('        if (shader.vertex && eyeOffset != 0)\n'
+     '            stereo::project_uniform_block(data.data()+offsets.offset_uniformRegister,\n',
+     '        if (shader.vertex && eyeOffset != 0 && !' + _ct_stereo_on + ')\n'
+     '            stereo::project_uniform_block(data.data()+offsets.offset_uniformRegister,\n'),
+    ('    put(offsets.offset_alphaTestRef, bitsf(regs[Latte::REGADDR::SX_ALPHA_REF]));\n',
+     '    // Captain Toad camera stereo: find the course camera, re-target camera-derived matrices to the eye\n'
+     '    if (shader.vertex && ' + _ct_stereo_on + ' &&\n'
+     '        ::ct_stereo_apply(data.data(), data.size(), eyeOffset, convergence) && eyeRows)\n'
+     '        eyeRows->overflow = true;  // whole-row changes: the other eye packs again instead of replaying\n'
+     '    put(offsets.offset_alphaTestRef, bitsf(regs[Latte::REGADDR::SX_ALPHA_REF]));\n'),
+]
+REPLACEMENTS['src/gfx/vulkan/draw.cpp'] += [
+    ('                                                   const void*, size_t, const std::string&);\n',
+     '                                                   const void*, size_t, const std::string&);\n' + _ct_stereo_decls),
+    ('          stereo::has_camera_projection(source, size)) {\n',
+     '          (' + _ct_stereo_on + ' ? ::ct_stereo_block_has_camera(source, size)\n'
+     '                                : stereo::has_camera_projection(source, size))) {\n'),
+    ('        stereo::project_uniform_block(eyeBlock.data(),size,eyeOffset,stereo::frame.convergence,nullptr,\n'
+     '                                      replayOut ? &blockRows : nullptr);\n',
+     '        if (' + _ct_stereo_on + ') {  // Captain Toad camera stereo\n'
+     '          ::ct_stereo_apply(eyeBlock.data(),size,eyeOffset,stereo::frame.convergence);\n'
+     '          blockRows.overflow = true;  // whole-row changes: the other eye packs again instead of replaying\n'
+     '        } else\n'
+     '        stereo::project_uniform_block(eyeBlock.data(),size,eyeOffset,stereo::frame.convergence,nullptr,\n'
+     '                                      replayOut ? &blockRows : nullptr);\n'),
+    ('      ? (stereoEye ? 1.0f : -1.0f)*stereo::frame.depth*stereo::eyeDistanceAtUnitDepth : 0.0f;\n',
+     '      ? (stereoEye ? 1.0f : -1.0f)*stereo::frame.depth*stereo::eyeDistanceAtUnitDepth : 0.0f;\n'
+     '  if (::ct_stereo_note_draw)  // Captain Toad camera stereo diagnostics\n'
+     '    ::ct_stereo_note_draw(targets.target->width, targets.target->height, stereo::frame.mode,\n'
+     '                          stereo::layoutDrawDepth, stereoEye, cameraEye);\n'),
+    # Eye 1 replays eye 0's stage only by patching EyeRows; Captain Toad's whole-row changes mark the rows
+    # overflowed with none recorded, which this check let through: eye 1 then drew with eye 0's matrices
+    ('    if (!replayable || binding < 0 || !rows.count) return;\n',
+     '    if (!replayable || binding < 0 || (!rows.count && !rows.overflow)) return;\n'),
+    # The uniform dump also records pixel shaders (kinds 32-48: 32 = packed support uniforms, 33-48 = blocks),
+    # to find the pass that draws the stereo glow (a pixel shader rebuilding positions with the centre camera)
+    ('    if (ct_dump_vertex_uniforms && sh->vertex)  // Captain Toad VR diagnostic\n'
+     '      ct_dump_vertex_uniforms(sh->key, sh->pipelineId, 0, 0, ',
+     '    if (ct_dump_vertex_uniforms)  // Captain Toad VR diagnostic (vertex kinds 0-16, pixel 32-48)\n'
+     '      ct_dump_vertex_uniforms(sh->key, sh->pipelineId, sh->vertex ? 0u : 32u, 0, '),
+    ('      if (ct_dump_vertex_uniforms && sh->vertex && source)  // Captain Toad VR diagnostic\n'
+     '        ct_dump_vertex_uniforms(sh->key, sh->pipelineId, uint32_t(i + 1), addr, ',
+     '      if (ct_dump_vertex_uniforms && source)  // Captain Toad VR diagnostic (vertex kinds 0-16, pixel 32-48)\n'
+     '        ct_dump_vertex_uniforms(sh->key, sh->pipelineId, uint32_t(i + 1) + (sh->vertex ? 0u : 32u), addr, '),
+]
