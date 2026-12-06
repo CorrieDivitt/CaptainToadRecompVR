@@ -142,6 +142,7 @@ static void ct_write_lens(const char* when) {
 //   3. CT_VR_SLOT1=1: in that second run drawView is given view 1, with view 0's entry standing in for
 //      view 1's in the view table (the way Nintendo's Switch VR mode draws the right eye in slot 1).
 extern "C" __attribute__((weak)) void f_02290ABC_orig(Cpu* c);
+extern "C" __attribute__((weak)) void f_02297CCC_orig(Cpu* c);  // the stage sequence's TV draw (build 2b)
 extern "C" __attribute__((weak)) void f_02290CD0_orig(Cpu* c);
 extern "C" __attribute__((weak)) void f_023CEDBC_orig(Cpu* c);
 // draws the game has issued so far (gx2_core.cpp, tools/runtime_patches/graphics.py); weak: absent in an unpatched runtime
@@ -319,7 +320,7 @@ void ct_planb_frame() {
     const Pb2 s2 = g_pb2;
     g_pb2 = Pb2{};
     if (s2.frames)
-        LOG("[ct planb] build 2, 3 s: %u frames drawn once per eye; left %.2f ms and %.0f draws, right %.2f ms and %.0f draws a frame; "
+        LOG("[ct planb] build 2b, 3 s: %u frames drawn once per eye; left %.2f ms and %.0f draws, right %.2f ms and %.0f draws a frame; "
             "counters moved in drawMain calls / in drawView calls (of %u / %u): %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u",
             s2.frames, s2.ms[0] / s2.frames, double(s2.draws[0]) / s2.frames, s2.ms[1] / s2.frames, double(s2.draws[1]) / s2.frames,
             2 * s2.frames, s2.viewCalls, kPbCounters[0], s2.inMain[0], s2.inView[0], kPbCounters[1], s2.inMain[1], s2.inView[1],
@@ -349,13 +350,27 @@ void pb_note_camera(uint32_t camera, uint32_t out) {
 }
 bool pb_planb_on() {
     static const bool on = [] { const char* e = std::getenv("CT_VR_PLANB"); return !(e && e[0] == '0'); }();
-    return on && ct_gx2_planb && ct_xr_eye_views && f_0235AB0C && f_023CEDBC_orig && f_02290ABC_orig;
+    return on && ct_gx2_planb && ct_xr_eye_views && f_0235AB0C && f_023CEDBC_orig && f_02290ABC_orig && f_02297CCC_orig;
 }
-// Plan B frame: drawMain once with the game camera at the left eye, the picture copied out, then once
-// with it at the right eye and the scene drawn in view slot 1 (hook_023CEDBC), then the camera put back.
-// False: not in the headset or no driven View for this camera; the caller draws as before.
-bool pb_planb_frame(Cpu* c) {
-    if (!pb_planb_on()) return false;
+// Plan B frame (build 2b): the stage sequence's TV draw (0x02297CCC: the scene's drawMain, then the
+// sequence's own 2D lists and screen cover) runs once with the game camera at the left eye, the picture
+// is copied out, and once more with it at the right eye and the scene in view slot 1 (hook_023CEDBC);
+// then the camera is put back. g_pb_outer: 0 not in the sequence's draw; 1 in its first run; 2 that run
+// became the left eye's (pb_planb_begin, from the scene's drawMain); 3 the second run, the right eye's.
+int g_pb_outer = 0;
+struct PbEyes {
+    uint32_t at = 0;
+    float head[12]{}, eye[2][12]{};
+} g_pb_eyes;
+void pb_put_view(const float* v) {
+    for (int i = 0; i < 12; ++i) st32(g_pb_eyes.at + 4 * i, f32_as_u32(v[i]));
+}
+int pb_sync_level() {  // CT_VR_PLANB_SYNC: 0 none, 1 until the renderer has taken the left eye's draws, 2 (default) until the GPU has drawn them
+    static const int level = [] { const char* e = std::getenv("CT_VR_PLANB_SYNC"); return e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 2; }();
+    return level;
+}
+// In the scene's drawMain, first run: the left eye, if the headset drives this scene's camera.
+bool pb_planb_begin(Cpu* c) {
     const uint32_t scene = c->r[3];
     c->r[3] = scene + 0xC;
     f_0235AB0C(c);
@@ -371,46 +386,40 @@ bool pb_planb_frame(Cpu* c) {
     for (const PbCam& k : g_pb_cams)
         if (k.camera == camera) at = k.out;
     if (!pb_guest(camera) || !pb_guest(at)) return false;
-    float head[12], eye[2][12];
-    for (int i = 0; i < 12; ++i) head[i] = u32_as_f32(ld32(at + 4 * i));
-    if (!ct_xr_eye_views(head, eye[0], eye[1])) return false;
-    static const bool sync = [] { const char* e = std::getenv("CT_VR_PLANB_SYNC"); return !(e && e[0] == '0'); }();
+    PbEyes& y = g_pb_eyes;
+    for (int i = 0; i < 12; ++i) y.head[i] = u32_as_f32(ld32(at + 4 * i));
+    if (!ct_xr_eye_views(y.head, y.eye[0], y.eye[1])) return false;
+    y.at = at;
     static bool told = false;
     const uint32_t tv = ct_gx2_tv_color_buffer ? ct_gx2_tv_color_buffer() : 0;
     if (!told && tv) {
         told = true;
-        LOG("[ct planb] build 2: the game draws each eye itself. Scene %08X, camera %08X (View at %08X), left eye %.1f %.1f %.1f, "
+        LOG("[ct planb] build 2b: the game draws each eye itself. Scene %08X, camera %08X (View at %08X), left eye %.1f %.1f %.1f, "
             "right eye %.1f %.1f %.1f (View's place column); the left picture is copied from the buffer of the game's last TV scan copy "
-            "(image %08X); waiting for the renderer between the eyes: %s",
-            scene, camera, at, eye[0][3], eye[0][7], eye[0][11], eye[1][3], eye[1][7], eye[1][11], tv, sync ? "on" : "off (CT_VR_PLANB_SYNC=0)");
+            "(image %08X); between the eyes the game waits: %s",
+            scene, camera, at, y.eye[0][3], y.eye[0][7], y.eye[0][11], y.eye[1][3], y.eye[1][7], y.eye[1][11], tv,
+            pb_sync_level() == 2 ? "until the GPU has drawn the left eye" : pb_sync_level() == 1 ? "until the renderer has taken the left eye's draws (CT_VR_PLANB_SYNC=1)" : "not at all (CT_VR_PLANB_SYNC=0)");
     }
-    const auto put = [at](const float* v) {
-        for (int i = 0; i < 12; ++i) st32(at + 4 * i, f32_as_u32(v[i]));
-    };
     g_pb_planb = true;
-    ++g_pb_depth;
-    for (int e = 0; e < 2; ++e) {
-        ct_gx2_planb(0x101 + e, 0);
-        put(eye[e]);
-        uint32_t was[6];
-        for (int i = 0; i < 6; ++i) was[i] = ld32(kPbCounters[i]);
-        const auto t0 = PbClock::now();
-        const unsigned long long d0 = pb_draws();
-        c->r[3] = scene;
-        g_pb_second = e == 1;
-        f_02290ABC_orig(c);
-        g_pb_second = false;
-        g_pb2.ms[e] += pb_ms(t0);
-        g_pb2.draws[e] += pb_draws() - d0;
-        for (int i = 0; i < 6; ++i)
-            if (ld32(kPbCounters[i]) != was[i]) ++g_pb2.inMain[i];
-        if (e == 0) ct_gx2_planb(0x103, sync ? 1 : 0);
-    }
-    put(head);
-    --g_pb_depth;
-    g_pb_planb = false;
-    ++g_pb2.frames;
+    ct_gx2_planb(0x101, 0);
+    pb_put_view(y.eye[0]);
     return true;
+}
+// The scene's drawMain for one eye, timed.
+void pb_planb_scene(Cpu* c, int e) {
+    uint32_t was[6];
+    for (int i = 0; i < 6; ++i) was[i] = ld32(kPbCounters[i]);
+    const auto t0 = PbClock::now();
+    const unsigned long long d0 = pb_draws();
+    g_pb_second = e == 1;
+    ++g_pb_depth;
+    f_02290ABC_orig(c);
+    --g_pb_depth;
+    g_pb_second = false;
+    g_pb2.ms[e] += pb_ms(t0);
+    g_pb2.draws[e] += pb_draws() - d0;
+    for (int i = 0; i < 6; ++i)
+        if (ld32(kPbCounters[i]) != was[i]) ++g_pb2.inMain[i];
 }
 
 // From the camera hook: where the look-at camera's View is worked out.
@@ -478,7 +487,12 @@ extern "C" void hook_02290CD0(Cpu* c) {
 }
 
 extern "C" void hook_02290ABC(Cpu* c) {
-    if (pb_planb_frame(c)) return;  // build 2: in the headset, once for each eye
+    // build 2b: inside the sequence's draw in the headset, this is one eye's picture
+    if (g_pb_outer == 1 && pb_planb_begin(c)) g_pb_outer = 2;
+    if (g_pb_outer == 2 || g_pb_outer == 3) {
+        pb_planb_scene(c, g_pb_outer == 3 ? 1 : 0);
+        return;
+    }
     const uint32_t scene = c->r[3];
     const bool twice = g_pb_double;
     const bool census = twice && g_pb_census;
@@ -534,6 +548,28 @@ extern "C" void hook_02290ABC(Cpu* c) {
                 firstDraws, secondMs, secondDraws);
     }
     --g_pb_depth;
+}
+
+// EUR v16 0x02297CCC (r3 the stage sequence): the TV picture: the current scene's drawMain, the screen
+// capture, then the sequence's own 2D lists (0x02297C48) and screen cover (0x0241F718: wipes, the vignette
+// a course opens with). Headset test of build 2 (2026-12-05): with only the scene's drawMain run for each
+// eye, that vignette was in the right eye's picture alone. So the whole of this runs once for each eye.
+extern "C" void hook_02297CCC(Cpu* c) {
+    const uint32_t sequence = c->r[3];
+    g_pb_outer = pb_planb_on() ? 1 : 0;
+    f_02297CCC_orig(c);
+    if (g_pb_outer == 2) {
+        ct_gx2_planb(0x103, unsigned(pb_sync_level()));
+        ct_gx2_planb(0x102, 0);
+        pb_put_view(g_pb_eyes.eye[1]);
+        g_pb_outer = 3;
+        c->r[3] = sequence;
+        f_02297CCC_orig(c);
+        pb_put_view(g_pb_eyes.head);
+        g_pb_planb = false;
+        ++g_pb2.frames;
+    }
+    g_pb_outer = 0;
 }
 
 extern "C" void hook_02420F10(Cpu* c) {

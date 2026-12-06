@@ -97,6 +97,7 @@ REPLACEMENTS['src/gx2/gx2_core.cpp'] += [
      '    emit(OP_STREAMOUT_UPDATE, {0u, (uint32)what, (uint32)arg});\n'
      '    if (what == 0x103 && arg) {\n'
      '        BlockingScope b;\n'
+     '        if (arg >= 2) emit_host(OP_DRAW_DONE, {1});  // ... and until the GPU has drawn it\n'
      '        render_sync(kSyncCopySurface);\n'
      '    }\n'
      '}\n'
