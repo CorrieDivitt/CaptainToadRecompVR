@@ -687,6 +687,17 @@ bool pixel_rules_on() {
 // The renderer gives a pixel stage no eye (offset 0) and lets the second eye reuse the first eye's numbers
 // (draw.cpp; session 4c's first build therefore never reached ct_stereo_apply_pixel: its counter stayed 0
 // in headset test 25). For the shaders of the table it asks here and then passes the eye on.
+// Plan B (ct_vr.h): while the game draws an eye's picture itself, every draw is that eye's, whichever
+// eye the renderer draws it as. The cameras of those draws are in the host's list as frames whose two
+// eyes are both that eye (as in the F6 comparison capture), so their matrices only get the eye's lens;
+// a matrix still made with the head's View gets that eye's offset, as before plan B.
+static std::atomic<int> g_planbEye{-1};
+void ct_stereo_planb_eye(int eye) { g_planbEye.store(eye, std::memory_order_relaxed); }
+static float planb_side(float eyeOffset) {
+    const int e = g_planbEye.load(std::memory_order_relaxed);
+    return e < 0 || eyeOffset == 0 ? eyeOffset : e ? std::fabs(eyeOffset) : -std::fabs(eyeOffset);
+}
+
 bool ct_stereo_pixel_eye(unsigned long long key) {
     if (!pixel_rules_on()) return false;
     for (const PixelRule& r : kPixelRules)
@@ -694,6 +705,7 @@ bool ct_stereo_pixel_eye(unsigned long long key) {
     return false;
 }
 bool ct_stereo_apply_pixel(unsigned long long key, unsigned char* bytes, size_t size, float eyeOffset) {
+    eyeOffset = planb_side(eyeOffset);
     const PixelRule* rule = nullptr;
     for (const PixelRule& r : kPixelRules)
         if (r.key == key && r.size == size) rule = &r;
@@ -749,6 +761,7 @@ bool ct_stereo_block_has_camera(const unsigned char* bytes, size_t size) {
 // camera-derived matrix to the eye. Returns true when bytes changed.
 bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /*convergence*/) {
     if (!bytes || size < 16) return false;
+    eyeOffset = planb_side(eyeOffset);
     const size_t n = size / 4;
     if (size >= 64) {
         // floats on a 4-byte boundary are copied to stay safe with any alignment of the buffer

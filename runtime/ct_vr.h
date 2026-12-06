@@ -60,3 +60,12 @@ void ct_stereo_set_eyes(const CtVrFrame* frame);
 // Camera matrices re-targeted to a tracked eye since the last call (0: the frame had no course camera,
 // so its picture is flat and belongs on a screen, not around the player).
 unsigned ct_stereo_take_tracked();
+
+// Plan B (session 5): the game draws its scene once for each eye. Render thread, in the order of the
+// game's draws: the eye whose draws follow (0 left, 1 right), -1 for none (the eye is then the one the
+// renderer names, as before). ct_stereo.cpp re-targets with that eye's matrices whatever eye the
+// renderer asks for.
+void ct_stereo_planb_eye(int eye);
+// Game thread: the View of each eye for the camera whose driven View is head12 (made by
+// ct_xr_drive_camera in this game frame). False: none (no headset, not driven, another frame).
+bool ct_xr_eye_views(const float* head12, float* left12, float* right12);

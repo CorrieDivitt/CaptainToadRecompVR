@@ -65,6 +65,45 @@ REPLACEMENTS['src/gx2/gx2_core.cpp'] += [
     ('HLE(gx2, GX2DrawIndexedEx) { mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW_INDEXED, {',
      'HLE(gx2, GX2DrawIndexedEx) { ++g_ct_draws_issued; mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW_INDEXED, {'),
 ]
+# Plan B, build 2 (runtime/ct_frame.cpp pb_planb_frame): the game draws its scene once for each eye. Markers
+# travel in the game's command stream as OP_STREAMOUT_UPDATE with a mode from 0x100 up (the stream-out
+# handler only knows 0, 2 and 3), so recorded display lists keep their numbers.
+REPLACEMENTS['src/gx2/gx2_core.cpp'] += [
+    ("// Stream-out draws advance each buffer's write offset by the bytes their vertices emit, bounded by\n",
+     "void ct_planb_render(unsigned what, unsigned arg) __attribute__((weak));  // Captain Toad plan B (gfx/vulkan/stereo.cpp)\n"
+     "// Stream-out draws advance each buffer's write offset by the bytes their vertices emit, bounded by\n"),
+    ('static void execute_op(Op op, const uint32* p, uint32 n) {\n',
+     'static void execute_op(Op op, const uint32* p, uint32 n) {\n'
+     '    if (op == OP_STREAMOUT_UPDATE && n >= 3 && p[1] >= 0x100) {  // Captain Toad plan B markers\n'
+     '        if (ct_planb_render) ct_planb_render(p[1], p[2]);\n'
+     '        return;\n'
+     '    }\n'),
+    ('HLE(gx2, GX2CopyColorBufferToScanBuffer) {\n    std::vector<uint32> p;\n',
+     '// Captain Toad plan B (CaptainToadRecomp runtime/ct_frame.cpp), the game thread, in the order of its draws:\n'
+     '// 0x101 / 0x102: the draws of the left / right eye follow. 0x103: the left picture is finished: the TV\n'
+     '// colour buffer (the one the game last copied to the TV scan buffer) is copied out as the game would at\n'
+     '// the end of a frame, then the marker turns later TV scan copies to the right eye; arg 1: wait until the\n'
+     '// renderer has taken everything issued so far, so nothing of the left picture reads what the game\n'
+     '// writes for the right one.\n'
+     'static uint32 g_ct_tv_color_buffer = 0;\n'
+     'extern "C" unsigned ct_gx2_tv_color_buffer() { return g_ct_tv_color_buffer; }\n'
+     'extern "C" void ct_gx2_planb(unsigned what, unsigned arg) {\n'
+     '    if (what == 0x103 && g_ct_tv_color_buffer) {\n'
+     '        std::vector<uint32> p;\n'
+     '        put_struct(p, g_ct_tv_color_buffer, kColorBufferWords);\n'
+     '        p.push_back(1);\n'
+     '        emit(OP_COPY_TO_SCAN, p.data(), (uint32)p.size());\n'
+     '    }\n'
+     '    emit(OP_STREAMOUT_UPDATE, {0u, (uint32)what, (uint32)arg});\n'
+     '    if (what == 0x103 && arg) {\n'
+     '        BlockingScope b;\n'
+     '        render_sync(kSyncCopySurface);\n'
+     '    }\n'
+     '}\n'
+     'HLE(gx2, GX2CopyColorBufferToScanBuffer) {\n'
+     '    if (arg(c, 1) == 1) g_ct_tv_color_buffer = arg(c, 0);\n'
+     '    std::vector<uint32> p;\n'),
+]
 REPLACEMENTS['src/gx2/gx2_resources.cpp'] = [
     ('        set_regs(mmSQ_VTX_SEMANTIC_0, tmp.at(mmSQ_VTX_SEMANTIC_0), nsem);\n    }\n}\n',
      '        set_regs(mmSQ_VTX_SEMANTIC_0, tmp.at(mmSQ_VTX_SEMANTIC_0), nsem);\n    }\n'
@@ -870,4 +909,63 @@ REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'] += [
 REPLACEMENTS['src/screenshot.cpp'] = REPLACEMENTS.get('src/screenshot.cpp', []) + [
     ('constexpr size_t kMaxQueued = 6;  // pictures waiting to be encoded',
      'constexpr size_t kMaxQueued = 240;  // (Captain Toad VR: a burst of frames) pictures waiting to be encoded'),
+]
+
+# ... and the renderer's side: in a plan B frame every draw, clear and copy is done once, in the one set of
+# surfaces (the game itself draws the second eye, as it draws its GamePad view), the left picture goes to
+# the TV scan image and the frame's last TV scan copy to the right eye's.
+REPLACEMENTS['src/gfx/vulkan/stereo.h'] = REPLACEMENTS.get('src/gfx/vulkan/stereo.h', []) + [
+    ('extern int stereoEye;\n',
+     'extern int stereoEye;\n'
+     '// Captain Toad plan B: the game draws each eye itself in this frame; TV scan copies fill the right eye\'s image\n'
+     'extern bool ct_planb_frame, ct_planb_right;\n'),
+    ('    if (stereo::frame.mode == stereo::Off && !force) {\n',
+     '    if ((stereo::frame.mode == stereo::Off || ct_planb_frame) && !force) {\n'),
+]
+REPLACEMENTS['src/gfx/vulkan/stereo.cpp'] += [
+    ('namespace gfxvk {\nint stereoEye = 0;\nScreen stereoRight;\n',
+     '// Captain Toad plan B (runtime/ct_frame.cpp, gx2_core.cpp ct_gx2_planb); weak: absent unless built\n'
+     '__attribute__((weak)) void ct_stereo_planb_eye(int eye);  // runtime/ct_stereo.cpp\n'
+     'void log_msg(const char* fmt, ...);  // runtime.h\n'
+     'namespace gfxvk { void ct_planb_command(unsigned what, unsigned arg); }\n'
+     'namespace gx2 { void ct_planb_render(unsigned what, unsigned arg) { gfxvk::ct_planb_command(what, arg); } }\n'
+     'namespace gfxvk {\nint stereoEye = 0;\nScreen stereoRight;\n'
+     'bool ct_planb_frame = false, ct_planb_right = false;\n'
+     'static bool ct_planb_seen = false;\n'
+     '// Render thread, in the order of the game\'s commands.\n'
+     'void ct_planb_command(unsigned what, unsigned arg) {\n'
+     '    (void)arg;\n'
+     '    if (what == 0x101 || what == 0x102) {\n'
+     '        if (!ct_planb_frame) {\n'
+     '            stereo_flush();  // eye 1\'s held commands of the frame so far\n'
+     '            stereo_select_eye(0);\n'
+     '            ::log_msg("[ct planb] renderer: the game draws each eye itself from here on (one set of surfaces, no second-eye replay)");\n'
+     '        }\n'
+     '        ct_planb_frame = ct_planb_seen = true;\n'
+     '        if (::ct_stereo_planb_eye) ::ct_stereo_planb_eye(what == 0x102 ? 1 : 0);\n'
+     '    } else if (what == 0x103) {\n'
+     '        ct_planb_right = true;\n'
+     '    }\n'
+     '}\n'
+     '// Frame boundary: a frame without such draws (a menu) is drawn as before.\n'
+     'static void ct_planb_latch() {\n'
+     '    if (!ct_planb_seen && ct_planb_frame) {\n'
+     '        ct_planb_frame = false;\n'
+     '        ::log_msg("[ct planb] renderer: a frame without per-eye draws, back to the second-eye replay");\n'
+     '    }\n'
+     '    ct_planb_seen = ct_planb_right = false;\n'
+     '    if (::ct_stereo_planb_eye) ::ct_stereo_planb_eye(-1);\n'
+     '}\n'),
+    ('    stereo_flush();\n    const bool wasOff=stereo::frame.mode==stereo::Off;\n',
+     '    stereo_flush();\n    ct_planb_latch();\n    const bool wasOff=stereo::frame.mode==stereo::Off;\n'),
+]
+REPLACEMENTS['src/gfx/vulkan/draw.cpp'] += [
+    ('  if(stereo::frame.mode==stereo::Off) {\n    stereo_select_eye(0);\n    draw(r,prim,count,',
+     '  if(stereo::frame.mode==stereo::Off || ct_planb_frame) {  // Captain Toad plan B: the game draws the other eye itself\n'
+     '    stereo_select_eye(0);\n    draw(r,prim,count,'),
+]
+REPLACEMENTS['src/gfx/vulkan/backend.cpp'] += [
+    ('  Screen &s = stereoEye ? stereoRight : (target == 4 ? R.drc : R.tv);\n',
+     '  // Captain Toad plan B: after the left picture was copied out, the TV picture is the right eye\'s\n'
+     '  Screen &s = (stereoEye || (ct_planb_frame && ct_planb_right && target != 4)) ? stereoRight : (target == 4 ? R.drc : R.tv);\n'),
 ]

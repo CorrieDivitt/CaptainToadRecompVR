@@ -146,6 +146,15 @@ extern "C" __attribute__((weak)) void f_02290CD0_orig(Cpu* c);
 extern "C" __attribute__((weak)) void f_023CEDBC_orig(Cpu* c);
 // draws the game has issued so far (gx2_core.cpp, tools/runtime_patches/graphics.py); weak: absent in an unpatched runtime
 extern "C" __attribute__((weak)) unsigned long long ct_gx2_draw_count();
+// Plan B, build 2: the game draws the scene once for each eye (handoff "Session 5").
+//   ct_gx2_planb(what, arg), in the order of the game's draws: 0x101 the left eye's draws follow, 0x102
+//   the right eye's; 0x103 the left picture is finished: the TV colour buffer is copied to the left
+//   eye's scan image, TV scan copies from here on fill the right eye's, and with arg 1 the game waits
+//   until the renderer has taken everything issued so far (gx2_core.cpp, vulkan/stereo.cpp).
+extern "C" __attribute__((weak)) void ct_gx2_planb(unsigned what, unsigned arg);
+extern "C" __attribute__((weak)) unsigned ct_gx2_tv_color_buffer();  // the GX2ColorBuffer of the game's last TV scan copy
+__attribute__((weak)) bool ct_xr_eye_views(const float* head12, float* left12, float* right12);  // ct_xr_host.cpp
+extern "C" __attribute__((weak)) void f_0235AB0C(Cpu* c);  // al::getSceneCameraInfo(r3 camera user): r3 SceneCameraInfo
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int);
 #endif
@@ -163,6 +172,18 @@ int g_pb_depth = 0;        // inside drawMain or drawSub
 bool g_pb_second = false;  // inside the second drawMain of a frame
 bool g_pb_double = false;  // Insert: drawMain twice a frame
 bool g_pb_census = false;  // the next double frame compares memory
+bool g_pb_planb = false;   // inside a plan B frame's two scene draws
+struct PbCam { uint32_t camera = 0, out = 0; };
+PbCam g_pb_cams[4];        // the layer cameras and where each one's View is written (hook_022CBCAC)
+// the counters build 1 saw move by one per drawMain call (level 1, heap addresses of that run)
+const uint32_t kPbCounters[6] = {0x38AD9BF4u, 0x38AD9CD4u, 0x38AE2D24u, 0x38AD9CC0u, 0x38AE2D10u, 0x38A3A668u};
+struct Pb2 {
+    unsigned frames = 0, viewCalls = 0;
+    double ms[2] = {0, 0};
+    unsigned long long draws[2] = {0, 0};
+    unsigned inView[6] = {}, inMain[6] = {};  // calls in which each counter moved
+};
+Pb2 g_pb2;
 unsigned g_pb_double_frames = 0;
 
 unsigned long long pb_draws() { return ct_gx2_draw_count ? ct_gx2_draw_count() : 0; }
@@ -295,6 +316,15 @@ void ct_planb_frame() {
     last = PbClock::now();
     const PbStats s = g_pb;
     g_pb = PbStats{};
+    const Pb2 s2 = g_pb2;
+    g_pb2 = Pb2{};
+    if (s2.frames)
+        LOG("[ct planb] build 2, 3 s: %u frames drawn once per eye; left %.2f ms and %.0f draws, right %.2f ms and %.0f draws a frame; "
+            "counters moved in drawMain calls / in drawView calls (of %u / %u): %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u",
+            s2.frames, s2.ms[0] / s2.frames, double(s2.draws[0]) / s2.frames, s2.ms[1] / s2.frames, double(s2.draws[1]) / s2.frames,
+            2 * s2.frames, s2.viewCalls, kPbCounters[0], s2.inMain[0], s2.inView[0], kPbCounters[1], s2.inMain[1], s2.inView[1],
+            kPbCounters[2], s2.inMain[2], s2.inView[2], kPbCounters[3], s2.inMain[3], s2.inView[3], kPbCounters[4], s2.inMain[4],
+            s2.inView[4], kPbCounters[5], s2.inMain[5], s2.inView[5]);
     if (!(s.mainCalls + s.subCalls + s.viewCalls[0] + s.viewCalls[1])) return;
     auto per = [](double sum, unsigned n) { return n ? sum / n : 0.0; };
     LOG("[ct planb] 3 s, %u frames: drawMain %u calls (%.2f ms, %.0f draws a call); drawSub %u (%.2f ms, %.0f draws); "
@@ -306,6 +336,82 @@ void ct_planb_frame() {
         per(double(s.viewDraws[1]), s.viewCalls[1]), s.viewOther, s.fader, s.cameraInside, s.cameraOutside, s.secondCalls,
         per(s.secondMs, s.secondCalls), per(double(s.secondDraws), s.secondCalls),
         ct_gx2_draw_count ? "" : " [draw counter missing: run the full build so the runtime is patched]");
+}
+
+void pb_note_camera(uint32_t camera, uint32_t out) {
+    for (PbCam& k : g_pb_cams)
+        if (k.camera == camera || !k.camera) {
+            k.camera = camera;
+            k.out = out;
+            return;
+        }
+    g_pb_cams[0] = {camera, out};
+}
+bool pb_planb_on() {
+    static const bool on = [] { const char* e = std::getenv("CT_VR_PLANB"); return !(e && e[0] == '0'); }();
+    return on && ct_gx2_planb && ct_xr_eye_views && f_0235AB0C && f_023CEDBC_orig && f_02290ABC_orig;
+}
+// Plan B frame: drawMain once with the game camera at the left eye, the picture copied out, then once
+// with it at the right eye and the scene drawn in view slot 1 (hook_023CEDBC), then the camera put back.
+// False: not in the headset or no driven View for this camera; the caller draws as before.
+bool pb_planb_frame(Cpu* c) {
+    if (!pb_planb_on()) return false;
+    const uint32_t scene = c->r[3];
+    c->r[3] = scene + 0xC;
+    f_0235AB0C(c);
+    const uint32_t info = c->r[3];
+    c->r[3] = scene;
+    if (!pb_guest(info)) return false;
+    const uint32_t table = ld32(info + 4);
+    if (!pb_guest(table)) return false;
+    const uint32_t v0 = ld32(table);
+    if (!pb_guest(v0) || !pb_guest(ld32(table + 4))) return false;
+    const uint32_t camera = ld32(v0 + 8);
+    uint32_t at = 0;
+    for (const PbCam& k : g_pb_cams)
+        if (k.camera == camera) at = k.out;
+    if (!pb_guest(camera) || !pb_guest(at)) return false;
+    float head[12], eye[2][12];
+    for (int i = 0; i < 12; ++i) head[i] = u32_as_f32(ld32(at + 4 * i));
+    if (!ct_xr_eye_views(head, eye[0], eye[1])) return false;
+    static const bool sync = [] { const char* e = std::getenv("CT_VR_PLANB_SYNC"); return !(e && e[0] == '0'); }();
+    static bool told = false;
+    const uint32_t tv = ct_gx2_tv_color_buffer ? ct_gx2_tv_color_buffer() : 0;
+    if (!told && tv) {
+        told = true;
+        LOG("[ct planb] build 2: the game draws each eye itself. Scene %08X, camera %08X (View at %08X), left eye %.1f %.1f %.1f, "
+            "right eye %.1f %.1f %.1f (View's place column); the left picture is copied from the TV colour buffer %08X "
+            "(%ux%u, image %08X); waiting for the renderer between the eyes: %s",
+            scene, camera, at, eye[0][3], eye[0][7], eye[0][11], eye[1][3], eye[1][7], eye[1][11], tv, ld32(tv + 4), ld32(tv + 8),
+            ld32(tv + 0x24), sync ? "on" : "off (CT_VR_PLANB_SYNC=0)");
+    }
+    const auto put = [at](const float* v) {
+        for (int i = 0; i < 12; ++i) st32(at + 4 * i, f32_as_u32(v[i]));
+    };
+    g_pb_planb = true;
+    ++g_pb_depth;
+    for (int e = 0; e < 2; ++e) {
+        ct_gx2_planb(0x101 + e, 0);
+        put(eye[e]);
+        uint32_t was[6];
+        for (int i = 0; i < 6; ++i) was[i] = ld32(kPbCounters[i]);
+        const auto t0 = PbClock::now();
+        const unsigned long long d0 = pb_draws();
+        c->r[3] = scene;
+        g_pb_second = e == 1;
+        f_02290ABC_orig(c);
+        g_pb_second = false;
+        g_pb2.ms[e] += pb_ms(t0);
+        g_pb2.draws[e] += pb_draws() - d0;
+        for (int i = 0; i < 6; ++i)
+            if (ld32(kPbCounters[i]) != was[i]) ++g_pb2.inMain[i];
+        if (e == 0) ct_gx2_planb(0x103, sync ? 1 : 0);
+    }
+    put(head);
+    --g_pb_depth;
+    g_pb_planb = false;
+    ++g_pb2.frames;
+    return true;
 }
 
 // From the camera hook: where the look-at camera's View is worked out.
@@ -329,7 +435,7 @@ extern "C" void hook_023CEDBC(Cpu* c) {
     // CT_VR_SLOT1=1, second run: view 1, with view 0's entry in view 1's place for the length of the call
     uint32_t table = 0, was = 0;
     bool swapped = false;
-    if (g_pb_second && pb_slot1() && view == 0 && pb_guest(info)) {
+    if (g_pb_second && (pb_slot1() || g_pb_planb) && view == 0 && pb_guest(info)) {
         table = ld32(info + 4);
         if (pb_guest(table) && pb_guest(ld32(table)) && pb_guest(ld32(table + 4))) {
             was = ld32(table + 4);
@@ -342,8 +448,16 @@ extern "C" void hook_023CEDBC(Cpu* c) {
     }
     const auto t0 = PbClock::now();
     const unsigned long long d0 = pb_draws();
+    uint32_t counters[6] = {};
+    if (g_pb_planb)
+        for (int i = 0; i < 6; ++i) counters[i] = ld32(kPbCounters[i]);
     f_023CEDBC_orig(c);
     if (swapped) st32(table + 4, was);
+    if (g_pb_planb) {
+        ++g_pb2.viewCalls;
+        for (int i = 0; i < 6; ++i)
+            if (ld32(kPbCounters[i]) != counters[i]) ++g_pb2.inView[i];
+    }
     const int slot = swapped ? 1 : int(view);
     if (slot == 0 || slot == 1) {
         ++g_pb.viewCalls[slot];
@@ -365,6 +479,7 @@ extern "C" void hook_02290CD0(Cpu* c) {
 }
 
 extern "C" void hook_02290ABC(Cpu* c) {
+    if (pb_planb_frame(c)) return;  // build 2: in the headset, once for each eye
     const uint32_t scene = c->r[3];
     const bool twice = g_pb_double;
     const bool census = twice && g_pb_census;
@@ -494,7 +609,10 @@ extern "C" void hook_022CBCAC(Cpu* c) {
     const uint32_t from = c->lr;
     f_022CBCAC_orig(c);
     // plan B, build 1: a layer camera (a perspective projection follows it) had its View worked out
-    if (camera && u32_as_f32(ld32(camera + 0x94)) == -1.0f && u32_as_f32(ld32(camera + 0x5C)) > 0) pb_camera_update(c, from);
+    if (camera && u32_as_f32(ld32(camera + 0x94)) == -1.0f && u32_as_f32(ld32(camera + 0x5C)) > 0) {
+        pb_camera_update(c, from);
+        pb_note_camera(camera, out);
+    }
     if (!ct_xr_drive_camera || !camera || !out) return;
     // a layer camera: a perspective projection (row 3 = 0 0 -1 0) follows it
     if (u32_as_f32(ld32(camera + 0x94)) != -1.0f || !(u32_as_f32(ld32(camera + 0x5C)) > 0)) return;

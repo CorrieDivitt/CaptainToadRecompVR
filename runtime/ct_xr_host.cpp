@@ -273,6 +273,14 @@ ViewSet g_foundViews;
 std::atomic<int> g_burst{0};
 std::atomic<unsigned> g_countUpdates{0}, g_countViews{0}, g_countPictures{0}, g_countLost{0}, g_countFlat{0};
 
+// Plan B (session 5): the Views of the two eyes for the newest driven View (g_drivenMutex).
+struct EyeViews {
+    bool valid = false;
+    float head[12]{}, eye[2][12]{};
+} g_eyeViews;
+float g_lastHeadView[12]{};
+bool g_lastHeadSet = false;
+
 bool camera_lookup(const float* view12, CtVrFrame* out) {
     std::lock_guard<std::mutex> lock(g_drivenMutex);
     for (const Driven& d : g_drivenRing)
@@ -282,7 +290,27 @@ bool camera_lookup(const float* view12, CtVrFrame* out) {
             g_foundViews = d.views;
             return true;
         }
-    return false;
+    // nearly the same (plan B writes a View into the game's camera; the game may hand on a copy that
+    // went through its own arithmetic): directions to 2e-5, places to 0.02 units. Two eyes are tens of
+    // units apart, so no other entry of the frame can be meant.
+    const Driven* near_ = nullptr;
+    for (const Driven& d : g_drivenRing) {
+        if (!d.serial) continue;
+        bool close = true;
+        for (int i = 0; i < 12 && close; ++i)
+            close = std::fabs(d.view[i] - view12[i]) <= (i % 4 == 3 ? 0.02f + 1e-5f * std::fabs(d.view[i]) : 2e-5f);
+        if (close && (!near_ || d.serial > near_->serial)) near_ = &d;
+    }
+    if (!near_) return false;
+    static bool told = false;
+    if (!told) {
+        told = true;
+        LOG("[ct vr] a View the game uploads is not bit for bit the driven one (it is within 0.02 units): taken as that one");
+    }
+    *out = near_->frame;
+    g_foundSerial = near_->serial;
+    g_foundViews = near_->views;
+    return true;
 }
 
 // x_space = R * x_eye, row-major
@@ -1235,6 +1263,31 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     }
     for (float o : out)
         if (!std::isfinite(o)) return 0;
+    // Plan B: the same View from each eye's own place and turn (the rule above with the eye for the head)
+    float eyeOut[2][12];
+    double eyeT[2][3];
+    bool eyesOk = mode == 2;
+    for (int e = 0; e < 2 && eyesOk; ++e) {
+        const double* er = f.eye[e].rot;
+        const double* ep = f.eye[e].pos;
+        double ea[9];
+        for (int r = 0; r < 3; ++r) {
+            eyeT[e][r] = 0;
+            for (int k = 0; k < 3; ++k) {
+                ea[3 * r + k] = 0;
+                for (int i = 0; i < 3; ++i) ea[3 * r + k] += er[3 * i + r] * level[3 * i + k];
+                const double atTable = -(level[3 * k] * held[0] + level[3 * k + 1] * held[1] + level[3 * k + 2] * held[2]);
+                eyeT[e][r] += er[3 * k + r] * (atTable + f.unitsPerMetre * (f.table[k] - ep[k]));
+            }
+        }
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 4; ++c) {
+                double v = c == 3 ? eyeT[e][r] : 0.0;
+                for (int i = 0; i < 3; ++i) v += ea[3 * r + i] * double(view[4 * i + c]);
+                eyeOut[e][4 * r + c] = float(v);
+                if (!std::isfinite(eyeOut[e][4 * r + c])) eyesOk = false;
+            }
+    }
     {
         // Two Views in one frame (headset tests 25-26: the block draws of a frame carried a View 3 to 12
         // units off the rest's whenever things moved, and matched it exactly when all was still). The game
@@ -1269,11 +1322,10 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     }
     ++g_countUpdates;
     // the game works the same camera out many times a frame: the same View is one entry
-    if (g_drivenSerial) {
-        const Driven& last = g_drivenRing[(g_drivenSerial - 1) % 32];
-        if (!std::memcmp(last.view, out, sizeof out)) {
+    if (g_lastHeadSet) {
+        if (!std::memcmp(g_lastHeadView, out, sizeof out)) {
             std::memcpy(view, out, sizeof out);
-            if (mode == 2 && lens && last.frame.eye[0].tanRight > 0) {
+            if (mode == 2 && lens && f.eye[0].tanRight > 0) {
                 lens[0] = float(1.1 * std::fmax(f.eye[0].tanRight, -f.eye[0].tanLeft));
                 lens[1] = float(1.1 * std::fmax(f.eye[0].tanUp, -f.eye[0].tanDown));
                 return 3;
@@ -1298,6 +1350,35 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
         for (int k = 0; k < 3; ++k) away += (f.table[k] - head[k]) * (f.table[k] - head[k]);
         d.frame.focus = std::sqrt(away) * f.unitsPerMetre;
     }
+    std::memcpy(g_lastHeadView, out, sizeof out);
+    g_lastHeadSet = true;
+    g_eyeViews.valid = false;
+    if (eyesOk) {
+        // plan B: each eye's View is in the list as a frame whose two eyes are both that eye, so the
+        // render thread treats a picture the game draws with it as the F6 capture's own-eye pictures
+        for (int e = 0; e < 2; ++e) {
+            Driven& de = g_drivenRing[g_drivenSerial % 32];
+            de.serial = ++g_drivenSerial;
+            std::memcpy(de.view, eyeOut[e], sizeof de.view);
+            de.views = g_gameViews;
+            de.frame = f;
+            de.frame.eye[0] = de.frame.eye[1] = f.eye[e];
+            de.frame.serial = de.serial;
+            std::memcpy(de.frame.headRot, f.eye[e].rot, sizeof de.frame.headRot);
+            std::memcpy(de.frame.headPos, f.eye[e].pos, sizeof de.frame.headPos);
+            double away = 0;
+            for (int k = 0; k < 3; ++k) {
+                de.frame.gameCamera[k] = eyeT[e][k];
+                away += (f.table[k] - f.eye[e].pos[k]) * (f.table[k] - f.eye[e].pos[k]);
+            }
+            de.frame.gameLens[0] = lens ? double(lens[0]) : 0.0;
+            de.frame.gameLens[1] = lens ? double(lens[1]) : 0.0;
+            de.frame.focus = std::sqrt(away) * f.unitsPerMetre;
+            std::memcpy(g_eyeViews.eye[e], eyeOut[e], sizeof g_eyeViews.eye[e]);
+        }
+        std::memcpy(g_eyeViews.head, out, sizeof out);
+        g_eyeViews.valid = true;
+    }
     std::memcpy(view, out, sizeof out);
     int result = 1;
     if (mode == 2 && lens) {
@@ -1319,6 +1400,15 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             g_fixedCourse ? "stays fixed on the table" : "follows the game camera's target (CT_VR_FOLLOW=1)");
     }
     return result;
+}
+
+// ct_frame.cpp, the game thread, plan B: the two eyes' Views for the camera whose driven View is head12.
+bool ct_xr_eye_views(const float* head12, float* left12, float* right12) {
+    std::lock_guard<std::mutex> lock(g_drivenMutex);
+    if (!g.running || !g_eyeViews.valid || std::memcmp(g_eyeViews.head, head12, sizeof g_eyeViews.head)) return false;
+    std::memcpy(left12, g_eyeViews.eye[0], sizeof g_eyeViews.eye[0]);
+    std::memcpy(right12, g_eyeViews.eye[1], sizeof g_eyeViews.eye[1]);
+    return true;
 }
 
 void ct_xr_frame_begin() {
