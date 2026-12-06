@@ -9,13 +9,19 @@
     "02420F10",
     "023734F8",
     "022CBCAC",
-    "0235D76C"
+    "0235D76C",
+    "02290ABC",
+    "02290CD0",
+    "023CEDBC"
   ],
   "status": "playable-android",
   "hook_notes": {
     "0235D76C": "is a sphere (r4 centre, f1 radius) inside the view frustum object at r3; returns 1/0: in VR everything is in view (runtime/ct_frame.cpp)",
     "022CBCAC": "the look-at camera works out its View (r3 camera with position +0x34, target +0x40, up +0x4C; r4 the 3x4 result): in VR the View of a layer camera becomes the player's head (runtime/ct_frame.cpp, runtime/ct_xr_host.cpp)",
     "02420F10": "per-frame function, at the same address as USA v16 (its call tree reaches GX2SwapScanBuffers): save states (runtime/ct_frame.cpp)",
-    "023734F8": "stores a layer camera's viewport width / height as its projection aspect (+0x130): the same code as USA v16, at the address Cemu's KinopioAspectUWv16 patch uses for every v16 region: the TV aspect setting (runtime/ct_frame.cpp)"
+    "023734F8": "stores a layer camera's viewport width / height as its projection aspect (+0x130): the same code as USA v16, at the address Cemu's KinopioAspectUWv16 patch uses for every v16 region: the TV aspect setting (runtime/ct_frame.cpp)",
+    "02290ABC": "StageScene::drawMain (r3 scene): the course's picture for the TV; plan B measuring build: timed, and run twice a frame while Insert is on (runtime/ct_frame.cpp)",
+    "02290CD0": "StageScene::drawSub: the GamePad picture; plan B measuring build: timed (runtime/ct_frame.cpp)",
+    "023CEDBC": "al::ViewRenderer::drawView (r4 view index, r6 SceneCameraInfo, r7 render buffer, r8 viewport): plan B measuring build: logged, timed, given view slot 1 in the second run with CT_VR_SLOT1=1 (runtime/ct_frame.cpp)"
   }
 }

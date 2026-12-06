@@ -54,6 +54,17 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
      '        break;\n'
      '    }\n'),
 ]
+# Plan B measuring build (runtime/ct_frame.cpp): GX2 draws counted where the game issues them, so a draw
+# function's share can be read on the game's own thread.
+REPLACEMENTS['src/gx2/gx2_core.cpp'] += [
+    ('HLE(gx2, GX2DrawEx) { mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW, {',
+     '// Captain Toad plan B (CaptainToadRecomp runtime/ct_frame.cpp): draws the game has issued\n'
+     'static unsigned long long g_ct_draws_issued = 0;\n'
+     'extern "C" unsigned long long ct_gx2_draw_count() { return g_ct_draws_issued; }\n'
+     'HLE(gx2, GX2DrawEx) { ++g_ct_draws_issued; mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW, {'),
+    ('HLE(gx2, GX2DrawIndexedEx) { mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW_INDEXED, {',
+     'HLE(gx2, GX2DrawIndexedEx) { ++g_ct_draws_issued; mod_actor_shadow_proof::draw_submitted(arg(c,1));emit(OP_DRAW_INDEXED, {'),
+]
 REPLACEMENTS['src/gx2/gx2_resources.cpp'] = [
     ('        set_regs(mmSQ_VTX_SEMANTIC_0, tmp.at(mmSQ_VTX_SEMANTIC_0), nsem);\n    }\n}\n',
      '        set_regs(mmSQ_VTX_SEMANTIC_0, tmp.at(mmSQ_VTX_SEMANTIC_0), nsem);\n    }\n'

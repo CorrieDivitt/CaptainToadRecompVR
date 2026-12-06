@@ -16,7 +16,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <new>
 #include <thread>
+#include <vector>
 
 namespace ss { void ct_service(Cpu* c); }  // savestate.cpp, Captain Toad additions (tools/patch_runtime.py)
 
@@ -120,7 +125,305 @@ static void ct_write_lens(const char* when) {
     }
 }
 
+// ---- Plan B, build 1: measuring the game's own scene draw (session 5; nothing here changes a picture
+// unless the Insert key is used) ----
+// EUR v16, found by reading the code (handoff "Session 5"):
+//   0x02290ABC StageScene::drawMain (r3 scene): view 0 into the TV buffer, then the 2D lists
+//   0x02290CD0 StageScene::drawSub: the GamePad picture
+//   0x023CEDBC al::ViewRenderer::drawView (r3 renderer, r4 view index, r5 actor kit, r6 SceneCameraInfo,
+//              r7 render buffer, r8 viewport, r9 and r10 flags; r10 also runs the screen fader's counter)
+// SceneCameraInfo: [+4] the array of view pointers; a view: +4 valid (byte), +8 camera, +0xC projection.
+// What it measures:
+//   1. every 3 s, a log line: calls a frame, CPU time and GX2 draws a call, and whether the camera's View
+//      is worked out inside or outside the scene draw;
+//   2. Insert: drawMain runs twice a frame with nothing changed, until Insert is pressed again. On the
+//      first such frame the game's memory (MEM2) is copied before the first call, between the calls and
+//      after the second, and captures/planb-census-*.txt lists what the second call changed;
+//   3. CT_VR_SLOT1=1: in that second run drawView is given view 1, with view 0's entry standing in for
+//      view 1's in the view table (the way Nintendo's Switch VR mode draws the right eye in slot 1).
+extern "C" __attribute__((weak)) void f_02290ABC_orig(Cpu* c);
+extern "C" __attribute__((weak)) void f_02290CD0_orig(Cpu* c);
+extern "C" __attribute__((weak)) void f_023CEDBC_orig(Cpu* c);
+// draws the game has issued so far (gx2_core.cpp, tools/runtime_patches/graphics.py); weak: absent in an unpatched runtime
+extern "C" __attribute__((weak)) unsigned long long ct_gx2_draw_count();
+#ifdef _WIN32
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int);
+#endif
+
+namespace {
+using PbClock = std::chrono::steady_clock;
+struct PbStats {
+    unsigned frames = 0, mainCalls = 0, subCalls = 0, secondCalls = 0, viewCalls[2] = {0, 0}, viewOther = 0, fader = 0;
+    double mainMs = 0, subMs = 0, secondMs = 0, viewMs[2] = {0, 0};
+    unsigned long long mainDraws = 0, subDraws = 0, secondDraws = 0, viewDraws[2] = {0, 0};
+    unsigned cameraInside = 0, cameraOutside = 0;
+};
+PbStats g_pb;
+int g_pb_depth = 0;        // inside drawMain or drawSub
+bool g_pb_second = false;  // inside the second drawMain of a frame
+bool g_pb_double = false;  // Insert: drawMain twice a frame
+bool g_pb_census = false;  // the next double frame compares memory
+unsigned g_pb_double_frames = 0;
+
+unsigned long long pb_draws() { return ct_gx2_draw_count ? ct_gx2_draw_count() : 0; }
+double pb_ms(PbClock::time_point from) { return std::chrono::duration<double, std::milli>(PbClock::now() - from).count(); }
+bool pb_slot1() {
+    static const bool on = [] { const char* e = std::getenv("CT_VR_SLOT1"); return e && e[0] == '1'; }();
+    return on;
+}
+bool pb_key(int key) {
+#ifdef _WIN32
+    return (GetAsyncKeyState(key) & 0x8000) != 0;
+#else
+    (void)key;
+    return false;
+#endif
+}
+bool pb_guest(uint32_t a) { return a >= mem::kMem2Start && a < mem::kMem2End - 0x100; }
+
+// ---- the memory comparison ----
+constexpr uint32_t kPbLo = mem::kMem2Start, kPbHi = mem::kMem2End;
+constexpr size_t kPbSize = size_t(kPbHi - kPbLo);
+bool pb_snap(std::unique_ptr<uint8_t[]>& to) {
+    to.reset(new (std::nothrow) uint8_t[kPbSize]);
+    if (!to) return false;
+    std::memcpy(to.get(), ppc_ptr(kPbLo), kPbSize);
+    return true;
+}
+uint32_t pb_word(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return __builtin_bswap32(v); }
+enum { kPbStep, kPbFloatStep, kPbBack, kPbSecondOnly, kPbOther, kPbKinds };
+const char* const kPbKindName[kPbKinds] = {
+    "same whole-number step as the first call (a counter)", "same decimal step as the first call (a timer)",
+    "back to the value before the first call", "written by the second call only", "written by both calls, other values"};
+struct PbRegion { unsigned n[kPbKinds] = {}; };
+// before: MEM2 before the first call; a: after the first; b: after the second (null: the live memory)
+void pb_report(const uint8_t* before, const uint8_t* a, const uint8_t* b, uint32_t stackLo, uint32_t stackHi,
+               const char* path, const char* heading) {
+    FILE* f = std::fopen(path, "w");
+    if (!f) { LOG("[ct planb] cannot write %s", path); return; }
+    const uint8_t* live = ppc_ptr(kPbLo);
+    if (!b) b = live;
+    std::map<uint32_t, PbRegion> regions;
+    struct Row { uint32_t at, s, a, b; };
+    std::vector<Row> rows[kPbKinds];
+    unsigned long long total[kPbKinds] = {}, stackWords = 0, pages = 0;
+    for (size_t page = 0; page < kPbSize; page += 4096) {
+        if (!std::memcmp(a + page, b + page, 4096)) continue;
+        ++pages;
+        for (size_t o = page; o < page + 4096; o += 4) {
+            const uint32_t wa = pb_word(a + o), wb = pb_word(b + o);
+            if (wa == wb) continue;
+            const uint32_t at = kPbLo + uint32_t(o), ws = before ? pb_word(before + o) : wa;
+            if (at >= stackLo && at < stackHi) { ++stackWords; continue; }
+            int kind = kPbOther;
+            const float fs = u32_as_f32(ws), fa = u32_as_f32(wa), fb = u32_as_f32(wb);
+            if (ws == wa) kind = kPbSecondOnly;
+            else if (wb - wa == wa - ws && (int32_t(wa - ws) < 0x10000 && int32_t(wa - ws) > -0x10000)) kind = kPbStep;
+            else if (std::isfinite(fs) && std::isfinite(fa) && std::isfinite(fb) && std::fabs(fa) < 1e9f && std::fabs(fa - fs) > 1e-6f &&
+                     std::fabs((fb - fa) - (fa - fs)) <= 1e-3f * std::fabs(fa - fs)) kind = kPbFloatStep;
+            else if (wb == ws) kind = kPbBack;
+            ++total[kind];
+            ++regions[at >> 16].n[kind];
+            if (rows[kind].size() < (kind <= kPbFloatStep ? 2000u : 300u)) rows[kind].push_back({at, ws, wa, wb});
+        }
+    }
+    std::fprintf(f, "%s\n", heading);
+    std::fprintf(f, "memory compared: %08X to %08X; pages that differ: %llu; words on this thread's stack (%08X to %08X, left out): %llu\n",
+                 kPbLo, kPbHi, pages, stackLo, stackHi, stackWords);
+    for (int k = 0; k < kPbKinds; ++k) std::fprintf(f, "  %-55s %llu words\n", kPbKindName[k], total[k]);
+    std::fprintf(f, "\nby 64 KiB region (words: counter, timer, back, second only, other)\n");
+    for (const auto& r : regions)
+        std::fprintf(f, "  %08X  %6u %6u %6u %6u %6u\n", r.first << 16, r.second.n[0], r.second.n[1], r.second.n[2], r.second.n[3], r.second.n[4]);
+    for (int k = 0; k < kPbKinds; ++k) {
+        std::fprintf(f, "\n%s: first %zu of %llu (address: before, after call 1, after call 2; as decimals)\n", kPbKindName[k], rows[k].size(), total[k]);
+        for (const Row& r : rows[k])
+            std::fprintf(f, "  %08X: %08X %08X %08X   %g %g %g\n", r.at, r.s, r.a, r.b, u32_as_f32(r.s), u32_as_f32(r.a), u32_as_f32(r.b));
+    }
+    std::fclose(f);
+    LOG("[ct planb] memory comparison written to %s: %llu pages differ; counter-like %llu, timer-like %llu, back %llu, second call only %llu, other %llu words (stack %llu left out)",
+        path, pages, total[0], total[1], total[2], total[3], total[4], stackWords);
+}
+
+// What drawView is given, logged whenever it changes (at most 24 times).
+void pb_log_view(const Cpu* c) {
+    const uint32_t renderer = c->r[3], view = c->r[4], info = c->r[6], target = c->r[7], port = c->r[8];
+    if (!pb_guest(info) || !pb_guest(port)) return;
+    const uint32_t table = ld32(info + 4);
+    uint32_t v[2] = {0, 0}, cam[2] = {0, 0}, proj[2] = {0, 0}, valid[2] = {0, 0};
+    if (pb_guest(table))
+        for (int i = 0; i < 2; ++i) {
+            v[i] = ld32(table + 4 * i);
+            if (!pb_guest(v[i])) continue;
+            valid[i] = ld8(v[i] + 4);
+            cam[i] = ld32(v[i] + 8);
+            proj[i] = ld32(v[i] + 0xC);
+        }
+    uint32_t sig = renderer * 31 + view * 131 + info * 7 + target * 13 + c->lr * 17 + c->r[9] * 3 + c->r[10] * 5 + (g_pb_second ? 977 : 0);
+    for (int i = 0; i < 2; ++i) sig = sig * 33 + v[i] + cam[i] * 3 + proj[i] * 5 + valid[i] * 7;
+    for (int i = 0; i < 4; ++i) sig = sig * 33 + ld32(port + 4 * i);
+    static uint32_t seen[64];
+    static int logged = 0;
+    if (logged >= 24) return;
+    for (int i = 0; i < logged; ++i) if (seen[i] == sig) return;
+    seen[logged++] = sig;
+    LOG("[ct planb] drawView%s: view %u, called from %08X, renderer %08X, flags %u %u, viewport %.0f %.0f %.0f %.0f, target %08X (%08X %08X %08X %08X %08X %08X %08X %08X), camera info %08X (first word %08X)",
+        g_pb_second ? " (second run)" : "", view, c->lr, renderer, c->r[9] & 0xFF, c->r[10] & 0xFF,
+        u32_as_f32(ld32(port)), u32_as_f32(ld32(port + 4)), u32_as_f32(ld32(port + 8)), u32_as_f32(ld32(port + 12)), target,
+        pb_guest(target) ? ld32(target) : 0, pb_guest(target) ? ld32(target + 4) : 0, pb_guest(target) ? ld32(target + 8) : 0,
+        pb_guest(target) ? ld32(target + 12) : 0, pb_guest(target) ? ld32(target + 16) : 0, pb_guest(target) ? ld32(target + 20) : 0,
+        pb_guest(target) ? ld32(target + 24) : 0, pb_guest(target) ? ld32(target + 28) : 0, info, ld32(info));
+    for (int i = 0; i < 2; ++i)
+        LOG("[ct planb]   view %d: object %08X, valid %u, camera %08X, projection %08X", i, v[i], valid[i], cam[i], proj[i]);
+}
+
+// Start of every game frame: the Insert key and the 3-second line.
+void ct_planb_frame() {
+    if (!f_02290ABC_orig) return;
+    ++g_pb.frames;
+    static bool was = false;
+    const bool down = pb_key(0x2D /* VK_INSERT */);
+    if (down && !was) {
+        g_pb_double = !g_pb_double;
+        g_pb_census = g_pb_double && !std::getenv("CT_PB_NO_CENSUS");
+        g_pb_double_frames = 0;
+        LOG("[ct planb] Insert: drawing the scene twice a frame is %s%s", g_pb_double ? "ON" : "off",
+            !g_pb_double ? "" : pb_slot1() ? " (second run in view slot 1, CT_VR_SLOT1=1)" : " (second run the same as the first)");
+    }
+    was = down;
+    static PbClock::time_point last = PbClock::now();
+    if (PbClock::now() - last < std::chrono::seconds(3)) return;
+    last = PbClock::now();
+    const PbStats s = g_pb;
+    g_pb = PbStats{};
+    if (!(s.mainCalls + s.subCalls + s.viewCalls[0] + s.viewCalls[1])) return;
+    auto per = [](double sum, unsigned n) { return n ? sum / n : 0.0; };
+    LOG("[ct planb] 3 s, %u frames: drawMain %u calls (%.2f ms, %.0f draws a call); drawSub %u (%.2f ms, %.0f draws); "
+        "drawView view 0: %u (%.2f ms, %.0f draws), view 1: %u (%.2f ms, %.0f draws), other %u; fader flag in %u calls; "
+        "camera View worked out %u times inside a scene draw, %u outside; second drawMain %u (%.2f ms, %.0f draws)%s",
+        s.frames, s.mainCalls, per(s.mainMs, s.mainCalls), per(double(s.mainDraws), s.mainCalls), s.subCalls,
+        per(s.subMs, s.subCalls), per(double(s.subDraws), s.subCalls), s.viewCalls[0], per(s.viewMs[0], s.viewCalls[0]),
+        per(double(s.viewDraws[0]), s.viewCalls[0]), s.viewCalls[1], per(s.viewMs[1], s.viewCalls[1]),
+        per(double(s.viewDraws[1]), s.viewCalls[1]), s.viewOther, s.fader, s.cameraInside, s.cameraOutside, s.secondCalls,
+        per(s.secondMs, s.secondCalls), per(double(s.secondDraws), s.secondCalls),
+        ct_gx2_draw_count ? "" : " [draw counter missing: run the full build so the runtime is patched]");
+}
+
+// From the camera hook: where the look-at camera's View is worked out.
+void pb_camera_update(const Cpu* c, uint32_t lr) {
+    (void)c;
+    if (g_pb_depth) ++g_pb.cameraInside; else ++g_pb.cameraOutside;
+    static uint32_t seen[8];
+    static int logged = 0;
+    const uint32_t key = lr * 2 + (g_pb_depth ? 1 : 0);
+    for (int i = 0; i < logged; ++i) if (seen[i] == key) return;
+    if (logged >= 8) return;
+    seen[logged++] = key;
+    LOG("[ct planb] camera View worked out by a call from %08X, %s a scene draw", lr, g_pb_depth ? "inside" : "outside");
+}
+}  // namespace
+
+extern "C" void hook_023CEDBC(Cpu* c) {
+    pb_log_view(c);
+    const uint32_t view = c->r[4], info = c->r[6];
+    const bool fader = (c->r[10] & 0xFF) != 0;
+    // CT_VR_SLOT1=1, second run: view 1, with view 0's entry in view 1's place for the length of the call
+    uint32_t table = 0, was = 0;
+    bool swapped = false;
+    if (g_pb_second && pb_slot1() && view == 0 && pb_guest(info)) {
+        table = ld32(info + 4);
+        if (pb_guest(table) && pb_guest(ld32(table)) && pb_guest(ld32(table + 4))) {
+            was = ld32(table + 4);
+            st32(table + 4, ld32(table));
+            c->r[4] = 1;
+            swapped = true;
+        }
+        static bool told = false;
+        if (!told) { told = true; LOG("[ct planb] slot 1 run: %s", swapped ? "view 1 given view 0's entry" : "the view table could not be read; drawn as view 0"); }
+    }
+    const auto t0 = PbClock::now();
+    const unsigned long long d0 = pb_draws();
+    f_023CEDBC_orig(c);
+    if (swapped) st32(table + 4, was);
+    const int slot = swapped ? 1 : int(view);
+    if (slot == 0 || slot == 1) {
+        ++g_pb.viewCalls[slot];
+        g_pb.viewMs[slot] += pb_ms(t0);
+        g_pb.viewDraws[slot] += pb_draws() - d0;
+    } else ++g_pb.viewOther;
+    if (fader) ++g_pb.fader;
+}
+
+extern "C" void hook_02290CD0(Cpu* c) {
+    const auto t0 = PbClock::now();
+    const unsigned long long d0 = pb_draws();
+    ++g_pb_depth;
+    f_02290CD0_orig(c);
+    --g_pb_depth;
+    ++g_pb.subCalls;
+    g_pb.subMs += pb_ms(t0);
+    g_pb.subDraws += pb_draws() - d0;
+}
+
+extern "C" void hook_02290ABC(Cpu* c) {
+    const uint32_t scene = c->r[3];
+    const bool twice = g_pb_double;
+    const bool census = twice && g_pb_census;
+    std::unique_ptr<uint8_t[]> before, between, after;
+    bool snapped = false;
+    if (census) {
+        g_pb_census = false;
+        snapped = pb_snap(before);
+        if (!snapped) LOG("[ct planb] memory comparison skipped: not enough memory for the copies (3 GiB)");
+    }
+    auto t0 = PbClock::now();
+    unsigned long long d0 = pb_draws();
+    ++g_pb_depth;
+    f_02290ABC_orig(c);
+    ++g_pb.mainCalls;
+    const double firstMs = pb_ms(t0);
+    const unsigned long long firstDraws = pb_draws() - d0;
+    g_pb.mainMs += firstMs;
+    g_pb.mainDraws += firstDraws;
+    if (twice) {
+        if (snapped) snapped = pb_snap(between);
+        c->r[3] = scene;
+        t0 = PbClock::now();
+        d0 = pb_draws();
+        g_pb_second = true;
+        f_02290ABC_orig(c);
+        g_pb_second = false;
+        const double secondMs = pb_ms(t0);
+        const unsigned long long secondDraws = pb_draws() - d0;
+        ++g_pb.secondCalls;
+        g_pb.secondMs += secondMs;
+        g_pb.secondDraws += secondDraws;
+        if (snapped && pb_snap(after)) {
+            uint32_t lo = 0, hi = 0;
+            if (!threads::current_stack_bounds(c, lo, hi) || hi <= lo) { hi = c->r[1] + 0x100; lo = c->r[1] - 0x100000; }
+            static int run = 0;
+            ++run;
+            char path[128], heading[400];
+            std::snprintf(path, sizeof path, "captures/planb-census-%s-%d.txt", pb_slot1() ? "slot1" : "same", run);
+            std::snprintf(heading, sizeof heading,
+                          "Captain Toad plan B, build 1: what a second drawMain in the same frame changed (%s). Scene %08X. "
+                          "First call %.2f ms, %llu draws; second call %.2f ms, %llu draws.",
+                          pb_slot1() ? "second run in view slot 1" : "second run the same as the first", scene, firstMs, firstDraws,
+                          secondMs, secondDraws);
+            pb_report(before.get(), between.get(), after.get(), lo, hi, path, heading);
+            // control: what changes with no call at all (other threads), between the last copy and now
+            std::snprintf(path, sizeof path, "captures/planb-census-%s-%d-control.txt", pb_slot1() ? "slot1" : "same", run);
+            pb_report(nullptr, after.get(), nullptr, lo, hi, path,
+                      "Control: what changed in memory with no draw call, between the last copy and the end of the comparison (other threads).");
+        }
+        if (++g_pb_double_frames == 1)
+            LOG("[ct planb] first double frame: first call %.2f ms and %llu draws, second call %.2f ms and %llu draws", firstMs,
+                firstDraws, secondMs, secondDraws);
+    }
+    --g_pb_depth;
+}
+
 extern "C" void hook_02420F10(Cpu* c) {
+    ct_planb_frame();  // plan B, build 1: the Insert key and the 3-second line
     if (ct_xr_game_frame) ct_xr_game_frame();  // the eyes for this game frame's camera
     ct_write_lens("frame start");
     ct_background_pause();
@@ -188,7 +491,10 @@ extern "C" uint32_t ct_equivalent_return(uint32_t lr) {
 extern "C" __attribute__((weak)) void f_022CBCAC_orig(Cpu* c);
 extern "C" void hook_022CBCAC(Cpu* c) {
     const uint32_t camera = c->r[3], out = c->r[4];
+    const uint32_t from = c->lr;
     f_022CBCAC_orig(c);
+    // plan B, build 1: a layer camera (a perspective projection follows it) had its View worked out
+    if (camera && u32_as_f32(ld32(camera + 0x94)) == -1.0f && u32_as_f32(ld32(camera + 0x5C)) > 0) pb_camera_update(c, from);
     if (!ct_xr_drive_camera || !camera || !out) return;
     // a layer camera: a perspective projection (row 3 = 0 0 -1 0) follows it
     if (u32_as_f32(ld32(camera + 0x94)) != -1.0f || !(u32_as_f32(ld32(camera + 0x5C)) > 0)) return;
