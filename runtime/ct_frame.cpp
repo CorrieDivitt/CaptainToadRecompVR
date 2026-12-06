@@ -365,8 +365,8 @@ struct PbEyes {
 void pb_put_view(const float* v) {
     for (int i = 0; i < 12; ++i) st32(g_pb_eyes.at + 4 * i, f32_as_u32(v[i]));
 }
-int pb_sync_level() {  // CT_VR_PLANB_SYNC: 0 none, 1 until the renderer has taken the left eye's draws, 2 (default) until the GPU has drawn them
-    static const int level = [] { const char* e = std::getenv("CT_VR_PLANB_SYNC"); return e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 2; }();
+int pb_sync_level() {  // CT_VR_PLANB_SYNC: 0 none, 1 (default) until the renderer has taken the left eye's draws, 2 until the GPU has drawn them (headset test of build 2b: no cure for the left eye, and the dynamic resolution dropped)
+    static const int level = [] { const char* e = std::getenv("CT_VR_PLANB_SYNC"); return e && e[0] >= '0' && e[0] <= '2' ? e[0] - '0' : 1; }();
     return level;
 }
 // In the scene's drawMain, first run: the left eye, if the headset drives this scene's camera.
@@ -422,6 +422,33 @@ void pb_planb_scene(Cpu* c, int e) {
         if (ld32(kPbCounters[i]) != was[i]) ++g_pb2.inMain[i];
 }
 
+// The game's own load control (al::GraphicsStressDirector; EUR v16 getBufferSizeX 0x023C9018, getBufferSizeY
+// 0x023C90B0, read from the code): while its enable byte is set, view 0's scene buffers shrink when the
+// game finds a frame slow (160 -> 141 -> 125 units of 8 pixels across: 1280, 1128, 1000). Headset run of
+// build 2b (planb2c.log): with two scene draws a frame the left eye's scene went to 1128x720 buffers most of
+// the time, which the renderer does not take for the screen, so that eye kept the game's lens and jumped in
+// size whenever the game switched. In a plan B frame the enable byte is cleared before each scene draw
+// (what the game's own setQualityControlEnable(false) does): full-size buffers.
+// r3 of drawView is the ViewRenderer: [+0] GraphicsSystemInfo, [+0x60] the director, [+0x4B4] its settings.
+void pb_quality_control_off(uint32_t renderer) {
+    if (!pb_guest(renderer)) return;
+    const uint32_t info = ld32(renderer);
+    if (!pb_guest(info)) return;
+    const uint32_t director = ld32(info + 0x60);
+    if (!pb_guest(director)) return;
+    const uint32_t settings = ld32(director + 0x4B4);
+    if (!pb_guest(settings)) return;
+    const uint8_t was = ld8(settings + 0x30);
+    static int told = 0;
+    if (told < 3 && (was || !told)) {
+        ++told;
+        LOG("[ct planb] the game's load control (director %08X): enable byte %u, levels %.3g %.3g %.3g, widest %u and tallest %u units of 8 pixels%s",
+            director, was, u32_as_f32(ld32(settings + 0x14)), u32_as_f32(ld32(settings + 0x1C)), u32_as_f32(ld32(settings + 0x24)),
+            ld32(director + 0x154), ld32(director + 0x164), was ? "; switched off for this draw" : "");
+    }
+    if (was) st8(settings + 0x30, 0);
+}
+
 // From the camera hook: where the look-at camera's View is worked out.
 void pb_camera_update(const Cpu* c, uint32_t lr) {
     (void)c;
@@ -455,6 +482,7 @@ extern "C" void hook_023CEDBC(Cpu* c) {
         if (!told) { told = true; LOG("[ct planb] slot 1 run: %s", swapped ? "view 1 given view 0's entry" : "the view table could not be read; drawn as view 0"); }
     }
     const auto t0 = PbClock::now();
+    if (g_pb_planb) pb_quality_control_off(c->r[3]);
     const unsigned long long d0 = pb_draws();
     uint32_t counters[6] = {};
     if (g_pb_planb)

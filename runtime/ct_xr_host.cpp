@@ -1361,8 +1361,37 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             de.serial = ++g_drivenSerial;
             std::memcpy(de.view, eyeOut[e], sizeof de.view);
             de.views = g_gameViews;
+            // Both eyes of this frame are this eye (as in the F6 own-eye pictures): whatever eye a draw is
+            // taken for, nothing is moved. Build 2d kept the two real eyes here, so that a draw of the other
+            // eye still carrying this View (the block and brick draws lag one scene draw) would be moved
+            // across. Its F7 pictures (planb2d) show what that did: the right eye's lamp light blown up into a
+            // yellow glow over the tower, the left eye clean. Light data of the right eye's own picture was
+            // moved as well, in the stretch before the renderer had seen the right eye's View. Reverted; the
+            // lagging draws need a fix that touches only them.
             de.frame = f;
             de.frame.eye[0] = de.frame.eye[1] = f.eye[e];
+            // The picture's lens is the game's own (lens: 1 / tan of its half angles, as the camera holds it):
+            // both eyes of this frame get exactly that frustum and the headset is told the same, so nothing
+            // of the scene has to be re-targeted at all. Until now the eye's (narrower) lens was put on every
+            // draw afterwards; draws that step missed kept the game's lens, and the game narrows the left
+            // eye's scene buffers to 1128 pixels at times, which that step does not take for the screen: the
+            // left eye then had its geometry with one lens and its lights, shadows and coins with the other
+            // (headset runs of 2026-12-05, planb2c/planb2d logs: yellow spot, doubles, the left eye jumping).
+            if (lens && lens[0] > 0.05f && lens[1] > 0.05f) {
+                const double across = 1.0 / double(lens[0]), up = 1.0 / double(lens[1]);
+                for (CtVrEye& y : de.frame.eye) {
+                    y.tanLeft = -across;
+                    y.tanRight = across;
+                    y.tanUp = up;
+                    y.tanDown = -up;
+                }
+                for (EyeView& v : de.views.eye) {
+                    v.fov.angleLeft = -float(std::atan(across));
+                    v.fov.angleRight = float(std::atan(across));
+                    v.fov.angleUp = float(std::atan(up));
+                    v.fov.angleDown = -float(std::atan(up));
+                }
+            }
             de.frame.serial = de.serial;
             std::memcpy(de.frame.headRot, f.eye[e].rot, sizeof de.frame.headRot);
             std::memcpy(de.frame.headPos, f.eye[e].pos, sizeof de.frame.headPos);

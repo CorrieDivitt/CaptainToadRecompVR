@@ -1049,6 +1049,8 @@ bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /
 }
 
 // Each draw's eye decision (gfx/vulkan/draw.cpp, where cameraEye is set); reports every 3 seconds.
+struct PlanbSize { uint32_t w = 0, h = 0; unsigned long long n[3][2] = {}; };
+static PlanbSize g_planbSizes[14];  // g_mutex
 void ct_stereo_note_draw(uint32_t width, uint32_t height, int mode, unsigned layoutDepth, int eye, float cameraEye) {
     if (!g_statsOn) return;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1057,6 +1059,21 @@ void ct_stereo_note_draw(uint32_t width, uint32_t height, int mode, unsigned lay
         if (mode == 0) ++g_stats.zeroOff;
         else if (layoutDepth) { ++g_stats.zeroLayout; g_stats.layoutTargetW = width; g_stats.layoutTargetH = height; }
         else { ++g_stats.zeroTarget; g_stats.zeroTargetW = width; g_stats.zeroTargetH = height; }
+    }
+    {
+        // plan B (session 5): the sizes of the targets drawn into, by the eye being drawn (0 none, 1 left, 2 right),
+        // with and without an eye offset: which of an eye's draws count as the screen's
+        const int who = g_planbEye.load(std::memory_order_relaxed) + 1;
+        if (who >= 0 && who < 3) {
+            PlanbSize* slot = nullptr;
+            for (PlanbSize& q : g_planbSizes)
+                if ((q.w == width && q.h == height) || !q.w) { slot = &q; break; }
+            if (slot) {
+                slot->w = width;
+                slot->h = height;
+                ++slot->n[who][cameraEye != 0 ? 1 : 0];
+            }
+        }
     }
     const auto now = std::chrono::steady_clock::now();
     if (g_lastReport.time_since_epoch().count() == 0) g_lastReport = now;
@@ -1073,4 +1090,14 @@ void ct_stereo_note_draw(uint32_t width, uint32_t height, int mode, unsigned lay
         (unsigned long long)s.applyChanged, (unsigned long long)s.cameraChanges,
         g_lateMatches.exchange(0, std::memory_order_relaxed), g_nearMisses.exchange(0, std::memory_order_relaxed), g_pixelSets.exchange(0, std::memory_order_relaxed));
     g_stats = Stats{};
+    if (g_planbSizes[0].w) {
+        char text[1400];
+        int at = 0;
+        for (const PlanbSize& q : g_planbSizes)
+            if (q.w && at < int(sizeof text) - 120)
+                at += std::snprintf(text + at, sizeof text - at, " %ux%u: none %llu/%llu, left %llu/%llu, right %llu/%llu;", q.w, q.h,
+                                    q.n[0][1], q.n[0][0], q.n[1][1], q.n[1][0], q.n[2][1], q.n[2][0]);
+        LOG("[ct stereo] plan B, draws by target size and eye being drawn (with an eye offset / without):%s", text);
+        for (PlanbSize& q : g_planbSizes) q = PlanbSize{};
+    }
 }
