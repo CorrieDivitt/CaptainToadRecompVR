@@ -85,12 +85,12 @@ REPLACEMENTS['src/gx2/gx2_core.cpp'] += [
      '// the end of a frame, then the marker turns later TV scan copies to the right eye; arg 1: wait until the\n'
      '// renderer has taken everything issued so far, so nothing of the left picture reads what the game\n'
      '// writes for the right one.\n'
-     'static uint32 g_ct_tv_color_buffer = 0;\n'
-     'extern "C" unsigned ct_gx2_tv_color_buffer() { return g_ct_tv_color_buffer; }\n'
+     'static std::vector<uint32> g_ct_tv_color_words;  // the GX2ColorBuffer of the last TV scan copy, as packed (the game passes a temporary on its stack)\n'
+     'extern "C" unsigned ct_gx2_tv_color_buffer() { return g_ct_tv_color_words.size() > 9 ? __builtin_bswap32(g_ct_tv_color_words[9]) : 0; }  // its image\n'
      'extern "C" void ct_gx2_planb(unsigned what, unsigned arg) {\n'
-     '    if (what == 0x103 && g_ct_tv_color_buffer) {\n'
+     '    if (what == 0x103 && !g_ct_tv_color_words.empty()) {\n'
      '        std::vector<uint32> p;\n'
-     '        put_struct(p, g_ct_tv_color_buffer, kColorBufferWords);\n'
+     '        p = g_ct_tv_color_words;\n'
      '        p.push_back(1);\n'
      '        emit(OP_COPY_TO_SCAN, p.data(), (uint32)p.size());\n'
      '    }\n'
@@ -101,7 +101,7 @@ REPLACEMENTS['src/gx2/gx2_core.cpp'] += [
      '    }\n'
      '}\n'
      'HLE(gx2, GX2CopyColorBufferToScanBuffer) {\n'
-     '    if (arg(c, 1) == 1) g_ct_tv_color_buffer = arg(c, 0);\n'
+     '    if (arg(c, 1) == 1) { g_ct_tv_color_words.clear(); put_struct(g_ct_tv_color_words, arg(c, 0), kColorBufferWords); }\n'
      '    std::vector<uint32> p;\n'),
 ]
 REPLACEMENTS['src/gx2/gx2_resources.cpp'] = [

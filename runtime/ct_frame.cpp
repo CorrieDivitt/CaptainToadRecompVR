@@ -152,7 +152,7 @@ extern "C" __attribute__((weak)) unsigned long long ct_gx2_draw_count();
 //   eye's scan image, TV scan copies from here on fill the right eye's, and with arg 1 the game waits
 //   until the renderer has taken everything issued so far (gx2_core.cpp, vulkan/stereo.cpp).
 extern "C" __attribute__((weak)) void ct_gx2_planb(unsigned what, unsigned arg);
-extern "C" __attribute__((weak)) unsigned ct_gx2_tv_color_buffer();  // the GX2ColorBuffer of the game's last TV scan copy
+extern "C" __attribute__((weak)) unsigned ct_gx2_tv_color_buffer();  // the image of the buffer of the game's last TV scan copy
 __attribute__((weak)) bool ct_xr_eye_views(const float* head12, float* left12, float* right12);  // ct_xr_host.cpp
 extern "C" __attribute__((weak)) void f_0235AB0C(Cpu* c);  // al::getSceneCameraInfo(r3 camera user): r3 SceneCameraInfo
 #ifdef _WIN32
@@ -380,10 +380,9 @@ bool pb_planb_frame(Cpu* c) {
     if (!told && tv) {
         told = true;
         LOG("[ct planb] build 2: the game draws each eye itself. Scene %08X, camera %08X (View at %08X), left eye %.1f %.1f %.1f, "
-            "right eye %.1f %.1f %.1f (View's place column); the left picture is copied from the TV colour buffer %08X "
-            "(%ux%u, image %08X); waiting for the renderer between the eyes: %s",
-            scene, camera, at, eye[0][3], eye[0][7], eye[0][11], eye[1][3], eye[1][7], eye[1][11], tv, ld32(tv + 4), ld32(tv + 8),
-            ld32(tv + 0x24), sync ? "on" : "off (CT_VR_PLANB_SYNC=0)");
+            "right eye %.1f %.1f %.1f (View's place column); the left picture is copied from the buffer of the game's last TV scan copy "
+            "(image %08X); waiting for the renderer between the eyes: %s",
+            scene, camera, at, eye[0][3], eye[0][7], eye[0][11], eye[1][3], eye[1][7], eye[1][11], tv, sync ? "on" : "off (CT_VR_PLANB_SYNC=0)");
     }
     const auto put = [at](const float* v) {
         for (int i = 0; i < 12; ++i) st32(at + 4 * i, f32_as_u32(v[i]));
