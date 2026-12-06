@@ -672,7 +672,14 @@ void frame_loop() {
                 q.eyeVisibility = eye ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT;
                 q.subImage.swapchain = g.swapchain[eye];
                 q.subImage.imageRect = {{0, 0}, {int32_t(g.width), int32_t(g.height)}};
-                q.pose.orientation.w = 1;
+                // session 8j: turned and placed like the course: straight ahead is the direction faced at the last recentre
+                {
+                    const double yaw = std::atan2(g.refSin, g.refCos);
+                    q.pose.orientation.x = 0;
+                    q.pose.orientation.y = float(std::sin(0.5 * yaw));
+                    q.pose.orientation.z = 0;
+                    q.pose.orientation.w = float(std::cos(0.5 * yaw));
+                }
                 // CT_VR_SCREEN_DISTANCE (metres, default 3); the width keeps the same angle of view
                 static const float distance = [] {
                     const char* e = std::getenv("CT_VR_SCREEN_DISTANCE");
@@ -680,7 +687,8 @@ void frame_loop() {
                     return d >= 0.5f && d <= 50.0f ? d : 3.0f;
                 }();
                 const float width = distance * (4.0f / 3.0f) * float(g_screenScale.load());
-                q.pose.position = {0.0f, 0.0f, -distance};
+                q.pose.position = {float(g.refPos[0] - g.refSin * distance), float(g.refPos[1]),
+                                   float(g.refPos[2] - g.refCos * distance)};  // session 8j
                 q.size = {width, width * 9.0f / 16.0f};  // the game's picture, whatever shape the eye images have
                 layers[eye] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&q);
             }
@@ -1134,6 +1142,48 @@ void ct_xr_game_frame() {
 // CT_VR_DRIVE=1: R looks from the head's place at the table and the lens stays the game's; the eyes'
 // turn away from that direction is still applied to the picture afterwards (ct_stereo.cpp).
 // CT_VR_DRIVE=0: off. Returns 0: nothing; 1: `view` replaced; 3: `view` and `lens` replaced.
+// session 8h: Captain Toad's position (ct_frame.cpp, game thread, like this function); the course starts
+// centred on him. CT_VR_START=middle: the middle of the course's objects, as before.
+int ct_toad_positions(float (*out)[3], int max);
+bool ct_iris_now(double* point);  // session 8l (ct_frame.cpp)
+unsigned long long ct_iris_serial();  // session 8n (ct_frame.cpp)
+namespace {
+const bool g_startOnToad = [] { const char* e = std::getenv("CT_VR_START"); return !(e && !std::strcmp(e, "middle")); }();
+const double g_toadHeight = [] {
+    const char* e = std::getenv("CT_VR_TOAD_HEIGHT");
+    const double v = e && *e ? std::atof(e) : 60.0;
+    return v >= -200.0 && v <= 400.0 ? v : 60.0;
+}();
+// session 8i: the size every course starts at (the player's own size applies after that)
+const double g_defaultUnits = [] {
+    const char* e = std::getenv("CT_VR_UNITS_PER_METRE");
+    const double v = e && *e ? std::atof(e) : 0.0;
+    return v >= 100.0 && v <= 100000.0 ? v : 1200.0;  // session 8j: 1200 (was 3000)
+}();
+// session 8j: CT_VR_OPENING_ZOOM=<factor> scales the opening close-up's size (1: as the flat game frames it)
+const double g_openingZoom = [] {
+    const char* e = std::getenv("CT_VR_OPENING_ZOOM");
+    const double v = e && *e ? std::atof(e) : 1.0;
+    return v >= 0.1 && v <= 10.0 ? v : 1.0;
+}();
+void default_size(const char* why) {
+    if (g_unitsPerMetre.load() == g_defaultUnits && g_reach.load() == 1.0) return;
+    LOG("[ct vr] course size back to the default %.0f game units to a metre, distance x1 (%s; was %.0f, x%.2f)", g_defaultUnits, why,
+        g_unitsPerMetre.load(), g_reach.load());
+    g_unitsPerMetre = g_defaultUnits;
+    g_reach = 1.0;
+}
+// the point to centre on: player 0, `g_toadHeight` above his feet. False: no player (not in a course).
+bool toad_point(double* at) {
+    if (!g_startOnToad) return false;
+    float pos[4][3];
+    if (ct_toad_positions(pos, 4) < 1) return false;
+    at[0] = pos[0][0];
+    at[1] = pos[0][1] + g_toadHeight;
+    at[2] = pos[0][2];
+    return std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2]);
+}
+}  // namespace
 int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     static const int mode = [] {
         const char* e = std::getenv("CT_VR_DRIVE");
@@ -1226,7 +1276,10 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             // F8: the middle of everything seen so far, at once
             if (an.probing && an.probe.set) an.course.add(an.probe.lo, an.probe.hi);
             an.probing = an.gliding = false;
-            if (an.course.set) {
+            double toad[3];
+            if (toad_point(toad)) {  // session 8h: onto Captain Toad
+                std::memcpy(an.p, toad, sizeof toad);
+            } else if (an.course.set) {
                 an.p[0] = 0.5 * (an.course.lo[0] + an.course.hi[0]);
                 an.p[2] = 0.5 * (an.course.lo[2] + an.course.hi[2]);
                 if (believable) an.p[1] = want[1];
@@ -1260,8 +1313,15 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 }
                 if (other) {
                     an.course = an.probe;
-                    glideTo(0.5 * (an.course.lo[0] + an.course.hi[0]), an.probeWant[1], 0.5 * (an.course.lo[2] + an.course.hi[2]));
-                    say("found, moving to its middle over one second", &an.course);
+                    double toad[3];
+                    if (toad_point(toad)) {  // session 8h: the course starts centred on Captain Toad
+                        default_size("a new course");  // session 8i
+                        glideTo(toad[0], toad[1], toad[2]);
+                        say("found, moving onto Captain Toad over one second", &an.course);
+                    } else {
+                        glideTo(0.5 * (an.course.lo[0] + an.course.hi[0]), an.probeWant[1], 0.5 * (an.course.lo[2] + an.course.hi[2]));
+                        say("found, moving to its middle over one second", &an.course);
+                    }
                 } else {
                     an.course.add(an.probe.lo, an.probe.hi);
                     say("is the one seen before, staying", &an.course);
@@ -1273,6 +1333,85 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 std::memcpy(an.p, an.probeWant, sizeof an.p);
                 say("not found in this view, held by the camera's own point", nullptr);
             }
+        }
+        {
+            // session 8i: the course's opening close-up (the game camera looking at Toad's head from close by)
+            static bool opening = false;
+            static double lift = 0.0;  // 1: the table point at eye height, straight ahead
+            static unsigned long long liftFrom = 0;
+            static double openSize = 0.0;  // session 8j: the size the close-up ended with
+            float tp[4][3];
+            bool now = false;
+            double headPt[3] = {0, 0, 0};
+            static unsigned long long irisSeen = 0, irisDone = 0;  // session 8n
+            static double irisCam[3] = {0, 0, 0};
+            if (g_startOnToad && ct_iris_now(headPt) && ct_iris_serial() != irisDone) {
+                // session 8n: the game set the hole once; the opening lasts while its camera stays where it was then
+                const unsigned long long id = ct_iris_serial();
+                if (id != irisSeen) {
+                    irisSeen = id;
+                    std::memcpy(irisCam, cam, sizeof irisCam);
+                }
+                double moved = 0;
+                for (int k = 0; k < 3; ++k) moved += (cam[k] - irisCam[k]) * (cam[k] - irisCam[k]);
+                if (std::sqrt(moved) < 50.0) now = true;
+                else irisDone = id;
+            } else if (g_startOnToad && ct_toad_positions(tp, 4) >= 1) {  // session 8n: the 8i close-up test, back on (1-1)
+                headPt[0] = tp[0][0];
+                headPt[1] = tp[0][1] + 120.0;
+                headPt[2] = tp[0][2];
+                double dt = 0, dc = 0;
+                for (int k = 0; k < 3; ++k) {
+                    const double tg = cam[k] + double(targetAway) * ahead[k];
+                    dt += (tg - headPt[k]) * (tg - headPt[k]);
+                    dc += (cam[k] - headPt[k]) * (cam[k] - headPt[k]);
+                }
+                now = std::sqrt(dt) < 150.0 && std::sqrt(dc) < 1200.0 && std::isfinite(dt + dc);
+            }
+            if (now && !opening) {
+                default_size("the course's opening");
+                LOG("[ct vr] the course's opening iris: the game's point on Captain Toad (%.0f, %.0f, %.0f) held straight ahead at eye height",
+                    headPt[0], headPt[1], headPt[2]);
+            }
+            if (!now && opening) {
+                double toad[3];
+                if (toad_point(toad)) glideTo(toad[0], toad[1], toad[2]);
+                liftFrom = g_gameFrames;
+                LOG("[ct vr] the opening close-up is over: Captain Toad's middle to the table point over one second");
+            }
+            opening = now;
+            if (opening) {
+                std::memcpy(an.p, headPt, sizeof headPt);
+                an.gliding = false;
+                lift = 1.0;
+                // session 8j: framed as the flat game frames it. The game's view is 35 degrees tall at 16:9 (about
+                // 59 degrees across) and Toad's head is `camDist` from it; here the 2D layers (the iris) are on the
+                // HUD panel, and his head is the table distance away.
+                double camDist = 0;
+                for (int k = 0; k < 3; ++k) camDist += (cam[k] - headPt[k]) * (cam[k] - headPt[k]);
+                camDist = std::sqrt(camDist);
+                camDist = std::fmin(camDist, 540.0);  // session 8o: every opening framed like 1-1's close-up
+                const double gameAcross = 2.0 * std::tan(17.5 * 3.14159265358979 / 180.0) * 16.0 / 9.0;
+                const double panelAngle = 2.0 * std::atan(0.5 * g_layout.hud[1] / g_layout.hud[0]);
+                // session 8k: his head at the panel's distance (+5 cm), so it lines up with the iris from any head place
+                const double size = g_openingZoom * camDist * gameAcross / ((g_layout.hud[0] + 0.05) * panelAngle);
+                if (std::isfinite(size) && size >= 100.0 && size <= 100000.0) {
+                    if (openSize == 0.0)
+                        LOG("[ct vr] the opening close-up framed as in the flat game: %.0f game units to a metre (game camera %.0f units from his head)",
+                            size, camDist);
+                    openSize = size;
+                    g_unitsPerMetre = size;
+                }
+            } else if (lift > 0.0) {
+                const double u = double(g_gameFrames - liftFrom) / 60.0;
+                const double w = u >= 1.0 ? 1.0 : u * u * (3.0 - 2.0 * u);
+                lift = 1.0 - w;
+                if (openSize > 0.0) g_unitsPerMetre = openSize + w * (g_defaultUnits - openSize);  // session 8j: to the default size
+                if (u >= 1.0) openSize = 0.0;
+            }
+            g_gameFrame.table[1] = -g_layout.table[1] * g_reach.load() * (1.0 - lift);
+            // session 8k: and at the HUD panel's distance during the close-up
+            g_gameFrame.table[2] = -(g_layout.table[0] * g_reach.load() * (1.0 - lift) + (g_layout.hud[0] + 0.05) * lift);
         }
         if (an.gliding) {
             const double u = double(g_gameFrames - an.glideStart) / 60.0;

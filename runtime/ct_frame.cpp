@@ -11,6 +11,7 @@
 #include "audio_out.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -657,7 +658,271 @@ extern "C" void hook_02290CD0(Cpu* c) {
     g_pb.subDraws += pb_draws() - d0;
 }
 
+// session 8c: Toad's position (P5.6 step 1), logging only. StageScene +0x68 = LiveActorKit; the kit's
+// PlayerHolder (Switch +0x48, so +0x24 expected here; checked, and searched for if wrong): +0 entries of
+// 0xC bytes (entry +0 = the player actor), +4 capacity, +8 count. A player's position: al::getTrans
+// (0233AE14) = [actor+0x28] -> x, y, z. Once a second: each player, and the game camera's own place and
+// target (not the headset's), so a short walk shows how well the camera target follows Toad.
+namespace {
+uint32_t g_toad_holder = 0, g_toad_kit = 0;
+unsigned long long g_toad_frame = ~0ull;
+int g_toad_lines = 0, g_toad_notes = 0;
+bool toad_holder_ok(uint32_t h) {
+    if (!pb_guest(h)) return false;
+    const uint32_t entries = ld32(h), capacity = ld32(h + 4), count = ld32(h + 8);
+    // session 8g: capacity up to 64; the scene-info back-pointer check dropped
+    if (!pb_guest(entries) || capacity == 0 || capacity > 64 || count == 0 || count > capacity) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t actor = ld32(entries + i * 0xC);
+        if (!pb_guest(actor)) return false;
+        if (!pb_guest(ld32(actor + 0x28))) return false;
+    }
+    return true;
+}
+// session 8d: why a holder-like triple fails the check (0: passes)
+int toad_why(uint32_t h) {
+    if (!pb_guest(h)) return 1;
+    const uint32_t entries = ld32(h), capacity = ld32(h + 4), count = ld32(h + 8);
+    if (!pb_guest(entries)) return 2;
+    if (capacity == 0 || capacity > 8 || count == 0 || count > capacity) return 3;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t actor = ld32(entries + i * 0xC);
+        if (!pb_guest(actor)) return 4;
+        const uint32_t info = ld32(actor + 0x7C);
+        if (!pb_guest(info)) return 5;
+        if (ld32(info + 0x10) != h) return 6;
+        if (!pb_guest(ld32(actor + 0x28))) return 7;
+    }
+    return 0;
+}
+// session 8d: log every holder-like triple within two pointer steps of the kit, once per kit
+void toad_search_log(uint32_t kit) {
+    static uint32_t searched = 0;
+    static int kits = 0;
+    if (kit == searched || kits >= 6) return;
+    searched = kit;
+    ++kits;
+    static const char* why[] = {"passes", "", "entries not a pointer", "capacity/count out of range", "a player not a pointer",
+                                "its scene info not a pointer", "its scene info +0x10 is not this holder", "its position not a pointer"};
+    int lines = 0;
+    auto look = [&](uint32_t h, const char* path, uint32_t o1, uint32_t o2) {
+        if (!pb_guest(h) || !pb_guest(ld32(h))) return;
+        const uint32_t cap = ld32(h + 4), cnt = ld32(h + 8);
+        if (cap == 0 || cap > 8 || cnt == 0 || cnt > cap || lines >= 40) return;
+        ++lines;
+        const int w = toad_why(h);
+        const uint32_t a0 = ld32(ld32(h));
+        const uint32_t si = pb_guest(a0) ? ld32(a0 + 0x7C) : 0;
+        LOG("[ct toad] search kit %08X: %s+0x%X%s0x%X -> %08X {%08X, %u, %u}: %s (player 0 %08X, its +0x7C %08X, that +0x10 %08X)",
+            kit, path, o1, o2 == 0xFFFFFFFF ? "" : "->+", o2 == 0xFFFFFFFF ? 0 : o2, h, ld32(h), cap, cnt, why[w], a0, si,
+            pb_guest(si) ? ld32(si + 0x10) : 0);
+    };
+    for (uint32_t o1 = 0; o1 < 0x100; o1 += 4) {
+        const uint32_t p1 = ld32(kit + o1);
+        if (!pb_guest(p1)) continue;
+        look(p1, "kit", o1, 0xFFFFFFFF);
+        for (uint32_t o2 = 0; o2 < 0x100; o2 += 4) look(ld32(p1 + o2), "kit", o1, o2);
+    }
+    LOG("[ct toad] search kit %08X done: %d holder-like triples", kit, lines);
+}
+// session 8e: scan memory within 64 MiB of the kit for holder-shaped data; logs up to 30, returns the
+// first that passes every check (0: none)
+uint32_t toad_scan(uint32_t kit) {
+    static const char* why[] = {"passes", "", "entries not a pointer", "capacity/count out of range", "a player not a pointer",
+                                "its scene info not a pointer", "its scene info +0x10 is not this holder", "its position not a pointer"};
+    const auto t0 = PbClock::now();
+    const uint32_t lo = std::max<uint32_t>(mem::kMem2Start, kit > 0x04000000u ? (kit - 0x04000000u) & ~3u : 0);
+    const uint32_t hi = std::min<uint32_t>(mem::kMem2End - 0x100, kit + 0x04000000u);
+    uint32_t pass = 0;
+    int logged = 0, shapes = 0;
+    for (uint32_t h = lo; h < hi; h += 4) {
+        const uint32_t cap = ld32(h + 4);
+        if (cap == 0 || cap > 8) continue;
+        const uint32_t cnt = ld32(h + 8);
+        if (cnt == 0 || cnt > cap) continue;
+        const uint32_t entries = ld32(h);
+        if (!pb_guest(entries) || !pb_guest(ld32(entries))) continue;
+        ++shapes;
+        const int w = toad_why(h);
+        if (w == 0 && !pass) pass = h;
+        if (w == 6 && !pass) {  // session 8f: the scene info of an actor-like object: its +0x10 checked as the holder
+            const uint32_t h2 = ld32(ld32(ld32(entries) + 0x7C) + 0x10);
+            const int w2 = toad_why(h2);
+            static int told = 0;
+            if (told < 10) {
+                ++told;
+                LOG("[ct toad] scan: %08X's first entry %08X has scene info %08X; its +0x10 %08X {%08X, %u, %u}: %s", h, ld32(entries),
+                    ld32(ld32(entries) + 0x7C), h2, pb_guest(h2) ? ld32(h2) : 0, pb_guest(h2) ? ld32(h2 + 4) : 0,
+                    pb_guest(h2) ? ld32(h2 + 8) : 0, why[w2]);
+            }
+            if (w2 == 0) pass = h2;
+        }
+        if (w >= 5 && logged < 30) {  // a pointer to something in the first entry: worth a line
+            ++logged;
+            const uint32_t a0 = ld32(entries), si = ld32(a0 + 0x7C);
+            LOG("[ct toad] scan: %08X {%08X, %u, %u}: %s (player 0 %08X, its +0x28 %08X, +0x7C %08X, that +0x10 %08X)", h, entries,
+                cap, cnt, why[w], a0, ld32(a0 + 0x28), si, pb_guest(si) ? ld32(si + 0x10) : 0);
+        }
+    }
+    LOG("[ct toad] scan of %08X-%08X: %d holder shapes, %s, %.0f ms", lo, hi, shapes, pass ? "one passes every check" : "none passes",
+        pb_ms(t0));
+    return pass;
+}
+}  // namespace
+// The players' positions as the game holds them this frame: number found (0: none), up to `max`.
+int ct_toad_positions(float (*out)[3], int max) {
+    if (!pb_guest(g_toad_holder) || !toad_holder_ok(g_toad_holder)) return 0;
+    const uint32_t entries = ld32(g_toad_holder), count = ld32(g_toad_holder + 8);
+    int n = 0;
+    for (uint32_t i = 0; i < count && n < max; ++i, ++n) {
+        const uint32_t trans = ld32(ld32(entries + i * 0xC) + 0x28);
+        for (int k = 0; k < 3; ++k) out[n][k] = u32_as_f32(ld32(trans + 4 * k));
+    }
+    return n;
+}
+void ct_toad_probe(Cpu* c) {
+    if (g_toad_frame == g_ct_lens_frame) return;  // once a game frame (plan B draws the scene twice)
+    g_toad_frame = g_ct_lens_frame;
+    const uint32_t scene = c->r[3];
+    const uint32_t kit = pb_guest(scene) ? ld32(scene + 0x68) : 0;
+    if (!pb_guest(kit)) return;
+    {  // session 8g: once per kit, what [kit+0x28] holds
+        static uint32_t dumped = 0;
+        static int dumps = 0;
+        if (dumped != kit && dumps < 8) {
+            dumped = kit;
+            ++dumps;
+            const uint32_t h = ld32(kit + 0x28);
+            const uint32_t e = pb_guest(h) ? ld32(h) : 0, a = pb_guest(e) ? ld32(e) : 0, t = pb_guest(a) ? ld32(a + 0x28) : 0;
+            LOG("[ct toad] kit %08X +0x28 = %08X {%08X, %u, %u}; player 0 %08X, its +0x28 %08X -> (%g, %g, %g), its +0x7C %08X",
+                kit, h, e, pb_guest(h) ? ld32(h + 4) : 0, pb_guest(h) ? ld32(h + 8) : 0, a, t, pb_guest(t) ? u32_as_f32(ld32(t)) : 0.0f,
+                pb_guest(t) ? u32_as_f32(ld32(t + 4)) : 0.0f, pb_guest(t) ? u32_as_f32(ld32(t + 8)) : 0.0f, pb_guest(a) ? ld32(a + 0x7C) : 0);
+        }
+    }
+    if (kit != g_toad_kit || !toad_holder_ok(g_toad_holder)) {
+        g_toad_kit = kit;
+        g_toad_holder = 0;
+        uint32_t found = 0, at = 0;
+        if (toad_holder_ok(ld32(kit + 0x28))) found = ld32(kit + 0x28), at = 0x28;  // session 8g: as 02291084 reads it
+        for (uint32_t o = 0; !found && o < 0xC0; o += 4)
+            if (toad_holder_ok(ld32(kit + o))) found = ld32(kit + o), at = o;
+        if (!found) {
+            // session 8d: from the 60th frame of a scene on, log where holder-like data is, once per kit
+            static uint32_t kitSeen = 0;
+            static unsigned long long since = 0;
+            if (kitSeen != kit) kitSeen = kit, since = g_ct_lens_frame;
+            if (g_ct_lens_frame - since > 60) {
+                toad_search_log(kit);
+                static uint32_t scanned = 0;
+                static int scans = 0;
+                if (scanned != kit && scans < 6) {  // session 8e
+                    scanned = kit;
+                    ++scans;
+                    if (const uint32_t h = toad_scan(kit)) {
+                        g_toad_holder = h;
+                        LOG("[ct toad] scene %08X, actor kit %08X: player holder %08X found by the scan, %u of %u players", scene, kit, h,
+                            ld32(h + 8), ld32(h + 4));
+                    }
+                }
+            }
+            return;  // no player yet (the course is still loading): tried again next frame
+        }
+        g_toad_holder = found;
+        if (g_toad_notes < 20) {
+            ++g_toad_notes;
+            LOG("[ct toad] scene %08X, actor kit %08X: player holder %08X at kit+0x%X%s, %u of %u players", scene, kit, found, at,
+                at == 0x28 ? " (as the game's own code reads it)" : " (NOT the expected +0x28)", ld32(found + 8), ld32(found + 4));
+        }
+    }
+    static auto last = PbClock::now();
+    if (PbClock::now() - last < std::chrono::seconds(1) || g_toad_lines >= 300) return;
+    last = PbClock::now();
+    ++g_toad_lines;
+    float pos[4][3];
+    const int n = ct_toad_positions(pos, 4);
+    // the game camera of view 0 (its own place and target)
+    float cam[3] = {0, 0, 0}, tgt[3] = {0, 0, 0};
+    bool haveCam = false;
+    if (f_0235AB0C) {
+        const Cpu saved = *c;
+        c->r[3] = scene + 0xC;
+        f_0235AB0C(c);
+        const uint32_t info = c->r[3];
+        *c = saved;
+        const uint32_t table = pb_guest(info) ? ld32(info + 4) : 0;
+        const uint32_t v0 = pb_guest(table) ? ld32(table) : 0;
+        const uint32_t camera = pb_guest(v0) ? ld32(v0 + 8) : 0;
+        if (pb_guest(camera)) {
+            haveCam = true;
+            for (int k = 0; k < 3; ++k) {
+                cam[k] = u32_as_f32(ld32(camera + 0x34 + 4 * k));
+                tgt[k] = u32_as_f32(ld32(camera + 0x40 + 4 * k));
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        const float dx = tgt[0] - pos[i][0], dy = tgt[1] - pos[i][1], dz = tgt[2] - pos[i][2];
+        const float ex = cam[0] - pos[i][0], ey = cam[1] - pos[i][1], ez = cam[2] - pos[i][2];
+        LOG("[ct toad] player %d of %d at (%.0f, %.0f, %.0f); game camera at (%.0f, %.0f, %.0f), target (%.0f, %.0f, %.0f): "
+            "target %.0f units from the player (%.0f, %.0f, %.0f), camera %.0f units away%s",
+            i, n, pos[i][0], pos[i][1], pos[i][2], cam[0], cam[1], cam[2], tgt[0], tgt[1], tgt[2],
+            std::sqrt(dx * dx + dy * dy + dz * dz), dx, dy, dz, std::sqrt(ex * ex + ey * ey + ez * ez),
+            haveCam ? "" : " (no camera found)");
+    }
+}
+
+// session 8l: the opening iris. StageScene's control (022916A8) sets the start wipe's hole every frame the
+// wipe runs, at the layout position of the player's point (the player + the vector at 10109240) as the game
+// camera sees it. In VR that camera is the headset's, so the hole is put at the layout's centre instead
+// (the middle of the HUD panel, straight ahead), and the course holds that same point straight ahead
+// (ct_xr_host.cpp, ct_iris_now).
+extern "C" __attribute__((weak)) void f_0229D1CC_orig(Cpu* c);
+namespace {
+unsigned long long g_iris_frame = 0;  // the game frame the hole was last set in (0: never)
+}  // namespace
+// True while the game is setting the iris hole (this game frame or the one before); `point`: the game's
+// point for it (player 0 + the offset).
+bool ct_iris_now(double* point) {
+    if (!g_iris_frame || g_ct_lens_frame > g_iris_frame + 180) return false;  // session 8n: set once; up to 3 s after
+    float pos[4][3];
+    if (ct_toad_positions(pos, 4) < 1) return false;
+    for (int k = 0; k < 3; ++k) point[k] = double(pos[0][k]) + double(u32_as_f32(ld32(0x10109240u + 4 * k)));
+    return std::isfinite(point[0] + point[1] + point[2]);
+}
+// session 8n: which setting of the hole (the game frame it was set in)
+unsigned long long ct_iris_serial() { return g_iris_frame; }
+extern "C" void hook_0229D1CC(Cpu* c) {
+    const uint32_t at = c->r[4];
+    const bool driven = g_ct_lens_driven != 0 && g_ct_lens_frame <= g_ct_lens_driven + 2;  // the headset drives the course camera
+    {  // session 8m: the first calls, whatever they hold
+        static int calls = 0;
+        if (calls < 6) {
+            ++calls;
+            LOG("[ct iris] call %d: keeper %08X, position at %08X, from %08X, headset driving %d", calls, c->r[3], at, c->lr, driven ? 1 : 0);
+        }
+    }
+    // session 8m: the position is on the caller's stack: the runtime's area (guest stacks) or MEM1
+    const bool mem1 = (at >= mem::kRuntimeStart && at < mem::kRuntimeEnd - 8) || (at >= mem::kMem1 && at < mem::kMem1 + mem::kMem1Size - 8);
+    if (pb_guest(at) || mem1) {
+        const bool first = !g_iris_frame || g_ct_lens_frame > g_iris_frame + 30;
+        g_iris_frame = g_ct_lens_frame;
+        static int told = 0;
+        if (first && told < 40) {
+            ++told;
+            LOG("[ct iris] the start wipe's hole at layout (%.1f, %.1f) as the game worked it out; offset above the player (%.0f, %.0f, %.0f)%s",
+                u32_as_f32(ld32(at)), u32_as_f32(ld32(at + 4)), u32_as_f32(ld32(0x10109240u)), u32_as_f32(ld32(0x10109244u)),
+                u32_as_f32(ld32(0x10109248u)), driven ? "; in VR put at the centre (0, 0)" : "");
+        }
+        if (driven) {
+            st32(at, 0);
+            st32(at + 4, 0);
+        }
+    }
+    if (f_0229D1CC_orig) f_0229D1CC_orig(c);
+}
+
 extern "C" void hook_02290ABC(Cpu* c) {
+    ct_toad_probe(c);  // session 8c
     // build 2b: inside the sequence's draw in the headset, this is one eye's picture
     if (g_pb_outer == 1 && pb_planb_begin(c)) g_pb_outer = 2;
     if (g_pb_outer == 2 || g_pb_outer == 3) {
