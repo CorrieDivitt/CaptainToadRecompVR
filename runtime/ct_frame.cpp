@@ -96,6 +96,37 @@ __attribute__((weak)) int ct_xr_drive_camera(float* view, float pivot, float* le
 // Written only while the four numbers there look like such a lens.
 static uint32_t g_ct_layer_object[2] = {0, 0};
 static float g_ct_lens_wanted[2] = {0, 0};  // tangents of the half angles, across and up; 0: none
+// Session 7a: the game's own numbers of each object we changed, to give them back when the headset no
+// longer drives a camera (after a course the course book was drawn with the headset's lens).
+struct CtLensSaved { uint32_t object = 0; float aspect = 0, degrees = 0, ourAspect = 0, ourDegrees = 0; };
+static CtLensSaved g_ct_lens_saved[2];
+static unsigned long long g_ct_lens_frame = 0, g_ct_lens_driven = 0;  // game frames; the last one with a driven lens
+static void ct_lens_restore(const char* why, bool writeBack) {
+    const bool wanted = g_ct_lens_wanted[0] > 0 || g_ct_lens_wanted[1] > 0;
+    g_ct_lens_wanted[0] = g_ct_lens_wanted[1] = 0;
+    static int logs = 0;
+    for (int layer = 0; layer < 2; ++layer) {
+        CtLensSaved& v = g_ct_lens_saved[layer];
+        if (!v.object) continue;
+        const float a = u32_as_f32(ld32(v.object + 0x130)), d = u32_as_f32(ld32(v.object + 0x134));
+        // the old scene's object may already be freed: only written back when not leaving it
+        const bool ours = writeBack && std::fabs(a - v.ourAspect) < 1e-4f && std::fabs(d - v.ourDegrees) < 1e-3f;
+        if (ours) {
+            st32(v.object + 0x130, f32_as_u32(v.aspect));
+            st32(v.object + 0x134, f32_as_u32(v.degrees));
+        }
+        if (logs < 20) {
+            ++logs;
+            LOG("[ct camera] layer %d object %08X: the game's own lens back (%s): %s", layer, v.object, why,
+                ours ? "put back" : writeBack ? "the game had already changed it, left alone" : "object of the old scene, forgotten");
+        }
+        v = CtLensSaved{};
+    }
+    if (wanted && logs < 20) {
+        ++logs;
+        LOG("[ct camera] headset lens no longer written (%s)", why);
+    }
+}
 static void ct_write_lens(const char* when) {
     if (!(g_ct_lens_wanted[0] > 0) || !(g_ct_lens_wanted[1] > 0)) return;
     for (int layer = 0; layer < 2; ++layer) {
@@ -120,6 +151,14 @@ static void ct_write_lens(const char* when) {
             LOG("[ct camera] layer %d lens (%s): the game's %.1f degrees tall, aspect %.3f (in use: %.1f degrees, aspect %.3f) -> %.1f degrees, aspect %.3f",
                 layer, when, degrees, was, f(0x10C) * 57.29578f, f(0x11C), tall, aspect);
         }
+        CtLensSaved& sv = g_ct_lens_saved[layer];
+        if (sv.object != o) {
+            sv.object = o;
+            sv.aspect = was;
+            sv.degrees = degrees;
+        }
+        sv.ourAspect = aspect;
+        sv.ourDegrees = tall;
         st32(o + 0x130, f32_as_u32(aspect));
         st32(o + 0x134, f32_as_u32(tall));
     }
@@ -174,12 +213,13 @@ bool g_pb_second = false;  // inside the second drawMain of a frame
 bool g_pb_double = false;  // Insert: drawMain twice a frame
 bool g_pb_census = false;  // the next double frame compares memory
 bool g_pb_planb = false;   // inside a plan B frame's two scene draws
+bool g_pb_blocked = false; // session 7f: a new scene was set up; no plan B until a 3D view is drawn outside plan B
 // Session 6: which eye the game draws first (in view slot 0); the other is drawn second, in slot 1.
 // CT_VR_PLANB_SWAP=1 starts with the right eye first; End switches while playing (logged).
 bool g_pb_swap = [] { const char* e = std::getenv("CT_VR_PLANB_SWAP"); return e && e[0] == '1'; }();
 int g_pb_first = 0;        // the eye of this frame's first picture
 unsigned g_pb_shake_frames = 0, g_pb_shake_set = 0;  // camera shake (session 6): frames with a shake, offsets written
-struct PbCam { uint32_t camera = 0, out = 0; };
+struct PbCam { uint32_t camera = 0, out = 0; unsigned long long driven = 0; };  // driven: game frame + 1 of the last driven update (session 7b)
 PbCam g_pb_cams[4];        // the layer cameras and where each one's View is written (hook_022CBCAC)
 // the counters build 1 saw move by one per drawMain call (level 1, heap addresses of that run)
 const uint32_t kPbCounters[6] = {0x38AD9BF4u, 0x38AD9CD4u, 0x38AE2D24u, 0x38AD9CC0u, 0x38AE2D10u, 0x38A3A668u};
@@ -367,6 +407,11 @@ void pb_note_camera(uint32_t camera, uint32_t out) {
         }
     g_pb_cams[0] = {camera, out};
 }
+// session 7b: the headset drove this camera's View in this game frame
+void pb_note_driven(uint32_t camera) {
+    for (PbCam& k : g_pb_cams)
+        if (k.camera == camera) k.driven = g_ct_lens_frame + 1;
+}
 bool pb_planb_on() {
     static const bool on = [] { const char* e = std::getenv("CT_VR_PLANB"); return !(e && e[0] == '0'); }();
     return on && ct_gx2_planb && ct_xr_eye_views && f_0235AB0C && f_023CEDBC_orig && f_02290ABC_orig && f_02297CCC_orig;
@@ -402,9 +447,29 @@ bool pb_planb_begin(Cpu* c) {
     if (!pb_guest(v0) || !pb_guest(ld32(table + 4))) return false;
     const uint32_t camera = ld32(v0 + 8);
     uint32_t at = 0;
+    bool driven = false;
     for (const PbCam& k : g_pb_cams)
-        if (k.camera == camera) at = k.out;
+        if (k.camera == camera) {
+            at = k.out;
+            driven = k.driven != 0;  // session 7d: driven at least once since its scene was set up (a pause stops its updates)
+        }
     if (!pb_guest(camera) || !pb_guest(at)) return false;
+    if (g_pb_blocked) {
+        static int told = 0;
+        if (told < 6) {
+            ++told;
+            LOG("[ct planb] scene %08X: a new scene was set up and no 3D view drawn since; drawn as usual, not per eye", scene);
+        }
+        return false;
+    }
+    if (!driven) {
+        static int told = 0;
+        if (told < 6) {
+            ++told;
+            LOG("[ct planb] scene %08X: its camera %08X was never driven by the headset in this scene; drawn as usual, not per eye", scene, camera);
+        }
+        return false;
+    }
     PbEyes& y = g_pb_eyes;
     for (int i = 0; i < 12; ++i) y.head[i] = u32_as_f32(ld32(at + 4 * i));
     if (!ct_xr_eye_views(y.head, y.eye[0], y.eye[1])) return false;
@@ -548,6 +613,20 @@ extern "C" void hook_023CEDBC(Cpu* c) {
     if (g_pb_planb)
         for (int i = 0; i < 6; ++i) counters[i] = ld32(kPbCounters[i]);
     if (g_pb_planb) pb_shake(info);  // session 6: the same (or no) camera shake in both eyes
+    if (!g_pb_planb && view == 0 && g_pb_blocked) {  // session 7f: 3D views drawn the usual way in 10 frames running: plan B may start
+        static unsigned long long lastFrame = 0;
+        static int run = 0;
+        if (lastFrame != g_ct_lens_frame) {
+            run = lastFrame + 1 == g_ct_lens_frame ? run + 1 : 1;
+            lastFrame = g_ct_lens_frame;
+        }
+        if (run >= 10) {
+            g_pb_blocked = false;
+            run = 0;
+            static int told = 0;
+            if (told < 10) { ++told; LOG("[ct planb] 3D views drawn in 10 frames running after the new scene: plan B frames allowed again"); }
+        }
+    }
     f_023CEDBC_orig(c);
     if (swapped) st32(table + 4, was);
     if (g_pb_planb) {
@@ -719,6 +798,10 @@ extern "C" void hook_02297CCC(Cpu* c) {
 extern "C" void hook_02420F10(Cpu* c) {
     ct_planb_frame();  // plan B, build 1: the Insert key and the 3-second line
     if (ct_xr_game_frame) ct_xr_game_frame();  // the eyes for this game frame's camera
+    ++g_ct_lens_frame;
+    if ((g_ct_lens_wanted[0] > 0 || g_ct_lens_saved[0].object || g_ct_lens_saved[1].object) &&
+        g_ct_lens_frame - g_ct_lens_driven > 30)
+        ct_lens_restore("no camera driven by the headset for 30 frames", true);
     ct_write_lens("frame start");
     ct_background_pause();
     ss::ct_service(c);
@@ -741,7 +824,27 @@ extern "C" void hook_023734F8(Cpu* c) {
                 h = u32_as_f32(ld32(rect + 12)) - u32_as_f32(ld32(rect + 4));
     f_023734F8_orig(c);
     // r3 as the function leaves it: the object whose +0x130 is the aspect (what the line below writes)
-    if (layer < 2) g_ct_layer_object[layer] = c->r[3];
+    if (layer < 2) {
+        // a new scene's layer object starts with the game's own lens (session 7a)
+        if (g_ct_layer_object[layer] && g_ct_layer_object[layer] != c->r[3] &&
+            (g_ct_lens_wanted[0] > 0 || g_ct_lens_saved[layer].object))
+            ct_lens_restore("a new scene set up its camera", false);
+        // session 7d: and no camera of the old scene counts for plan B any more
+        if (g_ct_layer_object[layer] != c->r[3]) {
+            int had = 0;
+            for (PbCam& k : g_pb_cams) {
+                had += k.camera != 0;
+                k = PbCam{};
+            }
+            g_pb_blocked = true;  // session 7f
+            static int told = 0;
+            if (had && told < 10) {
+                ++told;
+                LOG("[ct planb] a new scene set up layer %u (object %08X): %d cameras of the old scene forgotten", layer, c->r[3], had);
+            }
+        }
+        g_ct_layer_object[layer] = c->r[3];
+    }
     float want = aspect::game();
     // Captain Toad VR (CT_VR=1): the headset draws each eye with its own frustum whatever lens the game
     // uses (ct_stereo.cpp), so a wider game lens only changes what the game decides to draw. Headset test
@@ -805,13 +908,34 @@ extern "C" void hook_022CBCAC(Cpu* c) {
         ++logged;
         LOG("[ct camera] update: camera %08X, View to %08X, target %.0f units away", camera, out, pivot);
     }
+    // session 7c: small 3D scenes of the menus (the course book's camera: 10 units from the origin,
+    // target 10 units ahead) keep the game's own camera; only course cameras are driven by the head
+    static const float minPivot = [] {
+        const char* e = std::getenv("CT_VR_MIN_PIVOT");
+        const float v = e && *e ? float(std::atof(e)) : 50.0f;
+        return v >= 0.0f ? v : 50.0f;
+    }();
+    if (!(pivot >= minPivot)) {
+        static uint32_t told[8];
+        static int nTold = 0;
+        bool known = false;
+        for (int i = 0; i < nTold; ++i) known = known || told[i] == camera;
+        if (!known && nTold < 8) {
+            told[nTold++] = camera;
+            LOG("[ct camera] camera %08X: target %.1f units ahead (under %.0f, CT_VR_MIN_PIVOT): a menu's 3D scene, left as the game made it",
+                camera, pivot, minPivot);
+        }
+        return;
+    }
     float lens[2] = {u32_as_f32(ld32(camera + 0x5C)), u32_as_f32(ld32(camera + 0x5C + 0x14))};
     const int did = ct_xr_drive_camera(view, pivot, lens, camera);
     if (!did) return;
+    pb_note_driven(camera);
     for (int i = 0; i < 12; ++i) st32(out + 4 * i, f32_as_u32(view[i]));
     if (!(did & 2)) return;
     g_ct_lens_wanted[0] = lens[0];
     g_ct_lens_wanted[1] = lens[1];
+    g_ct_lens_driven = g_ct_lens_frame;
     ct_write_lens("camera update");
 }
 

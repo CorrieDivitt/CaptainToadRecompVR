@@ -65,6 +65,10 @@ struct Camera {
 };
 std::mutex g_mutex;
 Camera g_camera;
+// session 7e: frames counted at ct_stereo_set_eyes, and the frame the camera was last seen in (g_mutex)
+std::atomic<uint64_t> g_frameNo{0}, g_planbSeen{0};  // session 7f: atomic; the last frame with a plan B eye
+uint64_t g_cameraSeen = 0;
+bool g_cameraGone = false;
 bool g_loggedCamera = false;
 uint64_t g_cameraId = 0;
 // The headset's eyes for the frame being drawn (ct_stereo_set_eyes) and the matrices made from them for
@@ -288,7 +292,10 @@ void observe_locked(const float* f, size_t n) {
             CtVrFrame drivenFrame{};
             const bool isDriven = g_lookup && g_lookup(v, &drivenFrame);
             if (!(p0 > 0) || (!isDriven && (p1 / p0 < 1.2f || p1 / p0 > 4.0f))) continue;
-            if (g_camera.valid && !std::memcmp(g_camera.vp, vp, sizeof g_camera.vp)) return;
+            if (g_camera.valid && !std::memcmp(g_camera.vp, vp, sizeof g_camera.vp)) {
+                g_cameraSeen = g_frameNo;
+                return;
+            }
             Camera c;
             std::memcpy(c.vp, vp, sizeof c.vp);
             if (!invert4(c.vp, c.inv)) continue;
@@ -345,6 +352,7 @@ void observe_locked(const float* f, size_t n) {
                 std::memcpy(o.sky, g_matrices.sky, sizeof o.sky);
             }
             g_camera = c;
+            g_cameraSeen = g_frameNo;
             ++g_stats.cameraChanges;
             if (g_traceFrame.load(std::memory_order_relaxed) > 0) {
                 std::lock_guard<std::mutex> tl(g_traceMutex);
@@ -475,6 +483,21 @@ Snapshot snapshot() {
     Snapshot s;
     s.c = g_camera;
     const bool driven = g_camera.driven;
+    // session 7e: a camera not seen in the uniforms for 30 frames is gone (the course was left)
+    // session 7f: a plan B eye counts as seeing it (a pause draws no 3D view, the eye pictures keep the course)
+    // session 7g: no longer (the owner wants a pause full screen); only the camera itself counts, 5 frames
+    const uint64_t seen = g_cameraSeen;
+    const bool gone = g_camera.valid && g_frameNo > seen + 5;
+    if (gone != g_cameraGone) {
+        g_cameraGone = gone;
+        static int told = 0;
+        if (told < 20) {
+            ++told;
+            LOG("[ct stereo] %s", gone ? "no course camera for 5 frames: frames are no longer placed in the room (layouts drawn as the game draws them)"
+                                       : "the course camera is seen again");
+        }
+    }
+    if (gone) return s;
     if (!g_camera.valid || !g_camera.lens || (!driven && !g_eyes.valid)) return s;
     const uint64_t eyesId = driven ? 0 : g_eyes.id;  // a driven camera carries its own eyes
     if (!g_matrices.valid || g_matrices.camera != g_camera.id || g_matrices.eyes != eyesId) {
@@ -625,6 +648,7 @@ void ct_stereo_set_eyes(const CtVrFrame* frame) {
         g_boxCount = 0;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    ++g_frameNo;  // session 7e
     g_eyes.valid = frame != nullptr && frame->unitsPerMetre > 0;
     ++g_eyes.id;
     if (g_eyes.valid) g_eyes.f = *frame;
@@ -698,7 +722,10 @@ bool pixel_rules_on() {
 // eyes are both that eye (as in the F6 comparison capture), so their matrices only get the eye's lens;
 // a matrix still made with the head's View gets that eye's offset, as before plan B.
 static std::atomic<int> g_planbEye{-1};
-void ct_stereo_planb_eye(int eye) { g_planbEye.store(eye, std::memory_order_relaxed); }
+void ct_stereo_planb_eye(int eye) {
+    g_planbEye.store(eye, std::memory_order_relaxed);
+    if (eye >= 0) g_planbSeen.store(g_frameNo.load(std::memory_order_relaxed), std::memory_order_relaxed);  // session 7f
+}
 int ct_stereo_planb_eye_now() { return g_planbEye.load(std::memory_order_relaxed); }  // ct_uniform_dump.cpp
 // Session 6 diagnostic: CT_SKIP_SHADERS=<hex>[,<hex>...] drops every draw whose vertex or pixel shader key is listed
 // (draw.cpp, render thread), to see whether a draw makes a fault. Delete switches the skip off and on; every switch

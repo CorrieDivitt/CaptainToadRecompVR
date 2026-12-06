@@ -806,7 +806,7 @@ void ct_xr_record() {
     const unsigned drivenSerial = ct_stereo_take_driven();
     if (!g.running || !R.tv.scan || !stereoRight.scan) return;
     Surface* source[2] = {R.tv.scan.get(), stereoRight.scan.get()};
-    const VkExtent3D extent[2] = {scan_display_extent(R.tv), scan_display_extent(stereoRight)};
+    VkExtent3D extent[2] = {scan_display_extent(R.tv), scan_display_extent(stereoRight)};  // session 7g: not const
     if (!extent[0].width || !extent[1].width) return;
     uint32_t index[2]{};
     {
@@ -859,6 +859,23 @@ void ct_xr_record() {
         }
     }
     VkCommandBuffer cmd = command_buffer();
+    // session 7g: a picture for the stereo screen (menus, pause, loading, transitions) is flat: both eyes get
+    // the right eye's image, which holds the game's finished TV picture in every kind of frame (leaving a
+    // course, the left one kept the old course: local-reports\s7f)
+    const bool flatPicture = !g.recordedTracked;
+    {
+        static int told = 0;
+        static int last = -1;
+        if (int(flatPicture) != last && told < 12) {
+            ++told;
+            last = int(flatPicture);
+            LOG("[ct vr] eye images: %s", flatPicture ? "flat picture, both eyes from the right eye's image" : "each eye its own image");
+        }
+    }
+    if (flatPicture) {
+        source[0] = source[1];
+        extent[0] = extent[1];
+    }
     for (int eye = 0; eye < 2; ++eye) {
         transition_image(source[eye], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_ACCESS_TRANSFER_READ_BIT);
