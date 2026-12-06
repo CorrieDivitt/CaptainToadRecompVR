@@ -49,6 +49,22 @@
 #include <vector>
 
 namespace gfxvk { std::mutex& graphics_queue_mutex(); }  // the renderer's queue lock (pod_commands.cpp)
+// session 8a: headset timing, logging only. Every 3 s one "[ct vr timing]" line: how regularly the frame
+// loop ran (8.3 ms at 120 Hz; over 12 ms = a headset frame missed), how long it waited for the renderer's
+// queue lock, and on the render thread how long handing pictures to the headset took.
+namespace xrt {
+using clk = std::chrono::steady_clock;
+inline double ms(clk::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
+struct Stat {
+    double sum = 0, max = 0;
+    unsigned n = 0, over = 0;
+    void add(double v, double limit) { sum += v; if (v > max) max = v; ++n; if (v > limit) ++over; }
+    double avg() const { return n ? sum / n : 0.0; }
+};
+std::mutex m;
+Stat loop, waitFrame, beginLock, endLock, endFrame, recordLock, imageWait, submittedLock;
+unsigned noRender = 0, fresh = 0;
+}
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int);  // user32: the recentre key
 #endif
@@ -509,7 +525,37 @@ void frame_loop() {
             continue;
         }
         XrFrameState fs{XR_TYPE_FRAME_STATE};
-        if (!ok(xrWaitFrame(g.session, nullptr, &fs), "waiting for the headset's frame")) {
+        const auto t8wait = xrt::clk::now();
+        const XrResult r8 = xrWaitFrame(g.session, nullptr, &fs);
+        const bool waited8 = XR_SUCCEEDED(r8);
+        {
+            static xrt::clk::time_point last8{};
+            const auto now8 = xrt::clk::now();
+            std::lock_guard<std::mutex> l8(xrt::m);
+            xrt::waitFrame.add(xrt::ms(now8 - t8wait), 12.0);
+            if (last8 != xrt::clk::time_point{}) xrt::loop.add(xrt::ms(now8 - last8), 12.0);
+            last8 = now8;
+            if (waited8 && !fs.shouldRender) ++xrt::noRender;
+            static auto report8 = now8;
+            static int lines8 = 0;
+            if (now8 - report8 > std::chrono::seconds(3) && lines8 < 400) {
+                report8 = now8;
+                ++lines8;
+                LOG("[ct vr timing] 3 s: %u headset frames (%u not to be drawn); loop interval avg %.2f max %.2f ms, %u over 12 ms; "
+                    "xrWaitFrame avg %.2f max %.2f; queue lock wait at begin avg %.2f max %.2f (%u over 4 ms), at end avg %.2f max %.2f "
+                    "(%u over 4 ms); xrEndFrame avg %.2f max %.2f; pictures handed to the headset %u; render thread: queue lock wait in "
+                    "record avg %.2f max %.2f, eye image wait avg %.2f max %.2f, queue lock wait in hand-back avg %.2f max %.2f",
+                    xrt::loop.n + 1, xrt::noRender, xrt::loop.avg(), xrt::loop.max, xrt::loop.over, xrt::waitFrame.avg(),
+                    xrt::waitFrame.max, xrt::beginLock.avg(), xrt::beginLock.max, xrt::beginLock.over, xrt::endLock.avg(),
+                    xrt::endLock.max, xrt::endLock.over, xrt::endFrame.avg(), xrt::endFrame.max, xrt::fresh, xrt::recordLock.avg(),
+                    xrt::recordLock.max, xrt::imageWait.avg(), xrt::imageWait.max, xrt::submittedLock.avg(), xrt::submittedLock.max);
+                xrt::loop = xrt::waitFrame = xrt::beginLock = xrt::endLock = xrt::endFrame = xrt::Stat{};
+                xrt::recordLock = xrt::imageWait = xrt::submittedLock = xrt::Stat{};
+                xrt::noRender = xrt::fresh = 0;
+            }
+        }
+        if (!waited8) {
+            ok(r8, "waiting for the headset's frame");
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
@@ -518,7 +564,9 @@ void frame_loop() {
             LOG("[ct vr] headset refresh %.1f Hz", 1e9 / double(fs.predictedDisplayPeriod));
         }
         {
+            const auto t8 = xrt::clk::now();
             std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+            { std::lock_guard<std::mutex> l8(xrt::m); xrt::beginLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
             if (!ok(xrBeginFrame(g.session, nullptr), "beginning a headset frame") && ++failures > 20) {
                 LOG("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
                 return;
@@ -601,7 +649,9 @@ void frame_loop() {
                                                  {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
         const XrCompositionLayerBaseHeader* layers[2]{};
         // from here to xrEndFrame under the queue lock: the picture and its eyes change together (ct_xr_submitted)
+        const auto t8end = xrt::clk::now();
         std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+        { std::lock_guard<std::mutex> l8(xrt::m); xrt::endLock.add(xrt::ms(xrt::clk::now() - t8end), 4.0); }
         if (fs.shouldRender && g.hasPicture && g.shownTracked) {
             for (int eye = 0; eye < 2; ++eye) {
                 eyes[eye].pose = g.shown.eye[eye].pose;
@@ -655,7 +705,10 @@ void frame_loop() {
             ++layerLogs;
             LOG("[ct vr] showing the game %s", shownAs ? "around you, head-tracked" : "on the stereo screen (no course camera)");
         }
-        if (ok(xrEndFrame(g.session, &ei), "submitting a headset frame")) failures = 0;
+        const auto t8ef = xrt::clk::now();
+        const bool ended8 = ok(xrEndFrame(g.session, &ei), "submitting a headset frame");
+        { std::lock_guard<std::mutex> l8(xrt::m); xrt::endFrame.add(xrt::ms(xrt::clk::now() - t8ef), 4.0); }
+        if (ended8) failures = 0;
         else if (++failures > 20) {
             LOG("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
             return;
@@ -812,7 +865,9 @@ void ct_xr_record() {
     {
         // the runtime may use the queue in any of these calls, making the swapchains included (made
         // outside the lock, the first headset picture lost the device once, 2026-12-05)
+        const auto t8 = xrt::clk::now();
         std::lock_guard<std::mutex> queue(graphics_queue_mutex());
+        { std::lock_guard<std::mutex> l8(xrt::m); xrt::recordLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
         if (g.swapchain[0] && (extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight)) {
             // the game picture changed size (resolution setting, or the eye-shaped targets coming on):
             // new eye images. Nothing is acquired here, and the frame loop reads them under this lock.
@@ -830,7 +885,10 @@ void ct_xr_record() {
             g.acquired[eye] = true;
             XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
             wi.timeout = 100000000;  // 100 ms
-            if (!ok(xrWaitSwapchainImage(g.swapchain[eye], &wi), "waiting for an eye image")) return;
+            const auto t8w = xrt::clk::now();
+            const bool got8 = ok(xrWaitSwapchainImage(g.swapchain[eye], &wi), "waiting for an eye image");
+            { std::lock_guard<std::mutex> l8(xrt::m); xrt::imageWait.add(xrt::ms(xrt::clk::now() - t8w), 4.0); }
+            if (!got8) return;
         }
     }
     // this picture was drawn for these eyes; with no course camera in it, it is a flat picture
@@ -908,7 +966,9 @@ void ct_xr_record() {
 // backend.cpp present(), TV screen, after its commands were submitted: hand the eye images back.
 void ct_xr_submitted() {
     if (!g.acquired[0] && !g.acquired[1]) return;
+    const auto t8 = xrt::clk::now();
     std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+    { std::lock_guard<std::mutex> l8(xrt::m); xrt::submittedLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
     // The eye images go back to the runtime only once the GPU has finished drawing into them. Handed back
     // right after the commands were queued, the runtime could show an image before this frame was in
     // it, i.e. with what that image held a few frames earlier: with a still scene nothing shows, with
@@ -934,6 +994,7 @@ void ct_xr_submitted() {
         g.acquired[eye] = false;
     }
     if (both) {
+        { std::lock_guard<std::mutex> l8(xrt::m); ++xrt::fresh; }
         g.shown = g.recorded;
         g.shownTracked = g.recordedTracked;
     }
