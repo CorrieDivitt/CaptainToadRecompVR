@@ -178,6 +178,7 @@ bool g_pb_planb = false;   // inside a plan B frame's two scene draws
 // CT_VR_PLANB_SWAP=1 starts with the right eye first; End switches while playing (logged).
 bool g_pb_swap = [] { const char* e = std::getenv("CT_VR_PLANB_SWAP"); return e && e[0] == '1'; }();
 int g_pb_first = 0;        // the eye of this frame's first picture
+unsigned g_pb_shake_frames = 0, g_pb_shake_set = 0;  // camera shake (session 6): frames with a shake, offsets written
 struct PbCam { uint32_t camera = 0, out = 0; };
 PbCam g_pb_cams[4];        // the layer cameras and where each one's View is written (hook_022CBCAC)
 // the counters build 1 saw move by one per drawMain call (level 1, heap addresses of that run)
@@ -334,8 +335,9 @@ void ct_planb_frame() {
     g_pb2 = Pb2{};
     if (s2.frames)
         LOG("[ct planb] 3 s: eye order: %u of %u frames right eye first (slot 0); buffer size asked below full: width %u, height %u of %u / %u calls, "
-            "forced to full: %u / %u", s2.swapped, s2.frames, s2.narrowAsked[0], s2.narrowAsked[1], s2.sizeCalls[0], s2.sizeCalls[1],
-            s2.narrowForced[0], s2.narrowForced[1]);
+            "forced to full: %u / %u; camera shake in %u frames, offset written %u times", s2.swapped, s2.frames, s2.narrowAsked[0], s2.narrowAsked[1],
+            s2.sizeCalls[0], s2.sizeCalls[1], s2.narrowForced[0], s2.narrowForced[1], g_pb_shake_frames, g_pb_shake_set);
+    g_pb_shake_frames = g_pb_shake_set = 0;
     if (s2.frames)
         LOG("[ct planb] build 2b, 3 s: %u frames drawn once per eye; first picture %.2f ms and %.0f draws, second %.2f ms and %.0f draws a frame; "
             "counters moved in drawMain calls / in drawView calls (of %u / %u): %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u",
@@ -481,6 +483,45 @@ void pb_camera_update(const Cpu* c, uint32_t lr) {
 }
 }  // namespace
 
+// Session 6: the camera shake (elevator stopping, ...) is the projection's offset at +0xB0 / +0xB4 when the first
+// scene draw of a frame starts; the second draw finds it reset to 0 (s6k log), so in plan B only the first-drawn
+// eye shook. Default in VR: no shake (cleared before the first draw); CT_VR_SHAKE=1: both eyes the same shake.
+bool pb_shake_both() {
+    static const bool on = [] {
+        const char* e = std::getenv("CT_VR_SHAKE");
+        const bool v = e && e[0] == '1';
+        LOG("[ct shake] camera shake in VR: %s", v ? "the same in both eyes (CT_VR_SHAKE=1)" : "off (CT_VR_SHAKE=1 shows it in both eyes)");
+        return v;
+    }();
+    return on;
+}
+uint32_t g_pb_shake[2] = {0, 0};  // the offset the first draw of this frame found (the game's shake)
+int g_pb_shake_logged = 0;
+void pb_shake(uint32_t info) {
+    if (!pb_guest(info) || !pb_guest(ld32(info + 4)) || !pb_guest(ld32(ld32(info + 4)))) return;
+    const uint32_t proj = ld32(ld32(ld32(info + 4)) + 0xC);  // view 0's entry (in the second run also at table[1])
+    if (!pb_guest(proj)) return;
+    const bool both = pb_shake_both();
+    if (!g_pb_second) {
+        g_pb_shake[0] = ld32(proj + 0xB0);
+        g_pb_shake[1] = ld32(proj + 0xB4);
+        if (g_pb_shake[0] || g_pb_shake[1]) {
+            ++g_pb_shake_frames;
+            if (g_pb_shake_logged < 40) {
+                ++g_pb_shake_logged;
+                LOG("[ct shake] frame %u: the first draw finds the projection offset %.6g %.6g (projection %08X)", g_pb2.frames,
+                    u32_as_f32(g_pb_shake[0]), u32_as_f32(g_pb_shake[1]), proj);
+            }
+        }
+    }
+    const uint32_t want0 = both ? g_pb_shake[0] : 0, want1 = both ? g_pb_shake[1] : 0;
+    if (ld32(proj + 0xB0) != want0 || ld32(proj + 0xB4) != want1) {
+        st32(proj + 0xB0, want0);
+        st32(proj + 0xB4, want1);
+        st8(proj, 1);  // the projection's dirty byte (drawView sets it the same way at 0x023CF068)
+        ++g_pb_shake_set;
+    }
+}
 extern "C" void hook_023CEDBC(Cpu* c) {
     pb_log_view(c);
     const uint32_t view = c->r[4], info = c->r[6];
@@ -506,6 +547,7 @@ extern "C" void hook_023CEDBC(Cpu* c) {
     uint32_t counters[6] = {};
     if (g_pb_planb)
         for (int i = 0; i < 6; ++i) counters[i] = ld32(kPbCounters[i]);
+    if (g_pb_planb) pb_shake(info);  // session 6: the same (or no) camera shake in both eyes
     f_023CEDBC_orig(c);
     if (swapped) st32(table + 4, was);
     if (g_pb_planb) {
