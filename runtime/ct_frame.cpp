@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <thread>
 
@@ -75,7 +76,53 @@ static void ct_background_pause() {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
+// Captain Toad VR (runtime/ct_xr_host.cpp); weak: absent unless built
+__attribute__((weak)) void ct_xr_game_frame();
+__attribute__((weak)) int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera);
+
+// The game's lens for a layer (0 TV, 1 GamePad). The object hook_023734F8 leaves in r3 (the layer's
+// camera is 0x18 further on) holds, read from the log of headset test 12:
+//   +0x104 near, far, angle (radians), sin, cos, tan of half the angle, aspect   the projection in use
+//   +0x128 near, +0x12C far, +0x130 aspect, +0x134 angle in degrees              what it is made from
+// Each frame the game makes the first from the second, after the camera update: writing the first was
+// undone every frame (headset test 10), and the aspect at +0x130, which hook_023734F8 sets once, sticks.
+// So the headset's field of view goes into +0x130 and +0x134. Everything the game sizes by its lens (what
+// it draws, the volume its shadow map is fitted to each frame, the lens rows its shaders get) follows.
+// Written only while the four numbers there look like such a lens.
+static uint32_t g_ct_layer_object[2] = {0, 0};
+static float g_ct_lens_wanted[2] = {0, 0};  // tangents of the half angles, across and up; 0: none
+static void ct_write_lens(const char* when) {
+    if (!(g_ct_lens_wanted[0] > 0) || !(g_ct_lens_wanted[1] > 0)) return;
+    for (int layer = 0; layer < 2; ++layer) {
+        const uint32_t o = g_ct_layer_object[layer];
+        if (!o) continue;
+        auto f = [&](uint32_t at) { return u32_as_f32(ld32(o + at)); };
+        const float nearest = f(0x128), farthest = f(0x12C), was = f(0x130), degrees = f(0x134);
+        const bool lens = nearest > 0 && farthest > nearest && was > 0.2f && was < 5.0f && degrees > 5.0f && degrees < 175.0f;
+        static int reported[2] = {0, 0};
+        if (!lens) {
+            if (reported[layer] < 2) {
+                ++reported[layer];
+                LOG("[ct camera] layer %d object %08X: no lens at +0x128 (%.4g %.4g %.4g %.4g); left alone", layer, o, nearest,
+                    farthest, was, degrees);
+            }
+            continue;
+        }
+        const float tall = 2.0f * std::atan(g_ct_lens_wanted[1]) * 57.29578f, aspect = g_ct_lens_wanted[0] / g_ct_lens_wanted[1];
+        if (std::fabs(degrees - tall) < 1e-3f && std::fabs(was - aspect) < 1e-4f) continue;  // ours already
+        if (reported[layer] < 8) {
+            ++reported[layer];
+            LOG("[ct camera] layer %d lens (%s): the game's %.1f degrees tall, aspect %.3f (in use: %.1f degrees, aspect %.3f) -> %.1f degrees, aspect %.3f",
+                layer, when, degrees, was, f(0x10C) * 57.29578f, f(0x11C), tall, aspect);
+        }
+        st32(o + 0x130, f32_as_u32(aspect));
+        st32(o + 0x134, f32_as_u32(tall));
+    }
+}
+
 extern "C" void hook_02420F10(Cpu* c) {
+    if (ct_xr_game_frame) ct_xr_game_frame();  // the eyes for this game frame's camera
+    ct_write_lens("frame start");
     ct_background_pause();
     ss::ct_service(c);
     ct_aspect_constants();
@@ -96,7 +143,20 @@ extern "C" void hook_023734F8(Cpu* c) {
     const float w = u32_as_f32(ld32(rect + 8)) - u32_as_f32(ld32(rect)),
                 h = u32_as_f32(ld32(rect + 12)) - u32_as_f32(ld32(rect + 4));
     f_023734F8_orig(c);
-    const float want = aspect::game();
+    // r3 as the function leaves it: the object whose +0x130 is the aspect (what the line below writes)
+    if (layer < 2) g_ct_layer_object[layer] = c->r[3];
+    float want = aspect::game();
+    // Captain Toad VR (CT_VR=1): the headset draws each eye with its own frustum whatever lens the game
+    // uses (ct_stereo.cpp), so a wider game lens only changes what the game decides to draw. Headset test
+    // 2 (2026-12-05): with 3.2 objects no longer pop in at the sides, so the game culls with this lens.
+    // CT_VR_WIDE_ASPECT=<number> changes it, 0 keeps 16:9. The tall direction still needs opening (P4.2).
+    static const float vrWide = [] {
+        const char* vr = std::getenv("CT_VR");
+        const char* e = std::getenv("CT_VR_WIDE_ASPECT");
+        const float v = !(vr && vr[0] == '1') ? 0.0f : e && *e ? float(std::atof(e)) : 3.2f;
+        return v >= 1.2f && v <= 3.9f ? v : 0.0f;
+    }();
+    if (vrWide > 0 && layer == 0) want = vrWide;
     if (h > 0 && std::fabs(w / h - kCtBaseAspect) < 0.01f && want != kCtBaseAspect) st32(c->r[3] + 0x130, f32_as_u32(want));
     static const bool log_cameras = std::getenv("CT_LOG_ASPECT") != nullptr;  // each camera's viewport and aspect
     if (log_cameras) LOG("[aspect] camera: viewport %.0fx%.0f, layer %u, aspect %.4f", w, h, layer,
@@ -117,4 +177,51 @@ extern "C" uint32_t ct_equivalent_return(uint32_t lr) {
     case 0x0241EC68u: case 0x0241ECB4u: case 0x0241ED18u: return 0x0241ED74u;
     default: return lr;
     }
+}
+
+// EUR v16 0x022CBCAC: the look-at camera's "work out the View" (r3 camera: View 3x4 at +0, position at
+// +0x34, target at +0x40, up at +0x4C; r4 where the View goes). Found from the camera probe of headset
+// test 6 (the camera objects at 38A1F0C8 / 38A1F494 hold exactly that, each followed at +0x5C by its
+// layer's perspective projection) and the vtable at 10087258. In the headset the View of a layer camera
+// becomes the player's head (ct_xr_drive_camera), so the game draws, culls, lights and shadows from
+// there; position and target stay the game's own, they are what the game's camera logic steers.
+extern "C" __attribute__((weak)) void f_022CBCAC_orig(Cpu* c);
+extern "C" void hook_022CBCAC(Cpu* c) {
+    const uint32_t camera = c->r[3], out = c->r[4];
+    f_022CBCAC_orig(c);
+    if (!ct_xr_drive_camera || !camera || !out) return;
+    // a layer camera: a perspective projection (row 3 = 0 0 -1 0) follows it
+    if (u32_as_f32(ld32(camera + 0x94)) != -1.0f || !(u32_as_f32(ld32(camera + 0x5C)) > 0)) return;
+    float view[12], d[3];
+    for (int i = 0; i < 12; ++i) view[i] = u32_as_f32(ld32(out + 4 * i));
+    for (int i = 0; i < 3; ++i) d[i] = u32_as_f32(ld32(camera + 0x40 + 4 * i)) - u32_as_f32(ld32(camera + 0x34 + 4 * i));
+    const float pivot = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    static const bool log_cameras = std::getenv("CT_LOG_CAMERA") != nullptr;
+    static int logged = 0;
+    if (log_cameras && logged < 40) {
+        ++logged;
+        LOG("[ct camera] update: camera %08X, View to %08X, target %.0f units away", camera, out, pivot);
+    }
+    float lens[2] = {u32_as_f32(ld32(camera + 0x5C)), u32_as_f32(ld32(camera + 0x5C + 0x14))};
+    const int did = ct_xr_drive_camera(view, pivot, lens, camera);
+    if (!did) return;
+    for (int i = 0; i < 12; ++i) st32(out + 4 * i, f32_as_u32(view[i]));
+    if (!(did & 2)) return;
+    g_ct_lens_wanted[0] = lens[0];
+    g_ct_lens_wanted[1] = lens[1];
+    ct_write_lens("camera update");
+}
+
+// EUR v16 0x0235D76C: is a sphere (r4 centre, f1 radius) inside the view kept at r3 (View at +0, near
+// and far at +0x30, the four side planes' directions from +0x38)? Returns 1 or 0 in r3. Read from the
+// generated code and the camera probe (copies 7-9 and 11 of the View are such objects). In the headset
+// everything counts as in view (ct_xr_no_culling).
+extern "C" __attribute__((weak)) void f_0235D76C_orig(Cpu* c);
+__attribute__((weak)) bool ct_xr_no_culling();
+extern "C" void hook_0235D76C(Cpu* c) {
+    if (ct_xr_no_culling && ct_xr_no_culling()) {
+        c->r[3] = 1;
+        return;
+    }
+    f_0235D76C_orig(c);
 }

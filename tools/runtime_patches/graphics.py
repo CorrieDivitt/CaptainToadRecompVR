@@ -682,7 +682,9 @@ _ct_stereo_decls = (
     '__attribute__((weak)) bool ct_stereo_active();\n'
     '__attribute__((weak)) bool ct_stereo_apply(unsigned char*, size_t, float, float);\n'
     '__attribute__((weak)) bool ct_stereo_block_has_camera(const unsigned char*, size_t);\n'
-    '__attribute__((weak)) void ct_stereo_note_draw(uint32_t, uint32_t, int, unsigned, int, float);\n')
+    '__attribute__((weak)) void ct_stereo_note_draw(uint32_t, uint32_t, int, unsigned, int, float);\n'
+    '__attribute__((weak)) bool ct_stereo_apply_pixel(unsigned long long, unsigned char*, size_t, float);\n'
+    '__attribute__((weak)) bool ct_stereo_pixel_eye(unsigned long long);\n')
 _ct_stereo_on = '(::ct_stereo_active && ::ct_stereo_active())'
 REPLACEMENTS['src/gfx/vulkan/shaders.cpp'] = [
     ('#include "../stereo.h"\n', '#include "../stereo.h"\n' + _ct_stereo_decls),
@@ -697,7 +699,22 @@ REPLACEMENTS['src/gfx/vulkan/shaders.cpp'] = [
      '    if (shader.vertex && ' + _ct_stereo_on + ' &&\n'
      '        ::ct_stereo_apply(data.data(), data.size(), eyeOffset, convergence) && eyeRows)\n'
      '        eyeRows->overflow = true;  // whole-row changes: the other eye packs again instead of replaying\n'
+     "    // ... and the numbers of depth-reading effects in pixel shaders, from the head's space to the eye's\n"
+     '    if (!shader.vertex && eyeOffset != 0 && ::ct_stereo_apply_pixel && ' + _ct_stereo_on + ' &&\n'
+     '        ::ct_stereo_apply_pixel(shader.key, data.data(), data.size(), eyeOffset) && eyeRows)\n'
+     '        eyeRows->overflow = true;\n'
      '    put(offsets.offset_alphaTestRef, bitsf(regs[Latte::REGADDR::SX_ALPHA_REF]));\n'),
+]
+# Depth-reading effects per eye (runtime/ct_stereo.cpp ct_stereo_apply_pixel): the reference binds a pixel stage
+# with no eye offset; for the pixel shaders Captain Toad's table names, the eye is passed on.
+REPLACEMENTS['src/gfx/vulkan/draw.cpp'] += [
+    ('  const bool sunShadow = ps->kind == gfx::ProgramKind::SunShadowMask;\n',
+     '  const bool sunShadow = ps->kind == gfx::ProgramKind::SunShadowMask;\n'
+     '  const bool ctPixelEye = ::ct_stereo_pixel_eye && ::ct_stereo_pixel_eye(ps->key);  // Captain Toad: depth-reading effects per eye\n'),
+    ('      !replay_stage(replay->stages[1], r, ps, sunShadow ? cameraEye : 0, colors, depth, pres))',
+     '      !replay_stage(replay->stages[1], r, ps, (sunShadow || ctPixelEye) ? cameraEye : 0, colors, depth, pres))'),
+    ('                      sunShadow ? cameraEye : 0, sunShadow,',
+     '                      (sunShadow || ctPixelEye) ? cameraEye : 0, sunShadow,'),
 ]
 REPLACEMENTS['src/gfx/vulkan/draw.cpp'] += [
     ('                                                   const void*, size_t, const std::string&);\n',
@@ -804,4 +821,42 @@ REPLACEMENTS['src/gfx/vulkan/backend.cpp'] += [
     ('  finish_present_capture(s);\n',
      '  finish_present_capture(s);\n'
      '  if (&s == &R.tv && ::ct_xr_submitted) ::ct_xr_submitted();  // Captain Toad VR\n'),
+]
+
+# Captain Toad VR P4.5c: at the frame boundary the VR host latches the headset's eye poses for the next
+# frame's draws (runtime/ct_xr_host.cpp gives them to ct_stereo.cpp). Weak: absent unless built.
+REPLACEMENTS['src/gfx/vulkan/stereo.cpp'] = REPLACEMENTS.get('src/gfx/vulkan/stereo.cpp', []) + [
+    ('#include "stereo.h"\n#include "api.h"\n',
+     '#include "stereo.h"\n#include "api.h"\n'
+     '__attribute__((weak)) void ct_xr_frame_begin();  // Captain Toad VR host (runtime/ct_xr_host.cpp)\n'),
+    ('    const bool wasOff=stereo::frame.mode==stereo::Off;\n    stereo::latch();\n',
+     '    const bool wasOff=stereo::frame.mode==stereo::Off;\n    stereo::latch();\n'
+     '    if (::ct_xr_frame_begin) ::ct_xr_frame_begin();  // Captain Toad VR: the eyes for the next frame\n'),
+]
+
+# Captain Toad VR: in the headset the right stick's up/down sets the course model's size instead of
+# tilting the game camera (runtime/ct_xr_host.cpp ct_xr_pad). Weak: absent unless built.
+REPLACEMENTS['src/hle/system_stubs.cpp'] = REPLACEMENTS.get('src/hle/system_stubs.cpp', []) + [
+    ('namespace interp { bool repeat_input(); bool fresh_sticks(); void trace_read(const char*); uint64_t logic_steps(); }\n',
+     'namespace interp { bool repeat_input(); bool fresh_sticks(); void trace_read(const char*); uint64_t logic_steps(); }\n'
+     '__attribute__((weak)) void ct_xr_pad(uint32_t*, float*, float*);  // Captain Toad VR host (runtime/ct_xr_host.cpp)\n'),
+    ('    story_notebook::pad(p, c);  // the story notebook\'s page takes the controller while it is open\n',
+     '    if (!repeat && ::ct_xr_pad) ::ct_xr_pad(&p.buttons, &p.rx, &p.ry);  // Captain Toad VR: the right stick\'s up/down\n'
+     '    story_notebook::pad(p, c);  // the story notebook\'s page takes the controller while it is open\n'),
+]
+
+# Captain Toad VR: with head tracking the screen-sized render targets take the shape of the eye's frustum
+# (runtime/ct_xr_host.cpp ct_xr_frame_aspect), so pixels are square in the headset. Weak: absent unless built.
+REPLACEMENTS['src/gfx/vulkan/surfaces.cpp'] += [
+    ('    float a = g_aspect_requested.load(std::memory_order_relaxed), base = 16.0f / 9.0f;\n',
+     '    float a = g_aspect_requested.load(std::memory_order_relaxed), base = 16.0f / 9.0f;\n'
+     '    extern __attribute__((weak)) float ct_xr_frame_aspect();  // Captain Toad VR host (gfxvk)\n'
+     '    if (ct_xr_frame_aspect) { const float vr = ct_xr_frame_aspect(); if (vr > 0) a = vr; }\n'),
+]
+
+# Captain Toad VR: F7 saves 120 consecutive frames as screenshots (runtime/ct_xr_host.cpp), to look at a
+# flicker frame by frame; the reference holds at most 6 pictures waiting to be written.
+REPLACEMENTS['src/screenshot.cpp'] = REPLACEMENTS.get('src/screenshot.cpp', []) + [
+    ('constexpr size_t kMaxQueued = 6;  // pictures waiting to be encoded',
+     'constexpr size_t kMaxQueued = 240;  // (Captain Toad VR: a burst of frames) pictures waiting to be encoded'),
 ]

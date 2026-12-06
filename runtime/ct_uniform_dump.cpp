@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_set>
@@ -91,6 +92,75 @@ void stop_locked() {
     LOG("[ct dump] capture %u finished: %u records", g_capture, g_written);
 }
 
+// Camera probe: with each capture, find where the game itself keeps the camera's View matrix. The
+// course's View arrives in uniform block 1 (View at byte 0, ViewProj at byte 96, little-endian as the
+// GPU wants them); the game's own copies are big-endian in its heap. Each place found is logged with the
+// numbers around it (the camera's position, target and lens should sit nearby), so the game's camera can
+// be driven from the headset later instead of correcting its picture afterwards.
+bool g_probePending = false;
+float be_float(const uint8_t* p) {
+    const uint32_t v = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+    float f;
+    std::memcpy(&f, &v, 4);
+    return f;
+}
+void probe_camera(const uint8_t* block, size_t size) {
+#ifdef _WIN32
+    if (size < 160) return;
+    float v[12], vp3[4];
+    std::memcpy(v, block, 48);
+    std::memcpy(vp3, block + 96 + 48, 16);
+    for (int r = 0; r < 3; ++r) {
+        const float len = v[4 * r] * v[4 * r] + v[4 * r + 1] * v[4 * r + 1] + v[4 * r + 2] * v[4 * r + 2];
+        if (!(len > 0.96f && len < 1.04f)) return;
+    }
+    for (int i = 0; i < 3; ++i)
+        if (!(vp3[i] + v[8 + i] < 1e-3f && vp3[i] + v[8 + i] > -1e-3f)) return;  // ViewProj row 3 = -View row 2
+    g_probePending = false;
+    uint8_t key[48];
+    for (int i = 0; i < 12; ++i) {
+        uint32_t w;
+        std::memcpy(&w, &v[i], 4);
+        key[4 * i] = uint8_t(w >> 24); key[4 * i + 1] = uint8_t(w >> 16); key[4 * i + 2] = uint8_t(w >> 8); key[4 * i + 3] = uint8_t(w);
+    }
+    LOG("[ct camera] View: (%.4f %.4f %.4f %.2f) (%.4f %.4f %.4f %.2f) (%.4f %.4f %.4f %.2f); looking for it in the game's memory",
+        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11]);
+    int found = 0;
+    uint64_t scanned = 0;
+    const uint8_t* at = mem::ptr(mem::kMem2Start);
+    const uint8_t* const end = mem::ptr(mem::kMem2End - 4);
+    while (at < end + 4 && found < 24) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (!VirtualQuery(at, &info, sizeof info)) break;
+        const uint8_t* regionEnd = static_cast<const uint8_t*>(info.BaseAddress) + info.RegionSize;
+        if (regionEnd > end + 4) regionEnd = end + 4;
+        const bool readable = info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                              (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE));
+        if (readable) {
+            scanned += uint64_t(regionEnd - at);
+            for (const uint8_t* p = at; p + 48 <= regionEnd && found < 24; p += 4) {
+                if (std::memcmp(p, key, 16) || std::memcmp(p + 16, key + 16, 32)) continue;
+                ++found;
+                const uint32_t ea = mem::guest(p);
+                char text[1400];
+                int n = std::snprintf(text, sizeof text, "[ct camera] copy %d at %08X; 16 numbers before:", found, ea);
+                const bool before = p - 64 >= at, after = p + 48 + 128 <= regionEnd;
+                for (int i = -16; before && i < 0; ++i) n += std::snprintf(text + n, sizeof text - n, " %.5g", be_float(p + 4 * i));
+                n += std::snprintf(text + n, sizeof text - n, "; 32 after:");
+                for (int i = 12; after && i < 44; ++i) n += std::snprintf(text + n, sizeof text - n, " %.5g", be_float(p + 4 * i));
+                LOG("%s", text);
+                p += 44;
+            }
+        }
+        at = regionEnd;
+    }
+    LOG("[ct camera] %d cop%s found in %llu MB of game memory", found, found == 1 ? "y" : "ies", (unsigned long long)(scanned >> 20));
+#else
+    (void)block;
+    (void)size;
+#endif
+}
+
 void put32(uint32_t v) { std::fwrite(&v, 4, 1, g_file); }
 void put64(uint64_t v) { std::fwrite(&v, 8, 1, g_file); }
 }  // namespace
@@ -106,7 +176,9 @@ void ct_dump_vertex_uniforms(uint64_t shaderKey, uint64_t pipelineId, uint32_t k
         if (!trigger_locked(now)) return;
         start_locked(now);
         if (!g_file) return;
+        g_probePending = true;
     }
+    if (g_probePending && kind == 2 && addr && bytes) probe_camera(static_cast<const uint8_t*>(bytes), size);
     if (g_written >= g_limit || now - g_started > std::chrono::seconds(2)) {
         stop_locked();
         return;

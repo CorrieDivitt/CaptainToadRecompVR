@@ -13,8 +13,12 @@
 //   3. re-targets those to the eye: X' = P_eye * P^-1 * X. For the parallel off-axis eyes of the
 //      reference's stereo mode only row 0 changes:
 //          row0' = row0 + (e * p0 / convergence) * row3 - (0, 0, 0, e * p0)
-//      (p0 = P[0][0]; derivation in the VR handoff). The headset version (phase 4, later) uses the same
-//      detection with a full 4x4 P_eye * V_eye * ViewProj^-1.
+//      (p0 = P[0][0]; derivation in the VR handoff).
+//   4. in the headset (P4.5c, ct_xr_host.cpp gives both eyes each frame through ct_stereo_set_eyes): the
+//      same detection, then the whole matrix X' = M_eye * X with M_eye = P_eye * E_eye * P^-1, where
+//      P = ViewProj * View^-1 is the game's lens, E_eye takes the game camera's space to the eye's (the
+//      head's movement since the recentre, in game units) and P_eye is the headset's own frustum for
+//      that eye with the game's near and far planes. All four rows change, wherever the shader keeps them.
 //
 // Captain Toad's world is large next to the reference's eye distance (the course camera sits a few
 // thousand units away), so the eye offset is scaled (CT_STEREO_SCALE, default 40) and the zero-parallax
@@ -24,7 +28,9 @@
 // Called through weak declarations from gfx/vulkan/shaders.cpp and draw.cpp (tools/runtime_patches/
 // graphics.py), so builds without this file are unchanged. Built only into the full reference runtime.
 #include "runtime.h"
+#include "ct_vr.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -32,7 +38,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <cstdio>
 #include <mutex>
+#include <string>
 
 namespace {
 struct Camera {
@@ -40,10 +48,80 @@ struct Camera {
     float vp[16]{};
     double inv[16]{};
     float p0 = 0, p1 = 0, distance = 0;
+    // the lens alone, P = ViewProj * View^-1, and its inverse (View * ViewProj^-1): for the headset's eyes
+    bool lens = false;
+    double p[16]{}, pinv[16]{};
+    // camera space -> the same place with the game world's up (y) as up and the camera's heading kept
+    double level[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    double det = 0;    // of ViewProj: a World without mirroring keeps its sign
+    double pivot = 0;  // distance along the camera's axis to the point it looks at (g_target)
+    bool driven = false;  // this View is the player's head already (the host drove the game's camera)
+    CtVrFrame frame{};    // ... and was made for these eyes
+    uint64_t id = 0;
 };
 std::mutex g_mutex;
 Camera g_camera;
 bool g_loggedCamera = false;
+uint64_t g_cameraId = 0;
+// The headset's eyes for the frame being drawn (ct_stereo_set_eyes) and the matrices made from them for
+// the current camera; all under g_mutex.
+struct Eyes {
+    bool valid = false;
+    uint64_t id = 0;
+    CtVrFrame f{};
+} g_eyes;
+struct EyeMatrices {
+    bool valid = false;
+    uint64_t camera = 0, eyes = 0;
+    double m[2][16]{};
+    double hud[2][16]{};  // layout clip space -> the eye's, by way of the panel in the room
+    double sky[2][16]{};  // for what the game centres on its camera: the eye's turn only
+    double turn[2][9]{};  // game camera space -> eye space, directions only
+    double tangent[2][2]{};  // the eye's half field of view, across and up
+    double offset[2][3]{};   // with turn: the head's (or game camera's) space -> the eye's
+    double lensShift[2]{};   // driven: the eye's sideways place in the head's space over the course's distance
+} g_matrices;
+// The point the game camera looks at, in the game world. The camera gives only its place and direction,
+// so the point is kept on its axis at a remembered distance: carried along when the camera moves,
+// left behind when the camera closes in along its axis, and corrected whenever the camera turns (the old and the new axis cross at what it turns about). The course model is held by
+// this point (CtVrFrame::table), so turning or tilting the game camera turns the model in place
+// instead of swinging the world around the player.
+struct Target {
+    bool valid = false;
+    double point[3]{}, eye[3]{}, ahead[3]{};
+} g_target;
+
+std::atomic<unsigned> g_tracked{0}, g_driven{0};
+// The cameras of the last two frames with their eye matrices. With the game's camera driven from the
+// head the View is new every frame, and a draw whose matrix the game worked out with last frame's camera
+// (it does that for some objects) matches no camera of this frame: it then kept the game's own lens and
+// the head's middle while everything around it had the eye's, and showed in the wrong place for that
+// frame (headset test 14: geometry flickering where it should not be). Such a matrix is re-targeted with
+// the camera it was made for.
+struct Old {
+    bool valid = false;
+    double inv[16]{}, pinv[16]{}, det = 0;
+    float p0 = 0, p1 = 0, distance = 0;
+    double gameCamera[3]{};
+    double m[2][16]{}, sky[2][16]{};
+};
+Old g_old[2];
+std::atomic<unsigned long long> g_lateMatches{0};
+// the course's box (ct_vr.h): object places of the frame being drawn, and the last finished frame's box
+std::mutex g_boxMutex;
+float g_boxPoints[2048][3];
+unsigned g_boxCount = 0, g_boxSeq = 0;
+double g_boxLo[3]{}, g_boxHi[3]{};
+bool g_boxValid = false;
+// runs of four rows the rows-2/3 test took for a camera matrix before it was made strict (session 4)
+std::atomic<unsigned long long> g_nearMisses{0};
+// frame trace (ct_stereo_trace): g_traceFrame > 0 while on; the file is written under g_traceMutex
+std::atomic<int> g_traceFrame{0};
+std::mutex g_traceMutex;
+FILE* g_traceFile = nullptr;
+unsigned g_traceSets = 0, g_traceLoose = 0;
+CtVrLookup g_lookup = nullptr;
+std::atomic<bool> g_loggedTracked{false};
 std::atomic<bool> g_loggedApply{false};
 
 // Diagnostics (CT_STEREO_STATS=0 switches them off): what the renderer asks of each eye, every 3 s.
@@ -112,6 +190,79 @@ bool invert4(const float* m, double* out) {
     return true;
 }
 
+double det3(double a, double b, double c, double d, double e, double f, double g, double h, double i) {
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+}
+template <class T> double det4(const T* m) {
+    return m[0] * det3(m[5], m[6], m[7], m[9], m[10], m[11], m[13], m[14], m[15]) -
+           m[1] * det3(m[4], m[6], m[7], m[8], m[10], m[11], m[12], m[14], m[15]) +
+           m[2] * det3(m[4], m[5], m[7], m[8], m[9], m[11], m[12], m[13], m[15]) -
+           m[3] * det3(m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]);
+}
+double dot3(const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+// The distance from this camera (View v) to the point it looks at; updates g_target (lock held).
+double track_target(const float* v, double distance) {
+    double eye[3], ahead[3];
+    for (int k = 0; k < 3; ++k) {
+        eye[k] = -(double(v[k]) * v[3] + double(v[4 + k]) * v[7] + double(v[8 + k]) * v[11]);
+        ahead[k] = -double(v[8 + k]);
+    }
+    // first guess: the point of the axis nearest the world's origin (courses are built around it)
+    double first = -double(v[11]);
+    if (!(first > 0.2 * distance && first < 5.0 * distance)) first = distance;
+    if (!(first > 1.0)) first = 1000.0;
+    Target& t = g_target;
+    double d = first;
+    bool keep = t.valid;
+    if (keep) {
+        double was[3], moved[3];
+        for (int k = 0; k < 3; ++k) {
+            was[k] = t.point[k] - t.eye[k];
+            moved[k] = eye[k] - t.eye[k];
+        }
+        d = dot3(was, t.ahead);
+        // The camera moved. Straight along its own axis it is closing in or backing off (the game's
+        // zoom): the point stays and the distance changes. Any other way it is following Captain Toad
+        // or circling: the point keeps its distance and goes along.
+        const double along = dot3(moved, t.ahead), all = dot3(moved, moved);
+        if (all > 1e-6 && all - along * along < 4e-4 * all) d -= along;
+        // a cut to another camera: start again
+        keep = d > 0.05 * first && d < 20.0 * first && all < 0.25 * d * d;
+        if (!keep) d = first;
+    }
+    if (keep) {
+        const double b = dot3(t.ahead, ahead);
+        if (b < 0.999994) {  // turned more than a fifth of a degree
+            const double w[3] = {t.eye[0] - eye[0], t.eye[1] - eye[1], t.eye[2] - eye[2]};
+            const double dd = dot3(t.ahead, w), e = dot3(ahead, w), den = 1.0 - b * b;
+            const double so = (b * e - dd) / den, tn = (e - b * dd) / den;
+            double miss = 0;
+            for (int k = 0; k < 3; ++k) {
+                const double gap = (t.eye[k] + so * t.ahead[k]) - (eye[k] + tn * ahead[k]);
+                miss += gap * gap;
+            }
+            if (so > 0 && tn > 0.2 * d && tn < 5.0 * d && miss < 9e-4 * tn * tn) d += 0.25 * (tn - d);
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        t.point[k] = eye[k] + d * ahead[k];
+        t.eye[k] = eye[k];
+        t.ahead[k] = ahead[k];
+    }
+    t.valid = true;
+    return d;
+}
+
+void mul4(const double* a, const double* b, double* out) {
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            double v = 0;
+            for (int i = 0; i < 4; ++i) v += a[4 * r + i] * b[4 * i + c];
+            out[4 * r + c] = v;
+        }
+}
+
 // Look for the main camera in a run of floats; updates g_camera when found (caller holds the lock).
 void observe_locked(const float* f, size_t n) {
     for (size_t a = 12; a + 16 <= n; a += 4) {
@@ -127,7 +278,12 @@ void observe_locked(const float* f, size_t n) {
                 match = std::fabs(vp[12 + i] + v[8 + i]) <= 1e-3f * std::fmax(1.0f, std::fabs(v[8 + i]));
             if (!match) continue;
             const float p0 = len3(vp), p1 = len3(vp + 4);
-            if (!(p0 > 0) || p1 / p0 < 1.2f || p1 / p0 > 4.0f) continue;  // the course camera is wide; the light's is square
+            // The game's own course camera is wide and the light's is square. A View the host drove is the
+            // course camera whatever its shape: with the headset's lens it is about as tall as it is wide
+            // (headset test 13: it was taken for a light, no eye got its own picture).
+            CtVrFrame drivenFrame{};
+            const bool isDriven = g_lookup && g_lookup(v, &drivenFrame);
+            if (!(p0 > 0) || (!isDriven && (p1 / p0 < 1.2f || p1 / p0 > 4.0f))) continue;
             if (g_camera.valid && !std::memcmp(g_camera.vp, vp, sizeof g_camera.vp)) return;
             Camera c;
             std::memcpy(c.vp, vp, sizeof c.vp);
@@ -135,9 +291,65 @@ void observe_locked(const float* f, size_t n) {
             c.p0 = p0;
             c.p1 = p1;
             c.distance = std::sqrt(v[3] * v[3] + v[7] * v[7] + v[11] * v[11]);
+            {
+                const double view[16] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], 0, 0, 0, 1};
+                double back[16] = {v[0], v[4], v[8], 0, v[1], v[5], v[9], 0, v[2], v[6], v[10], 0, 0, 0, 0, 1};  // View^-1
+                for (int r = 0; r < 3; ++r)
+                    back[4 * r + 3] = -(back[4 * r] * v[3] + back[4 * r + 1] * v[7] + back[4 * r + 2] * v[11]);
+                double vpd[16];
+                for (int i = 0; i < 16; ++i) vpd[i] = c.vp[i];
+                mul4(vpd, back, c.p);
+                mul4(view, c.inv, c.pinv);
+                // a perspective lens looking down -z: clip w = -z
+                // the world's up seen from the camera is the View's middle column; ahead is -z. Level axes:
+                // right = ahead x up, up, back = -(ahead with its up part removed). Looking straight down
+                // (or up) leaves no heading: the camera's own axes stay.
+                const double up[3] = {v[1], v[5], v[9]};
+                double ahead[3] = {up[2] * up[0], up[2] * up[1], up[2] * up[2] - 1.0};  // (0,0,-1) - ((0,0,-1).up) up
+                const double h = std::sqrt(ahead[0] * ahead[0] + ahead[1] * ahead[1] + ahead[2] * ahead[2]);
+                if (h > 0.05) {
+                    for (double& a : ahead) a /= h;
+                    const double right[3] = {ahead[1] * up[2] - ahead[2] * up[1], ahead[2] * up[0] - ahead[0] * up[2],
+                                             ahead[0] * up[1] - ahead[1] * up[0]};
+                    for (int k = 0; k < 3; ++k) {
+                        c.level[k] = right[k];
+                        c.level[3 + k] = up[k];
+                        c.level[6 + k] = -ahead[k];
+                    }
+                }
+                c.lens = std::fabs(c.p[14] + 1.0) < 1e-3 && std::fabs(c.p[12]) < 1e-3 && std::fabs(c.p[13]) < 1e-3 &&
+                         std::fabs(c.p[15]) < 1.0;
+            }
+            c.det = det4(c.vp);
+            c.driven = isDriven;
+            if (isDriven) c.frame = drivenFrame;
+            else c.pivot = track_target(v, c.distance);
+            c.id = ++g_cameraId;
             c.valid = true;
+            if (g_camera.valid && g_matrices.valid && g_matrices.camera == g_camera.id) {
+                g_old[1] = g_old[0];
+                Old& o = g_old[0];
+                o.valid = true;
+                std::memcpy(o.inv, g_camera.inv, sizeof o.inv);
+                std::memcpy(o.pinv, g_camera.pinv, sizeof o.pinv);
+                o.det = g_camera.det;
+                o.p0 = g_camera.p0;
+                o.p1 = g_camera.p1;
+                o.distance = g_camera.distance;
+                for (int k = 0; k < 3; ++k) o.gameCamera[k] = g_camera.driven ? g_camera.frame.gameCamera[k] : 0.0;
+                std::memcpy(o.m, g_matrices.m, sizeof o.m);
+                std::memcpy(o.sky, g_matrices.sky, sizeof o.sky);
+            }
             g_camera = c;
             ++g_stats.cameraChanges;
+            if (g_traceFrame.load(std::memory_order_relaxed) > 0) {
+                std::lock_guard<std::mutex> tl(g_traceMutex);
+                if (g_traceFile)
+                    std::fprintf(g_traceFile, "camera %llu driven %d serial %u after %u sets | view %.5f %.5f %.5f %.3f / %.5f %.5f %.5f %.3f / %.5f %.5f %.5f %.3f | lens %.4f %.4f\n",
+                                 (unsigned long long)c.id, c.driven ? 1 : 0, c.driven ? c.frame.serial : 0u, g_traceSets,
+                                 v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], p0, p1);
+                if (g_traceFile && c.driven) std::fprintf(g_traceFile, " game lens %.5f %.5f\n", c.frame.gameLens[0], c.frame.gameLens[1]);
+            }
             if (g_statsOn) {
                 const int fov = int(std::lround(2.0 * std::atan(1.0 / p1) * 57.29578));
                 const int dist = int(std::lround(c.distance / 50.0) * 50);
@@ -165,9 +377,17 @@ void observe_locked(const float* f, size_t n) {
 // 2026-12-04, found rows stored as 3,0,1,2 / 0,3,1,2 / 2,1,0,3), so a run of four 16-byte rows is
 // matched under every order. ViewProj^-1's last row weighs only clip z and w (a, b), so the test
 // a*row2 + b*row3 == (0, 0, 0, 1) finds rows 2 and 3; rows 0 and 1 are told apart by their length
-// against row 3 (p0 and p1 times the World scale; row 1 is the longer one at 16:9). r0/r3: the
-// stored positions of rows 0 and 3.
-bool match_camera(const Camera& c, const float* x, int& r0, int& r3) {
+// against row 3 (p0 and p1 times the World scale; row 1 is the longer one at 16:9). pos[k]: the
+// stored position of row k.
+// The test is relative to the rows' own size (session 4). With a far plane far away a is about -0.005
+// and b +0.005, so the old limit of 0.002 on every number passed any two rows that point roughly the
+// same way and whose fourth numbers differ by 200 +- 0.4: a block's World row and a ViewProj row, for the
+// one frame the moving camera put them there (trace 3 frame 38 of headset test 21: World row 1
+// (0, 1, 0, -250) with ViewProj row 1 (0.176, 0.607, -0.071, -49.9), error 0.00195). The rows before the
+// real matrix were then re-aimed per eye, which threw the block to opposite sides in the two eyes for
+// that frame. Real products are exact to about 3e-7 of the rows' size (both F9 dumps, 15,336 matrices).
+// nearMiss: set when only the old limit would have accepted the run.
+template <class C> bool match_camera(const C& c, const float* x, int pos[4], bool* nearMiss = nullptr) {
     if (!finite(x, 16)) return false;
     const double a = c.inv[14], b = c.inv[15];
     const bool standard = std::fabs(c.inv[12]) < 1e-6 * (std::fabs(a) + std::fabs(b)) &&
@@ -179,16 +399,22 @@ bool match_camera(const Camera& c, const float* x, int& r0, int& r3) {
         for (int i2 = 0; i2 < 4; ++i2) {
             if (i2 == i3) continue;
             if (!standard && (i2 != 2 || i3 != 3)) continue;  // unusual projection: stored order only
-            bool ok = true;
+            bool ok = true, strict = true;
             for (int j = 0; j < 4 && ok; ++j) {
                 double v = a * x[4 * i2 + j] + b * w[j];
                 if (!standard) {
                     v = 0;
                     for (int i = 0; i < 4; ++i) v += c.inv[12 + i] * x[4 * i + j];
                 }
-                ok = std::fabs(v - (j == 3 ? 1.0 : 0.0)) <= 2e-3;
+                const double off = std::fabs(v - (j == 3 ? 1.0 : 0.0));
+                ok = off <= 2e-3;
+                if (standard && off > 1e-3 * (j == 3 ? std::fabs(b * w[3]) + 1.0 : std::fabs(b) * double(wl))) strict = false;
             }
             if (!ok) continue;
+            if (!strict) {
+                if (nearMiss) *nearMiss = true;
+                continue;
+            }
             int rest[2], n = 0;
             for (int i = 0; i < 4; ++i)
                 if (i != i2 && i != i3) rest[n++] = i;
@@ -198,21 +424,304 @@ bool match_camera(const Camera& c, const float* x, int& r0, int& r3) {
             const double d01 = std::fabs(std::log(q0 / c.p1)), d10 = std::fabs(std::log(q1 / c.p0));
             // the better fit must be clearly better: a World that stretches x and y differently changes
             // both lengths (dump 3: 7bd32223 stretches y about 9x), so no fixed tolerance
-            if (d00 + d11 + 0.2 < d01 + d10) r0 = rest[0];
-            else if (d01 + d10 + 0.2 < d00 + d11) r0 = rest[1];
-            else return false;  // ambiguous: leave it alone
-            r3 = i3;
+            if (d00 + d11 + 0.2 < d01 + d10) { pos[0] = rest[0]; pos[1] = rest[1]; }
+            else if (d01 + d10 + 0.2 < d00 + d11) { pos[0] = rest[1]; pos[1] = rest[0]; }
+            else {
+                // the lengths cannot tell (a World stretched one way, like the long glow quads of shader
+                // 7bd32223): a World that does not mirror keeps the sign of ViewProj's determinant, and
+                // swapping two rows flips it. (Dump 1: the two rules agree on 2,983 of 2,995 matrices
+                // the lengths decide; the other 12 are mirrored models.)
+                float rows[16];
+                const int order[4] = {rest[0], rest[1], i2, i3};
+                for (int k = 0; k < 4; ++k) std::memcpy(rows + 4 * k, x + 4 * order[k], 16);
+                const double sign = det4(rows) * c.det;
+                if (!(std::fabs(sign) > 0)) return false;
+                pos[0] = sign > 0 ? rest[0] : rest[1];
+                pos[1] = sign > 0 ? rest[1] : rest[0];
+            }
+            pos[2] = i2;
+            pos[3] = i3;
             return true;
         }
     }
     return false;
 }
 
-Camera snapshot() {
+// The camera, and with the headset's eyes set, each eye's matrix M = P_eye * E_eye * P^-1 for it.
+struct Snapshot {
+    Camera c;
+    bool tracked = false, hud = false;
+    unsigned driven = 0;
+    Old old[2];
+    double gameCamera[3]{}, gameLens[2]{};
+    double m[2][16], hud_m[2][16], sky_m[2][16], turn[2][9], tangent[2][2], lensShift[2];
+    double offset[2][3];  // driven: with turn, the head's space -> the eye's (x_eye = turn * x + offset)
+};
+
+// A layout draw's matrix (HUD, menus), rows in their own order. The layout library draws on a plane
+// 1280x720 units large seen by its own fixed camera (dump 1: rows 2 and 3 are (0, 0, -1.0002, 2733.0)
+// and (0, 0, -1, 2734.5) in every pane's matrix and in the text shader's projection).
+bool layout_matrix(const float* x) {
+    if (!finite(x, 16)) return false;
+    return std::fabs(x[12]) < 1e-5f && std::fabs(x[13]) < 1e-5f && std::fabs(x[14] + 1.0f) < 1e-4f && x[15] > 300.0f &&
+           x[15] < 30000.0f && std::fabs(x[8]) < 1e-5f && std::fabs(x[9]) < 1e-5f && std::fabs(x[10] + 1.0f) < 0.01f;
+}
+Snapshot snapshot() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    return g_camera;
+    Snapshot s;
+    s.c = g_camera;
+    const bool driven = g_camera.driven;
+    if (!g_camera.valid || !g_camera.lens || (!driven && !g_eyes.valid)) return s;
+    const uint64_t eyesId = driven ? 0 : g_eyes.id;  // a driven camera carries its own eyes
+    if (!g_matrices.valid || g_matrices.camera != g_camera.id || g_matrices.eyes != eyesId) {
+        const CtVrFrame& f = driven ? g_camera.frame : g_eyes.f;
+        // driven: the View is a pose in the room already (CtVrFrame::headRot, headPos)
+        const double* mid = f.headPos;
+        static const double same[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const double* level = f.level ? g_camera.level : same;
+        for (int e = 0; e < 2; ++e) {
+            const CtVrEye& y = f.eye[e];
+            // the eye's own frustum, with the game's near and far planes (rows 2 and 3 of its lens)
+            double lens[16]{};
+            lens[0] = 2.0 / (y.tanRight - y.tanLeft);
+            lens[2] = (y.tanRight + y.tanLeft) / (y.tanRight - y.tanLeft);
+            lens[5] = 2.0 / (y.tanUp - y.tanDown);
+            lens[6] = (y.tanUp + y.tanDown) / (y.tanUp - y.tanDown);
+            for (int i = 8; i < 16; ++i) lens[i] = g_camera.p[i];
+            // game camera space -> eye space, in game units: level it (L), move the point the camera
+            // looks at (0, 0, -pivot) to the table, then into the eye:
+            //   x_eye = R^T * (L * (x - target) + units * (table - eye position))
+            double eye[16]{};
+            for (int r = 0; r < 3; ++r) {
+                double t = 0;
+                for (int k = 0; k < 3; ++k) {
+                    for (int i = 0; i < 3; ++i) eye[4 * r + k] += y.rot[3 * i + r] * level[3 * i + k];
+                    t += y.rot[3 * k + r] * (level[3 * k + 2] * g_camera.pivot + f.unitsPerMetre * (f.table[k] - y.pos[k]));
+                }
+                eye[4 * r + 3] = t;
+            }
+            if (driven) {
+                // head space -> this eye's: x_eye = R_eye^T * (R_head * x - units * (eye position - middle))
+                for (int r = 0; r < 3; ++r) {
+                    double t = 0;
+                    for (int k = 0; k < 3; ++k) {
+                        eye[4 * r + k] = 0;
+                        for (int i = 0; i < 3; ++i) eye[4 * r + k] += y.rot[3 * i + r] * f.headRot[3 * i + k];
+                        t += y.rot[3 * k + r] * f.unitsPerMetre * (mid[k] - y.pos[k]);
+                    }
+                    eye[4 * r + 3] = t;
+                }
+            }
+            eye[15] = 1;
+            for (int r = 0; r < 3; ++r) g_matrices.offset[e][r] = eye[4 * r + 3];
+            double le[16];
+            mul4(lens, eye, le);
+            mul4(le, g_camera.pinv, g_matrices.m[e]);
+            // What the game centres on its own camera (a sky dome) is scenery at no particular distance:
+            // it stays centred on the eye and only turns with it. Placed like the course, it became a
+            // bubble around the spot where the game camera would be, close to the player's head, growing
+            // and shrinking with the model (headset test 2).
+            eye[3] = eye[7] = eye[11] = 0;
+            mul4(lens, eye, le);
+            mul4(le, g_camera.pinv, g_matrices.sky[e]);
+            // ... and behind everything: clip z just short of clip w, the far plane. At its own radius the
+            // dome cut through the course whenever the model was set large or far (headset test 3).
+            for (int i = 0; i < 4; ++i) g_matrices.sky[e][8 + i] = 0.99995 * g_matrices.sky[e][12 + i];
+            for (int r = 0; r < 3; ++r)
+                for (int k = 0; k < 3; ++k) g_matrices.turn[e][3 * r + k] = eye[4 * r + k];
+            g_matrices.tangent[e][0] = 0.5 * (y.tanRight - y.tanLeft);
+            g_matrices.tangent[e][1] = 0.5 * (y.tanUp - y.tanDown);
+            // Driven: light, shadow and fog data are in the head's space, but an effect that rebuilds a
+            // pixel's place from depth gets it in the eye's, half the eye distance to the side (181 game
+            // units at the size of headset test 9). The lens row has an offset term; with the eye's
+            // sideways place over the course's distance in it, the rebuilt place is the head's at that
+            // distance and close to it around it.
+            g_matrices.lensShift[e] = 0;
+            if (driven && f.focus > 1.0) {
+                double side = 0;
+                for (int k = 0; k < 3; ++k) side += f.headRot[3 * k] * (y.pos[k] - mid[k]);
+                g_matrices.lensShift[e] = side * f.unitsPerMetre / f.focus;
+            }
+            // the layout panel: clip (x, y, ., w) of a layout draw -> the point (x/w, y/w) of a 16:9 panel
+            // in the room, facing the recentre point; 1,000 units to a metre here. Clip z is 0: in front
+            // of everything, whatever the draw's depth test.
+            const double k = 1000.0, hw = f.hudHalfWidth * k, hh = hw * 9.0 / 16.0;
+            const double cy = f.hudCentre[1], cz = f.hudCentre[2], cl = std::sqrt(cy * cy + cz * cz);
+            const double ny = cl > 0 ? -cy / cl : 0, nz = cl > 0 ? -cz / cl : 1;  // the panel's normal
+            const double panel[16] = {hw, 0,        0, f.hudCentre[0] * k,   // right (1, 0, 0)
+                                      0,  hh * nz,  0, cy * k,               // up (0, nz, -ny)
+                                      0,  -hh * ny, 0, cz * k,
+                                      0,  0,        0, 1};
+            double view[16]{};
+            for (int r = 0; r < 3; ++r) {
+                double t = 0;
+                for (int c = 0; c < 3; ++c) {
+                    view[4 * r + c] = y.rot[3 * c + r];
+                    t += y.rot[3 * c + r] * y.pos[c] * k;
+                }
+                view[4 * r + 3] = -t;
+            }
+            view[15] = 1;
+            for (int i = 8; i < 12; ++i) lens[i] = 0;
+            mul4(lens, view, le);
+            mul4(le, panel, g_matrices.hud[e]);
+        }
+        g_matrices.camera = g_camera.id;
+        g_matrices.eyes = eyesId;
+        g_matrices.valid = true;
+    }
+    s.tracked = true;
+    s.old[0] = g_old[0];
+    s.old[1] = g_old[1];
+    s.driven = driven ? g_camera.frame.serial : 0;
+    if (driven) {
+        std::memcpy(s.gameCamera, g_camera.frame.gameCamera, sizeof s.gameCamera);
+        std::memcpy(s.gameLens, g_camera.frame.gameLens, sizeof s.gameLens);
+    }
+    s.hud = driven ? g_camera.frame.hud : g_eyes.f.hud;
+    std::memcpy(s.m, g_matrices.m, sizeof s.m);
+    std::memcpy(s.hud_m, g_matrices.hud, sizeof s.hud_m);
+    std::memcpy(s.sky_m, g_matrices.sky, sizeof s.sky_m);
+    std::memcpy(s.turn, g_matrices.turn, sizeof s.turn);
+    std::memcpy(s.tangent, g_matrices.tangent, sizeof s.tangent);
+    std::memcpy(s.lensShift, g_matrices.lensShift, sizeof s.lensShift);
+    std::memcpy(s.offset, g_matrices.offset, sizeof s.offset);
+    return s;
 }
 }  // namespace
+
+bool ct_stereo_frame_box(double lo[3], double hi[3], unsigned* seq) {
+    std::lock_guard<std::mutex> lock(g_boxMutex);
+    if (!g_boxValid) return false;
+    std::memcpy(lo, g_boxLo, sizeof g_boxLo);
+    std::memcpy(hi, g_boxHi, sizeof g_boxHi);
+    if (seq) *seq = g_boxSeq;
+    return true;
+}
+
+void ct_stereo_set_eyes(const CtVrFrame* frame) {
+    {
+        // a frame ends: its objects' places become the frame's box
+        std::lock_guard<std::mutex> lock(g_boxMutex);
+        if (g_boxCount >= 16) {
+            static float axis[2048];
+            // each axis by itself, every place counted once however many draws share it (a backdrop drawn in
+            // many pieces at one far place took more than 2% of the draws in the F9 dump), 4% off each end
+            for (int k = 0; k < 3; ++k) {
+                for (unsigned i = 0; i < g_boxCount; ++i) axis[i] = std::round(g_boxPoints[i][k]);
+                std::sort(axis, axis + g_boxCount);
+                const unsigned distinct = unsigned(std::unique(axis, axis + g_boxCount) - axis);
+                const unsigned cut = distinct / 25;
+                g_boxLo[k] = axis[cut];
+                g_boxHi[k] = axis[distinct - 1 - cut];
+            }
+            g_boxValid = true;
+            ++g_boxSeq;
+        }
+        g_boxCount = 0;
+    }
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_eyes.valid = frame != nullptr && frame->unitsPerMetre > 0;
+    ++g_eyes.id;
+    if (g_eyes.valid) g_eyes.f = *frame;
+}
+
+unsigned ct_stereo_take_tracked() { return g_tracked.exchange(0); }
+
+void ct_stereo_set_lookup(CtVrLookup lookup) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_lookup = lookup;
+}
+unsigned ct_stereo_take_driven() { return g_driven.exchange(0); }
+
+void ct_stereo_trace(int frame, const char* dir) {
+    std::lock_guard<std::mutex> tl(g_traceMutex);
+    if (frame > 0) {
+        static int burst = 0;
+        if (frame == 1 && g_traceFile) {
+            std::fclose(g_traceFile);
+            g_traceFile = nullptr;
+        }
+        if (!g_traceFile) {
+            const std::string path = std::string(dir && *dir ? dir : ".") + "/trace-" + std::to_string(++burst) + ".txt";
+            g_traceFile = std::fopen(path.c_str(), "w");
+            LOG("[ct stereo] frame trace %d: %s", burst, g_traceFile ? path.c_str() : "could not be opened");
+        }
+        if (g_traceFile) std::fprintf(g_traceFile, "frame %d\n", frame);
+        g_traceSets = g_traceLoose = 0;
+    } else if (g_traceFile) {
+        std::fclose(g_traceFile);
+        g_traceFile = nullptr;
+    }
+    g_traceFrame.store(frame > 0 && g_traceFile ? frame : 0, std::memory_order_relaxed);
+}
+
+// Effects that rebuild a pixel's place from the depth picture (session 4c, headset tests 23-24: one of
+// Captain Toad's two shadows, the lamp's light, shadows "in the wrong focal plane"). Their vertex shader
+// hands on a view ray (the lens row), their pixel shader multiplies it by the pixel's depth and compares
+// the place with numbers the game worked out in the space of its camera. With the camera driven that
+// space is the head's, but each eye draws its own depth picture, so the rebuilt place is in the eye's
+// space, half the eye distance to the side: every such effect sat a little to the side, opposite ways in
+// the two eyes, which reads as another depth. The numbers are moved into the eye's space here, exactly:
+//   a place p (a light):                    p' = A p + b
+//   a row r with r.xyz * place + r.w (view -> shadow map, view -> a decal's own space):
+//                                           r'.xyz = A r.xyz,  r'.w = r.w - r'.xyz * b
+// with x_eye = A x_head + b (Snapshot::turn, offset). Directions are left alone (A is the turn between the
+// head and the eye, nothing or next to nothing). Which rows are which was read from each shader's text
+// (uniform-dump-shaders.txt of headset test 24; build\ctcheck\s4). CT_VR_EYE_EFFECTS=0 switches it off.
+std::atomic<unsigned long long> g_pixelSets{0};
+namespace {
+struct PixelRule { unsigned long long key; size_t size; unsigned rows, places; };  // bit k: row k of the set
+const PixelRule kPixelRules[] = {
+        {0xe063fcf0fd743fdbull, 128, 1u << 4 | 1u << 5 | 1u << 7, 0},           // round drop shadow (vertex 7bd32223)
+        {0x8e9481bb18d8c869ull, 144, 1u << 4 | 1u << 5 | 1u << 7, 0},           // box drop shadow (vertex 7bd32223)
+        {0x8ac796bd24ce5b3cull, 192, 1u << 4 | 1u << 5 | 1u << 7 | 1u << 8, 0}, // shadow map pass (vertex cc130573)
+        {0x3c74bdd7c88ddceaull, 48, 0, 1u << 2},                                // point light (vertex f779384c)
+        {0xbe9f1fbc0e5c8d81ull, 96, 0, 1u << 2},                                // Captain Toad's lamp (vertex 01e8c813)
+};
+bool pixel_rules_on() {
+    static const bool on = [] { const char* e = std::getenv("CT_VR_EYE_EFFECTS"); return !(e && e[0] == '0'); }();
+    return on;
+}
+}  // namespace
+// The renderer gives a pixel stage no eye (offset 0) and lets the second eye reuse the first eye's numbers
+// (draw.cpp; session 4c's first build therefore never reached ct_stereo_apply_pixel: its counter stayed 0
+// in headset test 25). For the shaders of the table it asks here and then passes the eye on.
+bool ct_stereo_pixel_eye(unsigned long long key) {
+    if (!pixel_rules_on()) return false;
+    for (const PixelRule& r : kPixelRules)
+        if (r.key == key) return true;
+    return false;
+}
+bool ct_stereo_apply_pixel(unsigned long long key, unsigned char* bytes, size_t size, float eyeOffset) {
+    const PixelRule* rule = nullptr;
+    for (const PixelRule& r : kPixelRules)
+        if (r.key == key && r.size == size) rule = &r;
+    if (!rule || !pixel_rules_on()) return false;
+    const Snapshot snap = snapshot();
+    if (!snap.tracked || !snap.driven) return false;
+    const int e2 = eyeOffset > 0 ? 1 : 0;
+    const double* a = snap.turn[e2];
+    const double* b = snap.offset[e2];
+    for (unsigned k = 0; 16 * (k + 1) <= size; ++k) {
+        const bool row = rule->rows >> k & 1u, place = rule->places >> k & 1u;
+        if (!row && !place) continue;
+        float r[4];
+        std::memcpy(r, bytes + 16 * k, 16);
+        if (!finite(r, 4)) continue;
+        double v[3];
+        for (int i = 0; i < 3; ++i) v[i] = a[3 * i] * r[0] + a[3 * i + 1] * r[1] + a[3 * i + 2] * r[2];
+        if (place) {
+            for (int i = 0; i < 3; ++i) r[i] = float(v[i] + b[i]);
+        } else {
+            for (int i = 0; i < 3; ++i) r[i] = float(v[i]);
+            r[3] = float(double(r[3]) - (v[0] * b[0] + v[1] * b[1] + v[2] * b[2]));
+        }
+        std::memcpy(bytes + 16 * k, r, 16);
+    }
+    g_pixelSets.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
 bool ct_stereo_active() {
     static const bool on = [] {
@@ -225,13 +734,13 @@ bool ct_stereo_active() {
 // Whether a uniform block holds anything ct_stereo_apply would change (read in place).
 bool ct_stereo_block_has_camera(const unsigned char* bytes, size_t size) {
     if (!bytes) return false;
-    const Camera c = snapshot();
+    const Camera c = snapshot().c;
     if (!c.valid) return false;
     float x[16];
-    int r0, r3;
+    int pos[4];
     for (size_t at = 0; at + 64 <= size; at += 16) {
         std::memcpy(x, bytes + at, 64);
-        if (match_camera(c, x, r0, r3)) return true;
+        if (match_camera(c, x, pos)) return true;
     }
     return false;
 }
@@ -239,9 +748,9 @@ bool ct_stereo_block_has_camera(const unsigned char* bytes, size_t size) {
 // Observe the course camera in this vertex-uniform data, then (eyeOffset != 0) re-target every
 // camera-derived matrix to the eye. Returns true when bytes changed.
 bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /*convergence*/) {
-    if (!bytes || size < 64) return false;
+    if (!bytes || size < 16) return false;
     const size_t n = size / 4;
-    {
+    if (size >= 64) {
         // floats on a 4-byte boundary are copied to stay safe with any alignment of the buffer
         static thread_local float scratch[16384];
         const size_t m = n < 16384 ? n : 16384;
@@ -253,17 +762,223 @@ bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /
         if (g_statsOn) { std::lock_guard<std::mutex> lock(g_mutex); ++g_stats.applyZero; }
         return false;
     }
-    const Camera c = snapshot();
+    const Snapshot snap = snapshot();
+    const Camera& c = snap.c;
     if (g_statsOn) { std::lock_guard<std::mutex> lock(g_mutex); ++g_stats.applyEye; }
     if (!c.valid) return false;
     const float e = eyeOffset * g_scale;
     const float convergence = g_convergence > 0 ? g_convergence : (c.distance > 1 ? c.distance : 1000.0f);
-    bool changed = false;
+    bool changed = false, layout = false, lens = false;
+    float first[12]{};  // the set's first three rows as the game sent them: an object's World in most sets
+    if (size >= 112) std::memcpy(first, bytes, sizeof first);
+    size_t firstCamera = size;
     float x[16];
-    int r0, r3;
+    int pos[4];
+    // Frame trace: one letter per matrix found (C camera, S sky, O an earlier camera, H layout, x rows only
+    // the old loose camera test would have taken: written out as "not a camera"), L for a
+    // lens row, G a hidden sprite; then every 4x4 nothing matched that still looks made with a camera
+    // (one row a unit direction with a fourth number: clip w of a rigid World), written out in full.
+    const bool trace = g_traceFrame.load(std::memory_order_relaxed) > 0;
+    char letters[40];
+    int letterCount = 0;
+    float loose[2][16];
+    size_t looseAt[2]{};
+    int looseCount = 0;
+    float miss[16];  // the first run of rows only the old, loose camera test would have taken
+    size_t missAt = 0;
+    bool missed = false;
+    double skyGap = -1;
+    float rows[3][3];  // rows shaped like a lens row: (across, up, 1 replaced / 0 kept)
+    size_t rowAt[3]{};
+    int rowCount = 0;
+    const auto note = [&](char ch) { if (trace && letterCount < 39) letters[letterCount++] = ch; };
+    const auto traceOut = [&] {
+        if (!trace) return;
+        std::lock_guard<std::mutex> tl(g_traceMutex);
+        if (!g_traceFile) return;
+        ++g_traceSets;
+        letters[letterCount] = 0;
+        std::fprintf(g_traceFile, "%c %zu cam %llu %s", eyeOffset > 0 ? 'R' : 'L', size, (unsigned long long)c.id, letterCount ? letters : "-");
+        if (skyGap >= 0) std::fprintf(g_traceFile, " sky %.3f", skyGap);
+        std::fprintf(g_traceFile, "\n");
+        for (int q = 0; q < rowCount; ++q)
+            std::fprintf(g_traceFile, " row at %zu: %.6g %.6g %s\n", rowAt[q], rows[q][0], rows[q][1], rows[q][2] > 0 ? "replaced" : "kept");
+        for (int q = 0; q < looseCount; ++q) {
+            if (g_traceLoose++ >= 400) break;
+            std::fprintf(g_traceFile, " loose at %zu:", looseAt[q]);
+            for (int i = 0; i < 16; ++i) std::fprintf(g_traceFile, " %.6g", loose[q][i]);
+            std::fprintf(g_traceFile, "\n");
+        }
+        if (missed) {
+            std::fprintf(g_traceFile, " not a camera at %zu:", missAt);
+            for (int i = 0; i < 16; ++i) std::fprintf(g_traceFile, " %.6g", miss[i]);
+            std::fprintf(g_traceFile, "\n");
+        }
+    };
+    // Screen-space sprites (glare and lens-flare shapes; dump 1, shader e502cbbb: exactly three rows,
+    // (width, height, aspect, 1) (., ., ., .) (x, y, ., 1), with x, y a place on the screen the game worked
+    // out with its own camera). That place means nothing to a head-tracked eye, where they showed as a
+    // bright spot and shapes that follow the head, so they are drawn with no size. CT_VR_SPRITES=1 keeps them.
+    // The game's lens as two half-angle tangents, the row (tan across, -tan up, 0, 0). Shaders that rebuild
+    // a pixel's place in front of the camera from the depth picture multiply the pixel's screen position
+    // by it: Captain Toad's headlamp light, the glow quads of shaders 7bd32223 / f779384c (byte 64 of
+    // their 80), the fog pass cc130573, and every shader that reads byte 320 of the camera's uniform
+    // block (dump of headset test 4). Left as the game's lens, those effects landed somewhere else in the
+    // eye's much wider picture: the bright yellow spot that came and went with the head's position.
+    // The eye's own half angles go in; the host draws both eyes with one frustum, the same to either
+    // side and up and down (ct_xr_host.cpp), so half angles describe it fully.
+    if (snap.tracked && c.p0 > 0 && c.p1 > 0) {
+        const int e2 = eyeOffset > 0 ? 1 : 0;
+        for (size_t at = 0; at + 16 <= size; at += 16) {
+            float r[4];
+            std::memcpy(r, bytes + at, 16);
+            if (r[2] != 0 || r[3] != 0 || !(r[0] > 0) || !(r[1] < 0)) continue;
+            const bool current = std::fabs(r[0] * c.p0 - 1.0f) <= 2e-3f && std::fabs(r[1] * c.p1 + 1.0f) <= 2e-3f;
+            const bool own = snap.gameLens[0] > 0 && std::fabs(r[0] * snap.gameLens[0] - 1.0) <= 2e-3 &&
+                             std::fabs(r[1] * snap.gameLens[1] + 1.0) <= 2e-3;
+            if (trace && rowCount < 3 && r[0] > 0.02f && r[0] < 50.0f && r[1] < -0.02f && r[1] > -50.0f) {
+                rows[rowCount][0] = r[0];
+                rows[rowCount][1] = r[1];
+                rows[rowCount][2] = current || own ? 1.0f : 0.0f;
+                rowAt[rowCount++] = at;
+            }
+            if (!current && !own) continue;
+            r[0] = float(snap.tangent[e2][0]);
+            r[1] = float(-snap.tangent[e2][1]);
+            // The row's third number as a sideways offset for the eye (lensShift) is off: it was meant to
+            // put rebuilt positions back in the head's space, but some shaders use it when they look the
+            // finished picture up on the screen (effects around a moving Captain Toad), and it showed
+            // objects a second time beside themselves, to opposite sides in the two eyes (headset tests
+            // 14-16; it came in with the build of test 14). CT_VR_LENS_SHIFT=1 turns it on for experiments.
+            static const bool shift = [] { const char* e = std::getenv("CT_VR_LENS_SHIFT"); return e && e[0] == '1'; }();
+            if (shift) r[2] = float(snap.lensShift[e2]);
+            std::memcpy(bytes + at, r, 12);
+            lens = true;
+            note('L');
+        }
+        if (lens) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) LOG("[ct stereo] depth-reading effects given the headset's lens");
+        }
+    }
+    static const bool keepSprites = [] { const char* e = std::getenv("CT_VR_SPRITES"); return e && e[0] == '1'; }();
+    if (snap.tracked && !keepSprites && size == 48) {
+        float s[12];
+        std::memcpy(s, bytes, 48);
+        if (finite(s, 12) && s[3] == 1.0f && s[11] == 1.0f && s[2] > 1.3f && s[2] < 4.0f && std::fabs(s[0]) <= 1.0f &&
+            std::fabs(s[1]) <= 1.0f && (s[0] != 0 || s[1] != 0)) {
+            s[0] = s[1] = 0;
+            std::memcpy(bytes, s, 8);
+            note('G');
+            traceOut();
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) LOG("[ct stereo] screen-space glare sprites hidden");
+            return true;
+        }
+    }
     for (size_t at = 0; at + 64 <= size; at += 16) {
         std::memcpy(x, bytes + at, 64);
-        if (!match_camera(c, x, r0, r3)) continue;
+        bool nearMiss = false;
+        if (!match_camera(c, x, pos, &nearMiss)) {
+            if (nearMiss) {
+                g_nearMisses.fetch_add(1, std::memory_order_relaxed);
+                if (trace && !missed) {
+                    missed = true;
+                    missAt = at;
+                    std::memcpy(miss, x, 64);
+                }
+                note('x');
+            }
+            const Old* late = nullptr;
+            for (const Old& o : snap.old)
+                if (snap.tracked && !late && o.valid && match_camera(o, x, pos)) late = &o;
+            if (late) {
+                // made with an earlier frame's camera: that camera's eye matrix
+                const int e2 = eyeOffset > 0 ? 1 : 0;
+                double in[16];
+                for (int k = 0; k < 4; ++k)
+                    for (int j = 0; j < 4; ++j) in[4 * k + j] = x[4 * pos[k] + j];
+                double origin = 0;
+                for (int r = 0; r < 3; ++r) {
+                    double t = 0;
+                    for (int i = 0; i < 4; ++i) t += late->pinv[4 * r + i] * in[4 * i + 3];
+                    t -= late->gameCamera[r];
+                    origin += t * t;
+                }
+                const double reach = 0.5 + 0.002 * late->distance;
+                const double* m = origin < reach * reach ? late->sky[e2] : late->m[e2];
+                for (int k = 0; k < 4; ++k)
+                    for (int j = 0; j < 4; ++j) {
+                        double v = 0;
+                        for (int i = 0; i < 4; ++i) v += m[4 * k + i] * in[4 * i + j];
+                        x[4 * pos[k] + j] = float(v);
+                    }
+                std::memcpy(bytes + at, x, 64);
+                changed = true;
+                g_lateMatches.fetch_add(1, std::memory_order_relaxed);
+                note('O');
+                at += 48;
+                continue;
+            }
+            if (snap.tracked && snap.hud && layout_matrix(x)) {
+                // a layout draw: onto the panel in the room
+                const double* m = snap.hud_m[eyeOffset > 0 ? 1 : 0];
+                float out[16];
+                for (int k = 0; k < 4; ++k)
+                    for (int j = 0; j < 4; ++j) {
+                        double v = 0;
+                        for (int i = 0; i < 4; ++i) v += m[4 * k + i] * x[4 * i + j];
+                        out[4 * k + j] = float(v);
+                    }
+                std::memcpy(bytes + at, out, 64);
+                layout = true;
+                note('H');
+                at += 48;
+            } else if (trace && looseCount < 2 && finite(x, 16)) {
+                for (int r = 0; r < 4; ++r) {
+                    const float* w = x + 4 * r;
+                    if (std::fabs(len3(w) - 1.0f) < 0.02f && std::fabs(w[3]) > 1.0f) {
+                        std::memcpy(loose[looseCount], x, 64);
+                        looseAt[looseCount++] = at;
+                        note('?');
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if (snap.tracked) {
+            // the headset's eye (eye 0, the left one, has the negative offset): every row changes
+            const double* m = snap.m[eyeOffset > 0 ? 1 : 0];
+            double in[16];
+            for (int k = 0; k < 4; ++k)
+                for (int j = 0; j < 4; ++j) in[4 * k + j] = x[4 * pos[k] + j];
+            // where the draw's own origin is, seen from the game camera (the last column of View * World
+            // = P^-1 * X): at the camera itself for what the game centres on it
+            double origin = 0;
+            for (int r = 0; r < 3; ++r) {
+                double t = 0;
+                for (int i = 0; i < 4; ++i) t += c.pinv[4 * r + i] * in[4 * i + 3];
+                t -= snap.gameCamera[r];  // a driven View: the game's own camera is somewhere else
+                origin += t * t;
+            }
+            const double reach = 0.5 + 0.002 * c.distance;
+            if (origin < reach * reach) m = snap.sky_m[eyeOffset > 0 ? 1 : 0];
+            note(origin < reach * reach ? 'S' : 'C');
+            if (at < firstCamera) firstCamera = at;
+            if (trace && origin < 1e4 * reach * reach && (skyGap < 0 || origin < skyGap * skyGap)) skyGap = std::sqrt(origin);
+            for (int k = 0; k < 4; ++k)
+                for (int j = 0; j < 4; ++j) {
+                    double v = 0;
+                    for (int i = 0; i < 4; ++i) v += m[4 * k + i] * in[4 * i + j];
+                    x[4 * pos[k] + j] = float(v);
+                }
+            std::memcpy(bytes + at, x, 64);
+            changed = true;
+            at += 48;
+            continue;
+        }
+        const int r0 = pos[0], r3 = pos[3];
         const float k = e * c.p0 / convergence;
         float* row0 = x + 4 * r0;
         for (int j = 0; j < 4; ++j) row0[j] += k * x[4 * r3 + j];
@@ -273,6 +988,47 @@ bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /
         at += 48;
     }
     if (changed && g_statsOn) { std::lock_guard<std::mutex> lock(g_mutex); ++g_stats.applyChanged; }
+    traceOut();
+    if (changed && snap.tracked && !(eyeOffset > 0) && size >= 112 && firstCamera >= 48 && firstCamera < size && finite(first, 12)) {
+        // rows at right angles to each other with a place beside them: an object's World
+        const float* r0 = first; const float* r1 = first + 4; const float* r2 = first + 8;
+        const float l0 = len3(r0), l1 = len3(r1), l2 = len3(r2);
+        const auto dot = [](const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+        if (l0 > 1e-3f && l1 > 1e-3f && l2 > 1e-3f && std::fabs(dot(r0, r1)) < 0.02f * l0 * l1 && std::fabs(dot(r0, r2)) < 0.02f * l0 * l2 &&
+            std::fabs(dot(r1, r2)) < 0.02f * l1 * l2 && std::fabs(r0[3]) < 1e5f && std::fabs(r1[3]) < 1e5f && std::fabs(r2[3]) < 1e5f) {
+            // not the camera's own View, which starts the camera's uniform block (View = P^-1 * ViewProj)
+            bool isView = true;
+            for (int r = 0; r < 3 && isView; ++r)
+                for (int j = 0; j < 4 && isView; ++j) {
+                    double v = 0;
+                    for (int i = 0; i < 4; ++i) v += c.pinv[4 * r + i] * double(c.vp[4 * i + j]);
+                    isView = std::fabs(v - double(first[4 * r + j])) <= 1e-3 * (1.0 + std::fabs(v));
+                }
+            std::lock_guard<std::mutex> lock(g_boxMutex);
+            if (!isView && g_boxCount < 2048) {
+                g_boxPoints[g_boxCount][0] = r0[3];
+                g_boxPoints[g_boxCount][1] = r1[3];
+                g_boxPoints[g_boxCount][2] = r2[3];
+                ++g_boxCount;
+            }
+        }
+    }
+    if (changed && snap.tracked) {
+        g_tracked.fetch_add(1, std::memory_order_relaxed);
+        if (snap.driven) {
+            g_driven.store(snap.driven, std::memory_order_relaxed);
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) LOG("[ct stereo] the game's camera is the player's head: eyes offset from it");
+        }
+        if (!g_loggedTracked.exchange(true)) LOG("[ct stereo] head-tracked eye matrices applied");
+        return true;
+    }
+    if (layout) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) LOG("[ct stereo] layout draws (HUD, menus) placed on the panel in the room");
+        return true;
+    }
+    if (lens) return true;
     if (changed && !g_loggedApply.exchange(true)) {
         LOG("[ct stereo] eye matrices applied (eye offset %.1f units, zero parallax at %.0f units)", e, convergence);
     }
@@ -296,10 +1052,12 @@ void ct_stereo_note_draw(uint32_t width, uint32_t height, int mode, unsigned lay
     ++g_reports;
     const Stats& s = g_stats;
     LOG("[ct stereo] 3 s: draws eye0 %llu eye1 %llu; no eye offset: stereo off %llu, layout %llu (last %ux%u), "
-        "not a screen target %llu (last %ux%u); uniform packs: mono %llu, per eye %llu, changed %llu; camera changes %llu",
+        "not a screen target %llu (last %ux%u); uniform packs: mono %llu, per eye %llu, changed %llu; camera changes %llu; matrices from an earlier frame's camera %llu; "
+        "look-alike rows the camera test turned away %llu; depth-reading effects moved to the eye %llu",
         (unsigned long long)s.draws[0], (unsigned long long)s.draws[1], (unsigned long long)s.zeroOff,
         (unsigned long long)s.zeroLayout, s.layoutTargetW, s.layoutTargetH, (unsigned long long)s.zeroTarget,
         s.zeroTargetW, s.zeroTargetH, (unsigned long long)s.applyZero, (unsigned long long)s.applyEye,
-        (unsigned long long)s.applyChanged, (unsigned long long)s.cameraChanges);
+        (unsigned long long)s.applyChanged, (unsigned long long)s.cameraChanges,
+        g_lateMatches.exchange(0, std::memory_order_relaxed), g_nearMisses.exchange(0, std::memory_order_relaxed), g_pixelSets.exchange(0, std::memory_order_relaxed));
     g_stats = Stats{};
 }

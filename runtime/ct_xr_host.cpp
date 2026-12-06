@@ -7,12 +7,26 @@
 // eye distance). P4.5b: each eye's finished picture (the TV scan = eye 0, stereoRight's scan = eye 1, in
 // Full SBS stereo, switched on with VR) is blitted into that eye's swapchain image inside the renderer's
 // TV present, and the headset shows it as a stereo screen 4 m wide, 3 m ahead (one quad layer per eye;
-// CT_VR_SCREEN_DISTANCE moves it). P4.5c replaces the screen with head-tracked eyes (handoff "P4.5 plan").
+// CT_VR_SCREEN_DISTANCE moves it).
+//
+// P4.5c, head tracking: the frame loop reads both eyes' predicted poses every headset frame; at each game
+// frame boundary (ct_xr_frame_begin, render thread) the newest ones go to ct_stereo.cpp, which re-targets
+// the course camera's matrices to each eye (pose relative to the recentre point, which stands for the
+// middle of a table: the point the game camera looks at sits there (CT_VR_TABLE), the game world's up is
+// the room's up (CT_VR_LEVEL=0: not), and Page Up / Page Down set the model's size). The game's flat layout
+// draws (HUD, menus over a course) go on a panel fixed in the room (CT_VR_HUD). A frame drawn that way is
+// shown as a projection layer with the poses and frustum it was drawn for, so the runtime reprojects the
+// game's 60 fps to the headset's rate; a frame with no course camera (menus, loading) stays on the screen.
+// Both eyes draw the same frustum, the union of the two eyes' (CT_VR_SHARED_FOV=0: each its own): flat
+// draws that are the same in both pictures (the HUD, until it has its own layer) then land in one place
+// for both eyes instead of doubling. F8 recentres; CT_VR_HEAD=0 keeps the stereo screen for everything.
 //
 // Called through weak declarations from gfx/vulkan/backend.cpp (tools/runtime_patches/graphics.py); the
 // OpenXR loader is linked statically on Windows (tools/runtime_patches/core.py, CMakeLists), which
 // defines CT_OPENXR. Without it, or without CT_VR=1, the renderer creates its Vulkan objects as before.
 #include "runtime.h"
+#include "ct_vr.h"
+#include "screenshot.h"
 
 #ifdef CT_OPENXR
 #include "gfx/vulkan/backend.h"
@@ -35,8 +49,20 @@
 #include <vector>
 
 namespace gfxvk { std::mutex& graphics_queue_mutex(); }  // the renderer's queue lock (pod_commands.cpp)
+#ifdef _WIN32
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int);  // user32: the recentre key
+#endif
 
 namespace {
+// Both eyes as the runtime reports them (poses in the seated space) and the frustum each is drawn with.
+struct EyeView {
+    XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}};
+    XrFovf fov{};
+};
+struct ViewSet {
+    bool valid = false;
+    EyeView eye[2];
+};
 struct Host {
     XrInstance instance = XR_NULL_HANDLE;
     XrSystemId system = XR_NULL_SYSTEM_ID;
@@ -56,10 +82,22 @@ struct Host {
     XrSwapchain swapchain[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};
     std::vector<XrSwapchainImageVulkan2KHR> images[2];
     uint32_t width = 1920, height = 1080;
+    uint32_t pictureWidth = 0, pictureHeight = 0;  // the game picture's size the eye images were made for
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool swapchainsFailed = false;
     bool acquired[2]{false, false};        // render thread: an image waits for its release
     std::atomic<bool> hasPicture{false};   // a released picture can be shown
+    // P4.5c head tracking
+    std::mutex poseMutex;                  // latest, recentre, the reference
+    ViewSet latest;                        // frame loop: the eyes predicted for the coming headset frame
+    bool recentre = true;                  // take the next tracked head pose as the reference
+    double refSin = 0, refCos = 1, refPos[3]{};  // the reference: a turn about the vertical and a position
+    ViewSet drawing;                       // render thread: the eyes the frame being drawn uses
+    bool eyesSet = false;                  // render thread: ct_stereo has eyes
+    ViewSet recorded;                      // render thread: the eyes of the picture in the acquired images
+    bool recordedTracked = false;
+    ViewSet shown;                         // queue lock: the eyes of the released picture
+    bool shownTracked = false;
     ~Host() {
         // process exit: end the frame loop; the runtime cleans up after the process
         stop = true;
@@ -75,6 +113,243 @@ bool wanted() {
         return e && e[0] == '1';
     }();
     return on;
+}
+
+bool env_off(const char* name) {
+    const char* e = std::getenv(name);
+    return e && e[0] == '0';
+}
+const bool g_headTracking = !env_off("CT_VR_HEAD");
+const bool g_sharedFov = !env_off("CT_VR_SHARED_FOV");
+const bool g_level = !env_off("CT_VR_LEVEL");  // the game world's up is the room's up (ct_vr.h)
+// What the player sets while playing, kept in save/ct_vr_scale.txt (three numbers):
+//   units    game units to one metre: the size of the course model (smaller number, larger model)
+//   reach    how far away the model sits, as a factor on CT_VR_TABLE (1: as set there)
+//   screen   the size of the stereo screen menus are shown on (1: 4 m wide at 3 m)
+// In the headset the right stick's up/down no longer tilts the game camera (ct_xr_pad): up/down sets
+// the model's size, or the menu screen's size while a menu is shown; with the left stick pressed in (L3), right stick up/down
+// moves the model away from or towards the player. Page Up / Page Down do what stick up / down do;
+// Home puts the three start values back. CT_VR_UNITS_PER_METRE sets the start size and wins over the file.
+const char* const kScaleFile = "save/ct_vr_scale.txt";
+struct Saved { double units = 3000.0, reach = 1.0, screen = 1.0; };
+Saved start_values() {
+    Saved v;
+    if (FILE* f = std::fopen(kScaleFile, "r")) {
+        Saved r;
+        const int n = std::fscanf(f, "%lf %lf %lf", &r.units, &r.reach, &r.screen);
+        std::fclose(f);
+        if (n >= 1 && r.units >= 100.0 && r.units <= 100000.0) v.units = r.units;
+        if (n >= 2 && r.reach >= 0.15 && r.reach <= 5.0) v.reach = r.reach;
+        if (n >= 3 && r.screen >= 0.25 && r.screen <= 4.0) v.screen = r.screen;
+    }
+    const char* e = std::getenv("CT_VR_UNITS_PER_METRE");
+    const double env = e && *e ? std::atof(e) : 0.0;
+    if (env >= 100.0 && env <= 100000.0) v.units = env;
+    return v;
+}
+const Saved g_start = start_values();
+std::atomic<double> g_unitsPerMetre{g_start.units}, g_reach{g_start.reach}, g_screenScale{g_start.screen};
+// the game's controller, as last read (ct_xr_pad): right stick up/down and whether it is pressed in
+std::atomic<float> g_stickY{0.0f};
+std::atomic<bool> g_stickPressed{false};
+std::atomic<bool> g_showingCourse{false};  // frame loop: the head-tracked view is up (not the menu screen)
+
+// up to three numbers, comma-separated, from an environment variable
+void env_numbers(const char* name, double* out, int count) {
+    const char* e = std::getenv(name);
+    for (int i = 0; e && *e && i < count; ++i) {
+        char* end = nullptr;
+        const double v = std::strtod(e, &end);
+        if (end == e) break;
+        out[i] = v;
+        e = *end == ',' ? end + 1 : end;
+    }
+}
+// CT_VR_TABLE=ahead,down (metres from the recentre point, default 0.8,0.4): where the course model's
+// middle (the point the game camera looks at) sits.
+// CT_VR_HUD=distance,width,height (metres, default 2,1.8,0: straight ahead at eye height); CT_VR_HUD=0: off
+// (the HUD is then drawn over the whole view, as before).
+struct Layout {
+    double table[2] = {0.8, 0.4};
+    double hud[3] = {2.0, 1.8, 0.0};
+    bool hudOn = true;
+    Layout() {
+        env_numbers("CT_VR_TABLE", table, 2);
+        env_numbers("CT_VR_HUD", hud, 3);
+        hudOn = !env_off("CT_VR_HUD") || std::strchr(std::getenv("CT_VR_HUD"), ',') != nullptr;
+        if (!(hud[0] > 0.2)) hud[0] = 2.0;
+        if (!(hud[1] > 0.1)) hud[1] = 1.8;
+    }
+};
+const Layout g_layout;
+
+// Driving the game's camera (ct_vr.h): the frames the game thread made Views for, newest last, so the
+// render thread can find the eyes a View belongs to (ct_stereo.cpp asks through camera_lookup).
+struct Driven {
+    unsigned serial = 0;
+    float view[12]{};
+    ViewSet views;
+    CtVrFrame frame{};
+};
+std::mutex g_drivenMutex;
+Driven g_drivenRing[32];
+unsigned g_drivenSerial = 0;
+bool g_gameFrameSet = false;  // g_drivenMutex: the eyes latched for the game frame being computed
+ViewSet g_gameViews;
+CtVrFrame g_gameFrame{};
+const bool g_drive = !env_off("CT_VR_DRIVE");  // 0: the game keeps its own camera
+
+// The course fixed on the table (session 4, the owner's choice): one point of the game's world, the
+// anchor, sits at the table point and stays there. The game camera's own travel (following Captain Toad,
+// zooming, a course's opening fly-over) no longer moves the course; only the camera's heading still
+// turns it about the anchor, so the right stick turns the model as before.
+// Session 4b (headset test 22): the anchor is the middle of the course, so that turning shows its far
+// side too. The middle comes from the objects the game draws (ct_stereo_frame_box): their boxes are
+// joined over frames into the course's box, and the anchor takes that box's middle across and in depth.
+// Its height stays the one the view started with (the camera's target when believable, else the point of
+// its axis nearest the world's origin: the owner found that start "in the right place"). The first
+// version moved the anchor to the camera's target when that first became believable; the log of test 22
+// showed that target to be a passing one of the opening (-2078, -359, 27), far from the course, while in
+// play it is (Toad's x, -350, 0): it follows Captain Toad and is no middle.
+// When the game camera cuts (or pauses for half a second), the objects of the next 45 game frames are
+// joined into a second box. A box unlike the course's is a new course: the anchor glides to its middle
+// over a second. A like one is the same course seen again: nothing moves. F8 puts the anchor on the
+// middle of everything seen so far, at once.
+// CT_VR_FOLLOW=1: as before session 4, the camera's target is held at the table every frame.
+struct CourseBox {
+    bool set = false;
+    double lo[3]{}, hi[3]{};
+    unsigned frames = 0;
+    void add(const double* l, const double* h) {
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = set ? std::fmin(lo[k], l[k]) : l[k];
+            hi[k] = set ? std::fmax(hi[k], h[k]) : h[k];
+        }
+        set = true;
+        ++frames;
+    }
+};
+struct Anchor {
+    bool set = false, gliding = false, probing = false, probeForced = false;
+    double p[3]{}, from[3]{}, to[3]{};  // the anchor in the game's world; a glide's ends
+    double probeWant[3]{};              // where the view that started the probe would have put it
+    CourseBox course, probe;
+    unsigned boxSeq = 0;
+    unsigned long long glideStart = 0, probeStart = 0;
+    struct Seen {                       // each game camera at its last update
+        unsigned id = 0;
+        double cam[3]{}, ahead[3]{};
+        unsigned long long frame = 0;
+    } seen[4];
+};
+Anchor g_anchor;                      // g_drivenMutex
+unsigned long long g_gameFrames = 0;  // g_drivenMutex: game frames counted by ct_xr_game_frame
+std::atomic<bool> g_anchorReset{false};
+// F6, the comparison capture (session 4d): for 120 game frames the head pose is frozen and the picture is
+// drawn three ways in turn, four frames each: as usual (the game's camera at the middle of the head, each
+// eye moved to its side afterwards), then with the game's own camera at the left eye, then at the right
+// eye. In the last two the game itself draws that eye's picture, so everything in it is right by
+// construction (both halves of the saved picture are then the same). Comparing them with the usual
+// picture's halves shows every effect the per-eye step gets wrong, without anyone having to describe it.
+// Saved through the F7 path (screenshots and trace). Keep Captain Toad and your head still while it runs.
+std::atomic<int> g_truth{0};
+const bool g_fixedCourse = [] {
+    const char* e = std::getenv("CT_VR_FOLLOW");
+    return !(e && e[0] == '1');
+}();
+
+// The driven frame the render thread found last (camera_lookup), kept apart from the ring: by the time
+// its picture is handed to the headset the game thread is a frame or more ahead, and the game works its
+// camera out many times a frame, so the ring's entry could be gone. The picture then went out with newer
+// eye poses than it was drawn for and the runtime shifted it to match: the whole scene jumped for a frame
+// and near things showed double (headset tests 14 and 15).
+unsigned g_foundSerial = 0;
+ViewSet g_foundViews;
+// counts for the log, every 3 seconds (frame loop): how often the game worked its camera out, how many
+// different Views that made, pictures handed over with the eyes they were drawn for, and without
+// F7: save the next 120 frames the game draws as screenshots, one per frame (two seconds), to see what a
+// flicker too fast for single screenshots really is. The reference's own screenshot path does the work
+// off the render thread; the frame numbers are in the log.
+std::atomic<int> g_burst{0};
+std::atomic<unsigned> g_countUpdates{0}, g_countViews{0}, g_countPictures{0}, g_countLost{0}, g_countFlat{0};
+
+bool camera_lookup(const float* view12, CtVrFrame* out) {
+    std::lock_guard<std::mutex> lock(g_drivenMutex);
+    for (const Driven& d : g_drivenRing)
+        if (d.serial && !std::memcmp(d.view, view12, sizeof d.view)) {
+            *out = d.frame;
+            g_foundSerial = d.serial;
+            g_foundViews = d.views;
+            return true;
+        }
+    return false;
+}
+
+// x_space = R * x_eye, row-major
+void rotation(const XrQuaternionf& q, double* r) {
+    const double x = q.x, y = q.y, z = q.z, w = q.w;
+    r[0] = 1 - 2 * (y * y + z * z); r[1] = 2 * (x * y - z * w);     r[2] = 2 * (x * z + y * w);
+    r[3] = 2 * (x * y + z * w);     r[4] = 1 - 2 * (x * x + z * z); r[5] = 2 * (y * z - x * w);
+    r[6] = 2 * (x * z - y * w);     r[7] = 2 * (y * z + x * w);     r[8] = 1 - 2 * (x * x + y * y);
+}
+
+// The reference (poseMutex held): where the head is now, turned to where it looks, kept level.
+void set_reference(const ViewSet& v) {
+    double r[9];
+    rotation(v.eye[0].pose.orientation, r);
+    const double fx = -r[2], fz = -r[8], h = std::sqrt(fx * fx + fz * fz);  // ahead, on the floor plane
+    g.refSin = h > 1e-3 ? -fx / h : 0.0;
+    g.refCos = h > 1e-3 ? -fz / h : 1.0;
+    const auto& a = v.eye[0].pose.position;
+    const auto& b = v.eye[1].pose.position;
+    g.refPos[0] = (a.x + b.x) * 0.5;
+    g.refPos[1] = (a.y + b.y) * 0.5;
+    g.refPos[2] = (a.z + b.z) * 0.5;
+}
+
+bool key_down(int key) {
+#ifdef _WIN32
+    return (GetAsyncKeyState(key) & 0x8000) != 0;
+#else
+    (void)key;
+    return false;
+#endif
+}
+bool recentre_key() {
+    static bool was = false;
+    const bool down = key_down(0x77 /* VK_F8 */);
+    const bool pressed = down && !was;
+    was = down;
+    return pressed;
+}
+// Frame loop: the player's size controls (see Saved above). About 1.8x a second at full push.
+void size_controls(double seconds) {
+    static bool changing = false;
+    const bool reset = key_down(0x24 /* VK_HOME */);
+    double push = double(g_stickY.load());
+    push = std::fabs(push) < 0.25 ? 0.0 : (push - (push > 0 ? 0.25 : -0.25)) / 0.75;
+    if (key_down(0x21 /* VK_PRIOR */)) push = 1.0;
+    if (key_down(0x22 /* VK_NEXT */)) push = -1.0;
+    const double step = std::exp(0.6 * push * std::fmin(seconds, 0.05));
+    if (reset) {
+        g_unitsPerMetre = 3000.0;
+        g_reach = 1.0;
+        g_screenScale = 1.0;
+    } else if (push != 0) {
+        if (!g_showingCourse) g_screenScale = std::fmin(std::fmax(g_screenScale.load() * step, 0.25), 4.0);
+        else if (g_stickPressed) g_reach = std::fmin(std::fmax(g_reach.load() * step, 0.15), 5.0);  // up: away
+        else g_unitsPerMetre = std::fmin(std::fmax(g_unitsPerMetre.load() / step, 100.0), 100000.0);  // up: larger
+    }
+    if (reset || push != 0) changing = true;
+    else if (changing) {
+        changing = false;
+        LOG("[ct vr] course size %.0f game units to a metre, distance x%.2f, menu screen x%.2f", g_unitsPerMetre.load(),
+            g_reach.load(), g_screenScale.load());
+        if (FILE* f = std::fopen(kScaleFile, "w")) {
+            std::fprintf(f, "%.1f %.3f %.3f\n", g_unitsPerMetre.load(), g_reach.load(), g_screenScale.load());
+            std::fclose(f);
+        }
+    }
 }
 
 const char* result_text(XrResult r) {
@@ -165,6 +440,7 @@ double degrees(float radians) { return double(radians) * 57.29577951308232; }
 // The headset's frame loop (P4.5a: empty frames) and the session's life, on its own thread.
 void frame_loop() {
     bool running = false, loggedViews = false, loggedRate = false;
+    int shownAs = -1, layerLogs = 0;  // 1: around the player, 0: on the screen
     int failures = 0;  // in a row: the loop gives up after 20
     while (!g.stop) {
         XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
@@ -179,6 +455,7 @@ void frame_loop() {
                     g.running = running;
                     if (running) {
                         stereo::set_mode(stereo::FullSBS);  // both eyes' pictures (ct_stereo.cpp)
+                        if (stereo::requestedDepth.load() < 0.05f) stereo::set_depth(1.0f);  // 0 would leave both eyes alike
                         LOG("[ct vr] VR session running; 3D output set to Full SBS for the headset");
                     }
                 } else if (changed.state == XR_SESSION_STATE_STOPPING) {
@@ -189,6 +466,10 @@ void frame_loop() {
                     LOG("[ct vr] the runtime closed the session; the game continues flat");
                     return;
                 }
+            } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+                // the headset's own recentre moved the seated space: start again from the head
+                std::lock_guard<std::mutex> lock(g.poseMutex);
+                g.recentre = true;
             } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
                 LOG("[ct vr] the VR runtime is going away; the game continues flat");
                 return;
@@ -215,7 +496,8 @@ void frame_loop() {
                 return;
             }
         }
-        if (!loggedViews && fs.shouldRender) {
+        {
+            // both eyes for this headset frame: the game's next frame takes the newest (ct_xr_frame_begin)
             XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
             li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
             li.displayTime = fs.predictedDisplayTime;
@@ -223,17 +505,61 @@ void frame_loop() {
             XrViewState vs{XR_TYPE_VIEW_STATE};
             XrView v[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
             uint32_t n = 0;
+            const bool key = recentre_key();
+            {
+                static bool was = false;
+                const bool down = key_down(0x76 /* VK_F7 */);
+                if (down && !was && g_burst.load() <= 0) {
+                    g_burst = 120;
+                    LOG("[ct vr] F7: saving the next 120 frames as screenshots, with a trace of their matrices");
+                }
+                was = down;
+            }
+            {
+                static bool was = false;
+                const bool down = key_down(0x75 /* VK_F6 */);
+                if (down && !was && g_burst.load() <= 0 && g_truth.load() <= 0) {
+                    g_truth = 120;
+                    g_burst = 120;
+                    LOG("[ct vr] F6: comparison capture, 120 frames with the head pose frozen: 4 frames as usual, 4 from the left eye, 4 from the right eye, in turn");
+                }
+                was = down;
+            }
+            size_controls(fs.predictedDisplayPeriod > 0 ? double(fs.predictedDisplayPeriod) * 1e-9 : 1.0 / 90.0);
+            const XrViewStateFlags tracked = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
             if (XR_SUCCEEDED(xrLocateViews(g.session, &li, &vs, 2, &n, v)) && n == 2 &&
-                (vs.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT)) {
-                loggedViews = true;
-                const auto& a = v[0].pose.position;
-                const auto& b = v[1].pose.position;
-                const double ipd = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
-                for (int i = 0; i < 2; ++i)
-                    LOG("[ct vr] eye %d field of view: left %.1f, right %.1f, up %.1f, down %.1f degrees", i,
-                        degrees(v[i].fov.angleLeft), degrees(v[i].fov.angleRight), degrees(v[i].fov.angleUp),
-                        degrees(v[i].fov.angleDown));
-                LOG("[ct vr] eye distance %.1f mm; head %.2f m above the start point", ipd * 1000.0, (a.y + b.y) * 0.5);
+                (vs.viewStateFlags & tracked) == tracked) {
+                if (!loggedViews) {
+                    loggedViews = true;
+                    const auto& a = v[0].pose.position;
+                    const auto& b = v[1].pose.position;
+                    const double ipd = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+                    for (int i = 0; i < 2; ++i)
+                        LOG("[ct vr] eye %d field of view: left %.1f, right %.1f, up %.1f, down %.1f degrees", i,
+                            degrees(v[i].fov.angleLeft), degrees(v[i].fov.angleRight), degrees(v[i].fov.angleUp),
+                            degrees(v[i].fov.angleDown));
+                    LOG("[ct vr] eye distance %.1f mm; head %.2f m above the start point", ipd * 1000.0, (a.y + b.y) * 0.5);
+                    LOG("[ct vr] head tracking %s; %.0f game units to a metre (right stick up/down; with L3 held: nearer/farther; Home resets); "
+                        "course model %.2f m ahead, %.2f m below the eyes, %s; HUD panel %s (%.1f m away, %.1f m wide); "
+                        "%s; F8 recentres",
+                        g_headTracking ? "on" : "off (CT_VR_HEAD=0)", g_unitsPerMetre.load(), g_layout.table[0],
+                        g_layout.table[1], g_level ? "level" : "along the game camera's axis",
+                        g_layout.hudOn ? "on" : "off", g_layout.hud[0], g_layout.hud[1],
+                        g_sharedFov ? "both eyes draw one shared frustum" : "each eye draws its own frustum");
+                }
+                std::lock_guard<std::mutex> lock(g.poseMutex);
+                g.latest.valid = true;
+                for (int i = 0; i < 2; ++i) {
+                    g.latest.eye[i].pose = v[i].pose;
+                    g.latest.eye[i].fov = v[i].fov;
+                }
+                if (g.recentre || key) {
+                    g.recentre = false;
+                    g_anchorReset.store(true, std::memory_order_relaxed);  // and the course back onto the camera's target
+                    set_reference(g.latest);
+                    LOG("[ct vr] recentred: head at (%.2f, %.2f, %.2f) m, turned %.0f degrees", g.refPos[0], g.refPos[1],
+                        g.refPos[2], degrees(float(std::atan2(g.refSin, g.refCos))));
+                }
             }
         }
         XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
@@ -241,8 +567,27 @@ void frame_loop() {
         ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
         // the stereo screen: one quad per eye at the same place, each seen by its own eye
         XrCompositionLayerQuad quad[2]{{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
+        // head-tracked frames: one projection layer, each eye's picture with the pose and frustum it was drawn for
+        XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        XrCompositionLayerProjectionView eyes[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
         const XrCompositionLayerBaseHeader* layers[2]{};
-        if (fs.shouldRender && g.hasPicture) {
+        // from here to xrEndFrame under the queue lock: the picture and its eyes change together (ct_xr_submitted)
+        std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+        if (fs.shouldRender && g.hasPicture && g.shownTracked) {
+            for (int eye = 0; eye < 2; ++eye) {
+                eyes[eye].pose = g.shown.eye[eye].pose;
+                eyes[eye].fov = g.shown.eye[eye].fov;
+                eyes[eye].subImage.swapchain = g.swapchain[eye];
+                eyes[eye].subImage.imageRect = {{0, 0}, {int32_t(g.width), int32_t(g.height)}};
+            }
+            projection.space = g.local;
+            projection.viewCount = 2;
+            projection.views = eyes;
+            layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+            ei.layerCount = 1;
+            ei.layers = layers;
+        } else if (fs.shouldRender && g.hasPicture) {
             for (int eye = 0; eye < 2; ++eye) {
                 auto& q = quad[eye];
                 q.space = g.local;
@@ -256,15 +601,32 @@ void frame_loop() {
                     const float d = e && *e ? float(std::atof(e)) : 3.0f;
                     return d >= 0.5f && d <= 50.0f ? d : 3.0f;
                 }();
-                const float width = distance * (4.0f / 3.0f);
+                const float width = distance * (4.0f / 3.0f) * float(g_screenScale.load());
                 q.pose.position = {0.0f, 0.0f, -distance};
-                q.size = {width, width * float(g.height) / float(g.width)};
+                q.size = {width, width * 9.0f / 16.0f};  // the game's picture, whatever shape the eye images have
                 layers[eye] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&q);
             }
             ei.layerCount = 2;
             ei.layers = layers;
         }
-        std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+        g_showingCourse = g.hasPicture && g.shownTracked;
+        {
+            static auto last = std::chrono::steady_clock::now();
+            static int lines = 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last > std::chrono::seconds(3) && lines < 30 && g_countUpdates.load()) {
+                last = now;
+                ++lines;
+                LOG("[ct vr] 3 s: camera worked out %u times, %u different Views; pictures with their own eyes %u, with newer eyes %u, "
+                    "not from a driven camera %u", g_countUpdates.exchange(0), g_countViews.exchange(0), g_countPictures.exchange(0),
+                    g_countLost.exchange(0), g_countFlat.exchange(0));
+            }
+        }
+        if (g.hasPicture && int(g.shownTracked) != shownAs && layerLogs < 12) {
+            shownAs = int(g.shownTracked);
+            ++layerLogs;
+            LOG("[ct vr] showing the game %s", shownAs ? "around you, head-tracked" : "on the stereo screen (no course camera)");
+        }
         if (ok(xrEndFrame(g.session, &ei), "submitting a headset frame")) failures = 0;
         else if (++failures > 20) {
             LOG("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
@@ -343,6 +705,7 @@ void ct_xr_vk_ready(VkInstance instance, VkPhysicalDevice physical, VkDevice dev
     rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     rs.poseInReferenceSpace.orientation.w = 1;
     if (!ok(xrCreateReferenceSpace(g.session, &rs, &g.local), "creating the seated reference space")) return;
+    ct_stereo_set_lookup(camera_lookup);
     LOG("[ct vr] VR session opened; waiting for the headset");
     g.thread = std::thread(frame_loop);
 }
@@ -352,9 +715,17 @@ bool srgb(VkFormat f) {
 }
 // The eyes' swapchains, made at the first picture: an sRGB format when the game's picture is sRGB (a blit
 // then keeps its colours), otherwise an 8-bit UNORM one.
-bool make_swapchains(VkFormat source, bool linearValues) {
+bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
     if (g.swapchain[0]) return true;
     if (g.swapchainsFailed) return false;
+    // the eye images take the game picture's own size (its internal resolution), so nothing is rescaled
+    // on the way; a head-tracked picture spreads these pixels over the headset's whole view
+    g.pictureWidth = g.width = picture.width;
+    g.pictureHeight = g.height = picture.height;
+    if (g.width > 4096) {
+        g.height = uint32_t(uint64_t(g.height) * 4096 / g.width);
+        g.width = 4096;
+    }
     g.swapchainsFailed = true;  // until this succeeds
     uint32_t n = 0;
     xrEnumerateSwapchainFormats(g.session, 0, &n, nullptr);
@@ -403,6 +774,8 @@ bool make_swapchains(VkFormat source, bool linearValues) {
 // finished picture into that eye's swapchain image, in the renderer's command buffer.
 void ct_xr_record() {
     using namespace gfxvk;
+    const unsigned trackedDraws = ct_stereo_take_tracked();  // every frame: the count is per frame
+    const unsigned drivenSerial = ct_stereo_take_driven();
     if (!g.running || !R.tv.scan || !stereoRight.scan) return;
     Surface* source[2] = {R.tv.scan.get(), stereoRight.scan.get()};
     const VkExtent3D extent[2] = {scan_display_extent(R.tv), scan_display_extent(stereoRight)};
@@ -412,7 +785,17 @@ void ct_xr_record() {
         // the runtime may use the queue in any of these calls, making the swapchains included (made
         // outside the lock, the first headset picture lost the device once, 2026-12-05)
         std::lock_guard<std::mutex> queue(graphics_queue_mutex());
-        if (!make_swapchains(source[0]->fmt.pixel, R.tv.scanSrgb)) return;
+        if (g.swapchain[0] && (extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight)) {
+            // the game picture changed size (resolution setting, or the eye-shaped targets coming on):
+            // new eye images. Nothing is acquired here, and the frame loop reads them under this lock.
+            for (auto& sc : g.swapchain) {
+                if (sc) xrDestroySwapchain(sc);
+                sc = XR_NULL_HANDLE;
+            }
+            g.hasPicture = false;
+            g.format = VK_FORMAT_UNDEFINED;
+        }
+        if (!make_swapchains(source[0]->fmt.pixel, R.tv.scanSrgb, extent[0])) return;
         for (int eye = 0; eye < 2; ++eye) {
             XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
             if (!ok(xrAcquireSwapchainImage(g.swapchain[eye], &ai, &index[eye]), "taking an eye image")) return;
@@ -420,6 +803,31 @@ void ct_xr_record() {
             XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
             wi.timeout = 100000000;  // 100 ms
             if (!ok(xrWaitSwapchainImage(g.swapchain[eye], &wi), "waiting for an eye image")) return;
+        }
+    }
+    // this picture was drawn for these eyes; with no course camera in it, it is a flat picture
+    g.recorded = g.drawing;
+    g.recordedTracked = g.drawing.valid && trackedDraws > 0;
+    if (!drivenSerial) ++g_countFlat;
+    if (drivenSerial) {
+        // the game drew this frame from the head: these are the eyes it used
+        std::lock_guard<std::mutex> lock(g_drivenMutex);
+        bool found = g_foundSerial == drivenSerial;
+        if (found) g.recorded = g_foundViews;
+        for (const Driven& d : g_drivenRing)
+            if (!found && d.serial == drivenSerial) {
+                g.recorded = d.views;
+                found = true;
+            }
+        if (found) g.recordedTracked = trackedDraws > 0;
+        ++(found ? g_countPictures : g_countLost);
+        if (!found) {
+            static int reported = 0;
+            if (reported < 10) {
+                ++reported;
+                LOG("[ct vr] the eyes of driven frame %u are gone (newest %u): its picture goes out with newer ones", drivenSerial,
+                    g_drivenSerial);
+            }
         }
     }
     VkCommandBuffer cmd = command_buffer();
@@ -456,6 +864,23 @@ void ct_xr_record() {
 void ct_xr_submitted() {
     if (!g.acquired[0] && !g.acquired[1]) return;
     std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+    // The eye images go back to the runtime only once the GPU has finished drawing into them. Handed back
+    // right after the commands were queued, the runtime could show an image before this frame was in
+    // it, i.e. with what that image held a few frames earlier: with a still scene nothing shows, with
+    // Captain Toad or the camera moving, things appear a second time where they were before (headset
+    // tests 14-17; the frames the game drew are clean in the 21 screenshots of test 17). CT_VR_SYNC=0:
+    // hand back at once, as before.
+    // (Headset test 18: the wait changed nothing, so it is off unless CT_VR_SYNC=1.)
+    static const bool wait = [] { const char* e = std::getenv("CT_VR_SYNC"); return e && e[0] == '1'; }();
+    if (wait) {
+        using namespace gfxvk;
+        const VkResult idle = vkQueueWaitIdle(R.queue);
+        static bool reported = false;
+        if (idle != VK_SUCCESS && !reported) {
+            reported = true;
+            LOG("[ct vr] waiting for the GPU before handing the eye images back failed (VkResult %d)", int(idle));
+        }
+    }
     bool both = true;
     for (int eye = 0; eye < 2; ++eye) {
         if (!g.acquired[eye]) { both = false; continue; }
@@ -463,7 +888,461 @@ void ct_xr_submitted() {
         both &= ok(xrReleaseSwapchainImage(g.swapchain[eye], &ri), "handing an eye image back");
         g.acquired[eye] = false;
     }
+    if (both) {
+        g.shown = g.recorded;
+        g.shownTracked = g.recordedTracked;
+    }
     if (both && !g.hasPicture.exchange(true)) LOG("[ct vr] first picture sent to the headset");
+}
+
+// vulkan/stereo.cpp stereo_latch, the frame boundary (render thread): the newest eye poses become the eyes
+// of the frame about to be drawn. ct_stereo.cpp turns them into each eye's camera matrices.
+namespace {
+// The newest eyes as a frame for ct_stereo.cpp: poses relative to the recentre point, the frustum both
+// eyes share, and the player's table, size and HUD settings. False: no head tracking now.
+bool current_frame(ViewSet& v, CtVrFrame& frame) {
+    double sn, cs, ref[3];
+    {
+        std::lock_guard<std::mutex> lock(g.poseMutex);
+        v = g.latest;
+        sn = g.refSin;
+        cs = g.refCos;
+        for (int i = 0; i < 3; ++i) ref[i] = g.refPos[i];
+    }
+    if (!g.running || !g_headTracking || !v.valid) return false;
+    if (g_sharedFov) {
+        XrFovf u = v.eye[0].fov;
+        u.angleLeft = std::fmin(u.angleLeft, v.eye[1].fov.angleLeft);
+        u.angleRight = std::fmax(u.angleRight, v.eye[1].fov.angleRight);
+        u.angleUp = std::fmax(u.angleUp, v.eye[1].fov.angleUp);
+        u.angleDown = std::fmin(u.angleDown, v.eye[1].fov.angleDown);
+        // ... and the same to either side and up and down: the game's full-screen passes describe their
+        // lens by half angles alone (ct_stereo.cpp, the view-ray pass)
+        u.angleRight = std::fmax(u.angleRight, -u.angleLeft);
+        u.angleLeft = -u.angleRight;
+        u.angleUp = std::fmax(u.angleUp, -u.angleDown);
+        u.angleDown = -u.angleUp;
+        v.eye[0].fov = v.eye[1].fov = u;
+    }
+    frame = CtVrFrame{};
+    CtVrEye* eyes = frame.eye;
+    for (int e = 0; e < 2; ++e) {
+        double r[9];
+        rotation(v.eye[e].pose.orientation, r);
+        // into the reference's frame: the inverse of its turn about the vertical
+        for (int c = 0; c < 3; ++c) {
+            eyes[e].rot[c] = cs * r[c] - sn * r[6 + c];
+            eyes[e].rot[3 + c] = r[3 + c];
+            eyes[e].rot[6 + c] = sn * r[c] + cs * r[6 + c];
+        }
+        const auto& p = v.eye[e].pose.position;
+        const double d[3] = {p.x - ref[0], p.y - ref[1], p.z - ref[2]};
+        eyes[e].pos[0] = cs * d[0] - sn * d[2];
+        eyes[e].pos[1] = d[1];
+        eyes[e].pos[2] = sn * d[0] + cs * d[2];
+        eyes[e].tanLeft = std::tan(v.eye[e].fov.angleLeft);
+        eyes[e].tanRight = std::tan(v.eye[e].fov.angleRight);
+        eyes[e].tanUp = std::tan(v.eye[e].fov.angleUp);
+        eyes[e].tanDown = std::tan(v.eye[e].fov.angleDown);
+    }
+    frame.unitsPerMetre = g_unitsPerMetre.load();
+    frame.level = g_level;
+    frame.table[0] = 0;
+    frame.table[1] = -g_layout.table[1] * g_reach.load();
+    frame.table[2] = -g_layout.table[0] * g_reach.load();
+    frame.hud = g_layout.hudOn;
+    frame.hudCentre[0] = 0;
+    frame.hudCentre[1] = g_layout.hud[2];
+    frame.hudCentre[2] = -g_layout.hud[0];
+    frame.hudHalfWidth = g_layout.hud[1] * 0.5;
+    return true;
+}
+
+}  // namespace
+
+// ct_frame.cpp, the game thread at the start of each game frame: one set of eyes for everything this
+// frame's camera updates do.
+std::atomic<bool> g_noCulling{false};
+// ct_frame.cpp, the game's "is this sphere in the camera's view" test (0x0235D76C), asked thousands of
+// times a frame: true says "yes, draw it" without testing. In the headset the player looks at the course
+// from anywhere, with a far wider view than the game's lens; the test works from the lens' own numbers
+// (plane directions kept beside each copy of the View), which the driven camera does not change, so
+// with the head as camera the ground itself went missing (headset test 7). CT_VR_CULL=1 keeps the test.
+bool ct_xr_no_culling() { return g_noCulling.load(std::memory_order_relaxed); }
+
+void ct_xr_game_frame() {
+    // With the game's own lens set to the headset's (CT_VR_DRIVE=2, headset test 13 on) the game's test
+    // is right by itself again, and it also hides things the game never means to show, so it is kept.
+    // CT_VR_CULL=0 switches it off anyway, CT_VR_CULL=1 keeps it in every mode.
+    static const int culling = [] {
+        const char* e = std::getenv("CT_VR_CULL");
+        if (e && (e[0] == '0' || e[0] == '1')) return e[0] - '0';
+        const char* d = std::getenv("CT_VR_DRIVE");
+        return d && (d[0] == '0' || d[0] == '1') ? 0 : 1;
+    }();
+    if (!g.instance) return;
+    g_noCulling.store(g.running && g_headTracking && !culling, std::memory_order_relaxed);
+    if (!g_drive) return;
+    ViewSet v;
+    CtVrFrame frame;
+    bool on = current_frame(v, frame);
+    {
+        static ViewSet heldViews;
+        static CtVrFrame heldFrame;
+        static bool held = false;
+        const int left = g_truth.load(std::memory_order_relaxed);
+        if (left > 0 && (on || held)) {
+            if (!held) {
+                heldViews = v;
+                heldFrame = frame;
+                held = true;
+            }
+            v = heldViews;
+            frame = heldFrame;
+            on = true;
+            const int way = ((120 - left) / 4) % 3;  // 0 as usual, 1 the left eye's own picture, 2 the right eye's
+            if (way) frame.eye[0] = frame.eye[1] = heldFrame.eye[way - 1];
+            g_truth.store(left - 1, std::memory_order_relaxed);
+        } else {
+            held = false;
+        }
+    }
+    std::lock_guard<std::mutex> lock(g_drivenMutex);
+    ++g_gameFrames;
+    g_gameFrameSet = on;
+    if (on) {
+        g_gameViews = v;
+        g_gameFrame = frame;
+    }
+}
+
+// ct_frame.cpp, the game thread, right after the game worked out a layer camera's View (3x4, row-major)
+// from its position and target, `pivot` units apart: replace it with a View from the player's place.
+// The course is placed in the room exactly as before (the game camera's target at the table, levelled,
+// the camera's heading kept), and seen from the middle between the eyes:
+//   x_new = R^T * (L * (x_view - held point) + units * (table - head position))
+// The held point is a fixed point of the course (g_anchor above), or with CT_VR_FOLLOW=1 the camera's target.
+// CT_VR_DRIVE=2 (default): R is the head's own turn, so the game's View is the head's, and the game's
+// lens is opened to the headset's (lens: in, the game's own 1/tan pair; out, the tangents of the half
+// angles the game's lens should get, across and up).
+// CT_VR_DRIVE=1: R looks from the head's place at the table and the lens stays the game's; the eyes'
+// turn away from that direction is still applied to the picture afterwards (ct_stereo.cpp).
+// CT_VR_DRIVE=0: off. Returns 0: nothing; 1: `view` replaced; 3: `view` and `lens` replaced.
+int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
+    static const int mode = [] {
+        const char* e = std::getenv("CT_VR_DRIVE");
+        return e && (e[0] == '0' || e[0] == '1') ? e[0] - '0' : 2;
+    }();
+    if (!g.instance || !mode || !(pivot > 1.0f)) return 0;
+    // The camera's own target is the point the model is held by, when it is believable: in play it is
+    // the spot around Captain Toad the camera circles (3,500 units away in the probe of headset test 6),
+    // but a course's opening fly-over aims at a point only 540 units ahead of a camera 6,000 units out,
+    // which put the whole course far beyond the table (headset test 7). Then the point of the camera's
+    // axis nearest the world's origin stands in, as before the camera was driven.
+    const float targetAway = pivot;
+    bool believable = true;
+    const double far_ = std::sqrt(double(view[3]) * view[3] + double(view[7]) * view[7] + double(view[11]) * view[11]);
+    double middle = -double(view[11]);
+    if (!(middle > 0.2 * far_ && middle < 5.0 * far_)) middle = far_;
+    if (middle > 1.0 && !(pivot > 0.5 * middle && pivot < 2.0 * middle)) {
+        pivot = float(middle);
+        believable = false;
+    }
+    std::lock_guard<std::mutex> lock(g_drivenMutex);
+    if (!g_gameFrameSet) return 0;
+    const CtVrFrame& f = g_gameFrame;
+    // the point held at the table, in the game camera's own space: `pivot` ahead, or the fixed anchor
+    double held[3] = {0.0, 0.0, -double(pivot)};
+    if (g_fixedCourse) {
+        Anchor& an = g_anchor;
+        double cam[3], ahead[3], want[3];
+        for (int k = 0; k < 3; ++k) {
+            cam[k] = -(double(view[k]) * view[3] + double(view[4 + k]) * view[7] + double(view[8 + k]) * view[11]);
+            ahead[k] = -double(view[8 + k]);
+            want[k] = cam[k] + double(pivot) * ahead[k];
+        }
+        // this camera against its own last update: a cut, or a pause in its updates
+        const char* why = nullptr;
+        {
+            Anchor::Seen* slot = nullptr;
+            for (Anchor::Seen& q : an.seen)
+                if (q.id == camera) slot = &q;
+            if (!slot) {
+                slot = &an.seen[0];
+                for (Anchor::Seen& q : an.seen)
+                    if (q.frame < slot->frame) slot = &q;
+                slot->id = camera;
+                if (an.set) why = "first view by another game camera";
+            } else {
+                double moved = 0, turned = 0;
+                for (int k = 0; k < 3; ++k) {
+                    moved += (cam[k] - slot->cam[k]) * (cam[k] - slot->cam[k]);
+                    turned += ahead[k] * slot->ahead[k];
+                }
+                if (g_gameFrames - slot->frame > 30) why = "after a pause";
+                else if (std::sqrt(moved) > std::fmax(400.0, 0.15 * far_) || turned < 0.9) why = "the game's camera cut";
+            }
+            std::memcpy(slot->cam, cam, sizeof cam);
+            std::memcpy(slot->ahead, ahead, sizeof ahead);
+            slot->frame = g_gameFrames;
+        }
+        {
+            double lo[3], hi[3];
+            unsigned seq = 0;
+            if (ct_stereo_frame_box(lo, hi, &seq) && seq != an.boxSeq) {
+                an.boxSeq = seq;
+                (an.probing ? an.probe : an.course).add(lo, hi);
+            }
+        }
+        static int logs = 0;
+        const auto say = [&](const char* what, const CourseBox* box) {
+            if (logs >= 80) return;
+            ++logs;
+            if (box && box->set)
+                LOG("[ct vr] course %s: anchor (%.0f, %.0f, %.0f); objects seen from (%.0f, %.0f, %.0f) to (%.0f, %.0f, %.0f) in %u frames; "
+                    "game camera %08X at (%.0f, %.0f, %.0f), target %.0f units ahead%s",
+                    what, an.gliding ? an.to[0] : an.p[0], an.gliding ? an.to[1] : an.p[1], an.gliding ? an.to[2] : an.p[2], box->lo[0], box->lo[1],
+                    box->lo[2], box->hi[0], box->hi[1], box->hi[2], box->frames, camera, cam[0], cam[1], cam[2], double(targetAway),
+                    believable ? "" : " (not believable)");
+            else
+                LOG("[ct vr] course %s: anchor (%.0f, %.0f, %.0f); no objects seen; game camera %08X at (%.0f, %.0f, %.0f), target %.0f units ahead%s",
+                    what, an.p[0], an.p[1], an.p[2], camera, cam[0], cam[1], cam[2], double(targetAway), believable ? "" : " (not believable)");
+        };
+        const auto glideTo = [&](double x, double y, double z) {
+            std::memcpy(an.from, an.p, sizeof an.p);
+            an.to[0] = x;
+            an.to[1] = y;
+            an.to[2] = z;
+            an.gliding = true;
+            an.glideStart = g_gameFrames;
+        };
+        if (g_anchorReset.exchange(false, std::memory_order_relaxed) && an.set) {
+            // F8: the middle of everything seen so far, at once
+            if (an.probing && an.probe.set) an.course.add(an.probe.lo, an.probe.hi);
+            an.probing = an.gliding = false;
+            if (an.course.set) {
+                an.p[0] = 0.5 * (an.course.lo[0] + an.course.hi[0]);
+                an.p[2] = 0.5 * (an.course.lo[2] + an.course.hi[2]);
+                if (believable) an.p[1] = want[1];
+            } else {
+                std::memcpy(an.p, want, sizeof want);
+            }
+            say("put back (F8)", &an.course);
+        } else if (!an.set || (why && !an.probing)) {
+            if (!an.set) {
+                std::memcpy(an.p, want, sizeof want);
+                an.set = true;
+                why = "first view";
+            }
+            an.probing = true;
+            an.probeForced = !an.course.set || why[0] == 'a' || why[0] == 'f';  // a pause or a first view: not the course seen before
+            an.probe = CourseBox{};
+            an.probeStart = g_gameFrames;
+            std::memcpy(an.probeWant, want, sizeof want);
+            say(why, nullptr);
+        }
+        if (an.probing && g_gameFrames - an.probeStart >= 45) {
+            an.probing = false;
+            if (an.probe.set && an.probe.frames >= 10) {
+                bool other = an.probeForced;
+                if (!other) {
+                    // the same course seen again lies inside the course's box (a tenth of its size to spare)
+                    for (int k = 0; k < 3; k += 2) {
+                        const double spare = 0.1 * (an.course.hi[k] - an.course.lo[k]) + 50.0;
+                        if (an.probe.lo[k] < an.course.lo[k] - spare || an.probe.hi[k] > an.course.hi[k] + spare) other = true;
+                    }
+                }
+                if (other) {
+                    an.course = an.probe;
+                    glideTo(0.5 * (an.course.lo[0] + an.course.hi[0]), an.probeWant[1], 0.5 * (an.course.lo[2] + an.course.hi[2]));
+                    say("found, moving to its middle over one second", &an.course);
+                } else {
+                    an.course.add(an.probe.lo, an.probe.hi);
+                    say("is the one seen before, staying", &an.course);
+                }
+            } else if (an.probeForced) {
+                // a view without a course in it (a menu): where its camera looks
+                an.course = CourseBox{};
+                an.gliding = false;
+                std::memcpy(an.p, an.probeWant, sizeof an.p);
+                say("not found in this view, held by the camera's own point", nullptr);
+            }
+        }
+        if (an.gliding) {
+            const double u = double(g_gameFrames - an.glideStart) / 60.0;
+            const double w = u >= 1.0 ? 1.0 : u * u * (3.0 - 2.0 * u);
+            for (int k = 0; k < 3; ++k) an.p[k] = an.from[k] + w * (an.to[k] - an.from[k]);
+            if (u >= 1.0) an.gliding = false;
+        }
+        for (int r = 0; r < 3; ++r)
+            held[r] = double(view[4 * r]) * an.p[0] + double(view[4 * r + 1]) * an.p[1] + double(view[4 * r + 2]) * an.p[2] + double(view[4 * r + 3]);
+    }
+    // levelling, as ct_stereo.cpp does it
+    double level[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    if (f.level) {
+        const double up[3] = {view[1], view[5], view[9]};
+        double ahead[3] = {up[2] * up[0], up[2] * up[1], up[2] * up[2] - 1.0};
+        const double h = std::sqrt(ahead[0] * ahead[0] + ahead[1] * ahead[1] + ahead[2] * ahead[2]);
+        if (h > 0.05) {
+            for (double& a : ahead) a /= h;
+            const double right[3] = {ahead[1] * up[2] - ahead[2] * up[1], ahead[2] * up[0] - ahead[0] * up[2],
+                                     ahead[0] * up[1] - ahead[1] * up[0]};
+            for (int k = 0; k < 3; ++k) {
+                level[k] = right[k];
+                level[3 + k] = up[k];
+                level[6 + k] = -ahead[k];
+            }
+        }
+    }
+    const double head[3] = {0.5 * (f.eye[0].pos[0] + f.eye[1].pos[0]), 0.5 * (f.eye[0].pos[1] + f.eye[1].pos[1]),
+                            0.5 * (f.eye[0].pos[2] + f.eye[1].pos[2])};
+    double rot[9];
+    std::memcpy(rot, f.eye[0].rot, sizeof rot);
+    if (mode == 1) {
+        // from the head's place, looking at the table, upright
+        double back[3] = {head[0] - f.table[0], head[1] - f.table[1], head[2] - f.table[2]};
+        const double bl = std::sqrt(back[0] * back[0] + back[1] * back[1] + back[2] * back[2]);
+        const double rl = std::sqrt(back[0] * back[0] + back[2] * back[2]);
+        if (bl > 0.05 && rl > 0.02 * bl) {
+            for (double& b : back) b /= bl;
+            const double right[3] = {back[2] * bl / rl, 0.0, -back[0] * bl / rl};  // up x back, unit length
+            const double up[3] = {back[1] * right[2] - back[2] * right[1], back[2] * right[0] - back[0] * right[2],
+                                  back[0] * right[1] - back[1] * right[0]};
+            for (int i = 0; i < 3; ++i) {
+                rot[3 * i] = right[i];
+                rot[3 * i + 1] = up[i];
+                rot[3 * i + 2] = back[i];
+            }
+        }
+    }
+    double a[9], t[3];  // the game's view space -> the new one: rotation and offset
+    for (int r = 0; r < 3; ++r) {
+        t[r] = 0;
+        for (int k = 0; k < 3; ++k) {
+            a[3 * r + k] = 0;
+            for (int i = 0; i < 3; ++i) a[3 * r + k] += rot[3 * i + r] * level[3 * i + k];
+            const double atTable = -(level[3 * k] * held[0] + level[3 * k + 1] * held[1] + level[3 * k + 2] * held[2]);
+            t[r] += rot[3 * k + r] * (atTable + f.unitsPerMetre * (f.table[k] - head[k]));
+        }
+    }
+    float out[12];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            double v = c == 3 ? t[r] : 0.0;
+            for (int i = 0; i < 3; ++i) v += a[3 * r + i] * double(view[4 * i + c]);
+            out[4 * r + c] = float(v);
+        }
+    }
+    for (float o : out)
+        if (!std::isfinite(o)) return 0;
+    {
+        // Two Views in one frame (headset tests 25-26: the block draws of a frame carried a View 3 to 12
+        // units off the rest's whenever things moved, and matched it exactly when all was still). The game
+        // works out more than one camera a frame; here the first one's game View and driven View are kept
+        // and a later, different one is logged with what differs. CT_VR_ONE_VIEW=1 gives every camera of a
+        // frame the first one's driven View, as long as its own game View is close to the first's.
+        struct First { unsigned long long frame = ~0ull; unsigned camera = 0; float game[12]{}, driven[12]{}; };
+        static First first;
+        static const bool oneView = [] { const char* e = std::getenv("CT_VR_ONE_VIEW"); return e && e[0] == '1'; }();
+        static int logs = 0;
+        if (first.frame != g_gameFrames) {
+            first.frame = g_gameFrames;
+            first.camera = camera;
+            std::memcpy(first.game, view, sizeof first.game);
+            std::memcpy(first.driven, out, sizeof first.driven);
+        } else if (std::memcmp(first.driven, out, sizeof out)) {
+            double turn = 0, move = 0, drivenOff = 0;
+            for (int k = 0; k < 3; ++k) turn += double(view[8 + k]) * first.game[8 + k];
+            for (int r = 0; r < 3; ++r) {
+                move = std::fmax(move, std::fabs(double(view[4 * r + 3]) - first.game[4 * r + 3]));
+                drivenOff = std::fmax(drivenOff, std::fabs(double(out[4 * r + 3]) - first.driven[4 * r + 3]));
+            }
+            const double degrees_ = std::acos(std::fmin(1.0, std::fmax(-1.0, turn))) * 57.29578;
+            if (drivenOff > 0.5 && logs < 60) {
+                ++logs;
+                LOG("[ct vr] two Views in game frame %llu: camera %08X against the frame's first %08X: game Views %.3f degrees and %.1f units apart, "
+                    "driven Views %.1f units apart%s", g_gameFrames, camera, first.camera, degrees_, move, drivenOff,
+                    oneView && degrees_ < 3.0 ? "; given the first one's" : "");
+            }
+            if (oneView && degrees_ < 3.0) std::memcpy(out, first.driven, sizeof out);
+        }
+    }
+    ++g_countUpdates;
+    // the game works the same camera out many times a frame: the same View is one entry
+    if (g_drivenSerial) {
+        const Driven& last = g_drivenRing[(g_drivenSerial - 1) % 32];
+        if (!std::memcmp(last.view, out, sizeof out)) {
+            std::memcpy(view, out, sizeof out);
+            if (mode == 2 && lens && last.frame.eye[0].tanRight > 0) {
+                lens[0] = float(1.1 * std::fmax(f.eye[0].tanRight, -f.eye[0].tanLeft));
+                lens[1] = float(1.1 * std::fmax(f.eye[0].tanUp, -f.eye[0].tanDown));
+                return 3;
+            }
+            return 1;
+        }
+    }
+    ++g_countViews;
+    Driven& d = g_drivenRing[g_drivenSerial % 32];
+    d.serial = ++g_drivenSerial;
+    std::memcpy(d.view, out, sizeof out);
+    d.views = g_gameViews;
+    d.frame = f;
+    d.frame.serial = d.serial;
+    std::memcpy(d.frame.headRot, rot, sizeof rot);
+    std::memcpy(d.frame.headPos, head, sizeof head);
+    for (int r = 0; r < 3; ++r) d.frame.gameCamera[r] = t[r];
+    d.frame.gameLens[0] = lens ? double(lens[0]) : 0.0;
+    d.frame.gameLens[1] = lens ? double(lens[1]) : 0.0;
+    {
+        double away = 0;
+        for (int k = 0; k < 3; ++k) away += (f.table[k] - head[k]) * (f.table[k] - head[k]);
+        d.frame.focus = std::sqrt(away) * f.unitsPerMetre;
+    }
+    std::memcpy(view, out, sizeof out);
+    int result = 1;
+    if (mode == 2 && lens) {
+        // the headset's frustum and a tenth more: the game culls with its lens, and each eye stands a
+        // little to the side of the head's middle
+        const double across = 1.1 * std::fmax(f.eye[0].tanRight, -f.eye[0].tanLeft);
+        const double up = 1.1 * std::fmax(f.eye[0].tanUp, -f.eye[0].tanDown);
+        if (across > 0.1 && up > 0.1) {
+            lens[0] = float(across);  // tangents of the half angles the game should use
+            lens[1] = float(up);
+            result = 3;
+        }
+    }
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LOG("[ct vr] driving the game's camera from the headset (%s; the course %s)",
+            mode == 2 ? "the head's own view and lens" : "the head's place, looking at the table",
+            g_fixedCourse ? "stays fixed on the table" : "follows the game camera's target (CT_VR_FOLLOW=1)");
+    }
+    return result;
+}
+
+void ct_xr_frame_begin() {
+    if (!g.instance) return;
+    if (const int left = g_burst.load(); left > 0) {
+        --g_burst;
+        const char* dir = std::getenv("WWHD_SCREENSHOT_DIR");
+        ct_stereo_trace(121 - left, dir);  // what every matrix of this frame is taken for (trace.txt)
+        screenshot::request();  // the frame about to be drawn
+    } else if (left == 0) {
+        g_burst = -1;
+        ct_stereo_trace(0, nullptr);
+    }
+    ViewSet v;
+    CtVrFrame frame;
+    if (!current_frame(v, frame)) {
+        if (g.eyesSet) ct_stereo_set_eyes(nullptr);
+        g.eyesSet = false;
+        g.drawing.valid = false;
+        return;
+    }
+    ct_stereo_set_eyes(&frame);
+    g.eyesSet = true;
+    g.drawing = v;
 }
 
 // backend.cpp quit_game, before the process ends: stop the frame loop and close the session while the
@@ -482,5 +1361,37 @@ void ct_xr_shutdown() {
     g.session = XR_NULL_HANDLE;
     g.instance = XR_NULL_HANDLE;
     LOG("[ct vr] VR session closed");
+}
+
+// vulkan/surfaces.cpp latch_aspect (render thread, frame boundary): the shape of the game's screen-sized
+// render targets. With head tracking each eye's picture covers the eye's frustum, about as tall as it is
+// wide; in the game's 16:9 targets its pixels were 1.8 times taller than wide, so everything the game
+// does in pixels (bloom, glare, blur) came out stretched upwards and the picture was coarse up and down
+// (headset test 5). The game still believes in 16:9: only the images change shape. 0: no opinion.
+namespace gfxvk {
+float ct_xr_frame_aspect() {
+    if (!g.instance || !g.running || !g.drawing.valid || env_off("CT_VR_EYE_SHAPE")) return 0.0f;
+    const XrFovf& f = g.drawing.eye[0].fov;
+    const float across = std::tan(f.angleRight) - std::tan(f.angleLeft), up = std::tan(f.angleUp) - std::tan(f.angleDown);
+    const float shape = up > 0 ? across / up : 0.0f;
+    return shape > 0.5f && shape < 1.7f ? shape : 0.0f;
+}
+}  // namespace gfxvk
+
+// hle/system_stubs.cpp VPADRead (game thread), the GamePad as the game is about to see it. In the headset
+// the right stick's up/down belongs to the player's size controls, not to the game camera's tilt (which
+// swings the model's ground under a seated player); pressed in, the whole stick does. Left/right still
+// turns the game camera, and with it the model.
+void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
+    if (!g.running) {
+        g_stickY = 0.0f;
+        g_stickPressed = false;
+        return;
+    }
+    const bool pressed = (*buttons & 0x00040000u) != 0;  // input.h kStickL: the left stick pressed in
+    g_stickY = *ry;
+    g_stickPressed = pressed;
+    *ry = 0;
+    if (pressed) *rx = 0;
 }
 #endif  // CT_OPENXR
