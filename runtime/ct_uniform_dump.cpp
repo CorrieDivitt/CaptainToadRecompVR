@@ -14,6 +14,10 @@
 // uniform block index + 1), u64 shader key, u64 pipeline id, u32 guest address of the block (0 for
 // kind 0), u32 PA_CL_VPORT_XSCALE bits, u32 PA_CL_VPORT_YSCALE bits, u32 sequence number, u32 byte count,
 // then the bytes as the renderer uploads them.
+// Session 6: with CT_DUMP_UNIFORMS set, F7 (the 120-frame burst, ct_xr_host.cpp) also starts a capture of
+// all its frames (no record or time limit) with marker records (byte count 0): kind 0xFF, address = the
+// burst's frame number (as in trace-N.txt and the pictures); kind 0xFE, address = plan B eye + 1 (0 none,
+// 1 left, 2 right) whenever the eye being drawn changes. Analyser: F:\TTT\tools\s6\dumpframes.py.
 // Built only into the full reference runtime (CT_EXTRA_SOURCES); draw.cpp calls it through a weak
 // declaration, so builds without this file are unchanged.
 #include "runtime.h"
@@ -41,6 +45,8 @@ clock_type::time_point g_started, g_lastPoll, g_enabledAt;
 std::unordered_set<uint64_t> g_sourcesWritten;
 bool g_initialised = false, g_autoDone = false, g_keyWasDown = false;
 double g_after = -1;
+bool g_burst = false;  // the capture follows an F7 burst (session 6)
+int g_lastEye = -2;
 std::string g_dir = "local-reports";
 
 bool enabled() {
@@ -163,7 +169,37 @@ void probe_camera(const uint8_t* block, size_t size) {
 
 void put32(uint32_t v) { std::fwrite(&v, 4, 1, g_file); }
 void put64(uint64_t v) { std::fwrite(&v, 8, 1, g_file); }
+void marker_locked(uint32_t kind, uint32_t value) {
+    std::fwrite("CTU1", 4, 1, g_file);
+    put32(kind);
+    put64(0);
+    put64(0);
+    put32(value);
+    put32(0);
+    put32(0);
+    put32(g_written);
+    put32(0);
+}
 }  // namespace
+__attribute__((weak)) int ct_stereo_planb_eye_now();  // ct_stereo.cpp
+// Render thread, at each frame boundary of an F7 burst (ct_stereo_trace): frame 1 starts a capture, 0 ends it.
+void ct_dump_frame(int frame) {
+    if (!enabled()) return;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    init_locked();
+    if (frame <= 0) {
+        if (g_burst) { stop_locked(); g_burst = false; }
+        return;
+    }
+    if (frame == 1 || !g_file) {
+        if (g_file) stop_locked();
+        start_locked(clock_type::now());
+        g_burst = g_file != nullptr;
+        g_lastEye = -2;
+        if (g_burst) LOG("[ct dump] this capture follows the F7 burst: every frame, with frame and eye markers");
+    }
+    if (g_file) marker_locked(0xFF, uint32_t(frame));
+}
 
 void ct_dump_vertex_uniforms(uint64_t shaderKey, uint64_t pipelineId, uint32_t kind, uint32_t addr,
                              uint32_t vpXScaleBits, uint32_t vpYScaleBits, const void* bytes, size_t size,
@@ -179,9 +215,13 @@ void ct_dump_vertex_uniforms(uint64_t shaderKey, uint64_t pipelineId, uint32_t k
         g_probePending = true;
     }
     if (g_probePending && kind == 2 && addr && bytes) probe_camera(static_cast<const uint8_t*>(bytes), size);
-    if (g_written >= g_limit || now - g_started > std::chrono::seconds(2)) {
+    if (!g_burst && (g_written >= g_limit || now - g_started > std::chrono::seconds(2))) {
         stop_locked();
         return;
+    }
+    if (g_burst) {
+        const int e = ct_stereo_planb_eye_now ? ct_stereo_planb_eye_now() : -1;
+        if (e != g_lastEye) { g_lastEye = e; marker_locked(0xFE, uint32_t(e + 1)); }
     }
     std::fwrite("CTU1", 4, 1, g_file);
     put32(kind);

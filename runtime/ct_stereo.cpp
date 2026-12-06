@@ -33,6 +33,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <vector>
+#ifdef _WIN32
+extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int);  // the Delete key of the session-6 draw skip
+#endif
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -634,7 +638,9 @@ void ct_stereo_set_lookup(CtVrLookup lookup) {
 }
 unsigned ct_stereo_take_driven() { return g_driven.exchange(0); }
 
+__attribute__((weak)) void ct_dump_frame(int frame);  // ct_uniform_dump.cpp: F7 also writes an aligned uniform dump
 void ct_stereo_trace(int frame, const char* dir) {
+    if (ct_dump_frame) ct_dump_frame(frame);
     std::lock_guard<std::mutex> tl(g_traceMutex);
     if (frame > 0) {
         static int burst = 0;
@@ -693,6 +699,67 @@ bool pixel_rules_on() {
 // a matrix still made with the head's View gets that eye's offset, as before plan B.
 static std::atomic<int> g_planbEye{-1};
 void ct_stereo_planb_eye(int eye) { g_planbEye.store(eye, std::memory_order_relaxed); }
+int ct_stereo_planb_eye_now() { return g_planbEye.load(std::memory_order_relaxed); }  // ct_uniform_dump.cpp
+// Session 6 diagnostic: CT_SKIP_SHADERS=<hex>[,<hex>...] drops every draw whose vertex or pixel shader key is listed
+// (draw.cpp, render thread), to see whether a draw makes a fault. Delete switches the skip off and on; every switch
+// and each key's first skipped draw are logged, and the 3-second count of skipped draws.
+bool ct_skip_draw(unsigned long long vs, unsigned long long ps) {
+    static const std::vector<unsigned long long> keys = [] {
+        std::vector<unsigned long long> k;
+        if (const char* e = std::getenv("CT_SKIP_SHADERS"))
+            for (const char* p = e; *p;) {
+                char* end = nullptr;
+                const unsigned long long v = std::strtoull(p, &end, 16);
+                if (end == p) break;
+                k.push_back(v);
+                p = *end ? end + 1 : end;
+            }
+        if (!k.empty()) LOG("[ct skip] CT_SKIP_SHADERS: %zu shader key(s); their draws are dropped (Delete switches this off and on)", k.size());
+        return k;
+    }();
+    if (keys.empty()) return false;
+    static bool on = true, wasDown = false;
+    static std::chrono::steady_clock::time_point lastPoll{}, lastLog = std::chrono::steady_clock::now();
+    static unsigned long long skipped = 0, seen = 0;
+    const auto now = std::chrono::steady_clock::now();
+#ifdef _WIN32
+    if (now - lastPoll > std::chrono::milliseconds(30)) {
+        lastPoll = now;
+        const bool down = (GetAsyncKeyState(0x2E /* VK_DELETE */) & 0x8000) != 0;
+        if (down && !wasDown) { on = !on; LOG("[ct skip] Delete: the listed shaders are now %s", on ? "SKIPPED" : "drawn as usual"); }
+        wasDown = down;
+    }
+#endif
+    if (now - lastLog > std::chrono::seconds(3)) {
+        lastLog = now;
+        if (seen) LOG("[ct skip] 3 s: %llu draws of the listed shaders, %llu skipped", seen, skipped);
+        seen = skipped = 0;
+    }
+    for (size_t i = 0; i < keys.size(); ++i)
+        if (keys[i] == vs || keys[i] == ps) {
+            ++seen;
+            static bool told[16] = {};
+            if (i < 16 && !told[i]) { told[i] = true; LOG("[ct skip] first draw of %016llx (vertex %016llx, pixel %016llx)", keys[i], vs, ps); }
+            if (on) ++skipped;
+            return on;
+        }
+    return false;
+}
+// Session 6 diagnostic: CT_VR_PLANB_PURE=1 leaves every uniform of a plan B frame exactly as the game made it
+// =2: the camera is still observed (camera blocks keep the renderer's eye-copy path), nothing is written
+static int planb_pure() {
+    static const int mode = [] {
+        const char* e = std::getenv("CT_VR_PLANB_PURE");
+        const int v = e && e[0] >= '0' && e[0] <= '3' ? e[0] - '0' : 3;  // default 3 (session 6: the fix)
+        if (v == 1) LOG("[ct stereo] CT_VR_PLANB_PURE=1: in plan B frames no uniform is changed (no re-targeting, lens rows, sprite hiding, HUD panel or pixel rules)");
+        if (v == 2) LOG("[ct stereo] CT_VR_PLANB_PURE=2: in plan B frames the camera is still observed (camera blocks keep their eye copy) but no uniform is changed");
+        if (v == 3) LOG("[ct stereo] plan B frames: the camera is observed and the HUD moved onto its panel; nothing else is changed (session 6; CT_VR_PLANB_PURE=0 for the old behaviour)");
+        if (v == 0) LOG("[ct stereo] CT_VR_PLANB_PURE=0: plan B frames get every change as before session 6 (lens rows, re-targeting, sprite hiding, HUD panel)");
+        return v;
+    }();
+    return g_planbEye.load(std::memory_order_relaxed) >= 0 ? mode : 0;
+}
+static std::atomic<unsigned long long> g_pureSkipped{0};
 static float planb_side(float eyeOffset) {
     const int e = g_planbEye.load(std::memory_order_relaxed);
     return e < 0 || eyeOffset == 0 ? eyeOffset : e ? std::fabs(eyeOffset) : -std::fabs(eyeOffset);
@@ -705,6 +772,7 @@ bool ct_stereo_pixel_eye(unsigned long long key) {
     return false;
 }
 bool ct_stereo_apply_pixel(unsigned long long key, unsigned char* bytes, size_t size, float eyeOffset) {
+    if (planb_pure()) return false;
     eyeOffset = planb_side(eyeOffset);
     const PixelRule* rule = nullptr;
     for (const PixelRule& r : kPixelRules)
@@ -761,6 +829,22 @@ bool ct_stereo_block_has_camera(const unsigned char* bytes, size_t size) {
 // camera-derived matrix to the eye. Returns true when bytes changed.
 bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /*convergence*/) {
     if (!bytes || size < 16) return false;
+    const int pure = planb_pure();
+    if (pure) {
+        const unsigned long long n = g_pureSkipped.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((n & 0x3FFFF) == 1) LOG("[ct stereo] plan B (mode %d): %llu uniform sets seen (mode 3: only HUD sets changed; 1, 2: none)", pure, n);
+        if (pure == 1) return false;
+        if (pure == 3) goto planb_hud_only;
+        if (size >= 64) {  // mode 2: observe only
+            static thread_local float obs[16384];
+            const size_t k = size / 4 < 16384 ? size / 4 : 16384;
+            std::memcpy(obs, bytes, k * 4);
+            std::lock_guard<std::mutex> lock(g_mutex);
+            observe_locked(obs, k);
+        }
+        return false;
+    }
+planb_hud_only:
     eyeOffset = planb_side(eyeOffset);
     const size_t n = size / 4;
     if (size >= 64) {
@@ -840,7 +924,8 @@ bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /
     // eye's much wider picture: the bright yellow spot that came and went with the head's position.
     // The eye's own half angles go in; the host draws both eyes with one frustum, the same to either
     // side and up and down (ct_xr_host.cpp), so half angles describe it fully.
-    if (snap.tracked && c.p0 > 0 && c.p1 > 0) {
+    const bool hudOnly = planb_pure() == 3;  // session 6: plan B frames: only the HUD panel is written
+    if (!hudOnly && snap.tracked && c.p0 > 0 && c.p1 > 0) {
         const int e2 = eyeOffset > 0 ? 1 : 0;
         for (size_t at = 0; at + 16 <= size; at += 16) {
             float r[4];
@@ -875,7 +960,7 @@ bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /
         }
     }
     static const bool keepSprites = [] { const char* e = std::getenv("CT_VR_SPRITES"); return e && e[0] == '1'; }();
-    if (snap.tracked && !keepSprites && size == 48) {
+    if (!hudOnly && snap.tracked && !keepSprites && size == 48) {
         float s[12];
         std::memcpy(s, bytes, 48);
         if (finite(s, 12) && s[3] == 1.0f && s[11] == 1.0f && s[2] > 1.3f && s[2] < 4.0f && std::fabs(s[0]) <= 1.0f &&
@@ -905,7 +990,7 @@ bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /
             const Old* late = nullptr;
             for (const Old& o : snap.old)
                 if (snap.tracked && !late && o.valid && match_camera(o, x, pos)) late = &o;
-            if (late) {
+            if (late && !hudOnly) {
                 // made with an earlier frame's camera: that camera's eye matrix
                 const int e2 = eyeOffset > 0 ? 1 : 0;
                 double in[16];
@@ -958,6 +1043,11 @@ bool ct_stereo_apply(unsigned char* bytes, size_t size, float eyeOffset, float /
                     }
                 }
             }
+            continue;
+        }
+        if (hudOnly) {  // a camera matrix in a plan B frame: the game drew it for this eye already
+            note('c');
+            at += 48;
             continue;
         }
         if (snap.tracked) {

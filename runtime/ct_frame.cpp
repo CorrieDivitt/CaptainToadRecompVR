@@ -174,12 +174,17 @@ bool g_pb_second = false;  // inside the second drawMain of a frame
 bool g_pb_double = false;  // Insert: drawMain twice a frame
 bool g_pb_census = false;  // the next double frame compares memory
 bool g_pb_planb = false;   // inside a plan B frame's two scene draws
+// Session 6: which eye the game draws first (in view slot 0); the other is drawn second, in slot 1.
+// CT_VR_PLANB_SWAP=1 starts with the right eye first; End switches while playing (logged).
+bool g_pb_swap = [] { const char* e = std::getenv("CT_VR_PLANB_SWAP"); return e && e[0] == '1'; }();
+int g_pb_first = 0;        // the eye of this frame's first picture
 struct PbCam { uint32_t camera = 0, out = 0; };
 PbCam g_pb_cams[4];        // the layer cameras and where each one's View is written (hook_022CBCAC)
 // the counters build 1 saw move by one per drawMain call (level 1, heap addresses of that run)
 const uint32_t kPbCounters[6] = {0x38AD9BF4u, 0x38AD9CD4u, 0x38AE2D24u, 0x38AD9CC0u, 0x38AE2D10u, 0x38A3A668u};
 struct Pb2 {
-    unsigned frames = 0, viewCalls = 0;
+    unsigned frames = 0, viewCalls = 0, swapped = 0;
+    unsigned narrowAsked[2] = {0, 0}, narrowForced[2] = {0, 0}, sizeCalls[2] = {0, 0};  // buffer size: x, y
     double ms[2] = {0, 0};
     unsigned long long draws[2] = {0, 0};
     unsigned inView[6] = {}, inMain[6] = {};  // calls in which each counter moved
@@ -312,6 +317,14 @@ void ct_planb_frame() {
             !g_pb_double ? "" : pb_slot1() ? " (second run in view slot 1, CT_VR_SLOT1=1)" : " (second run the same as the first)");
     }
     was = down;
+    static bool endWas = false;
+    const bool end = pb_key(0x23 /* VK_END */);
+    if (end && !endWas) {
+        g_pb_swap = !g_pb_swap;
+        LOG("[ct planb] End: from the next frame the %s eye is drawn first (view slot 0), the %s eye second (view slot 1)",
+            g_pb_swap ? "RIGHT" : "left", g_pb_swap ? "left" : "right");
+    }
+    endWas = end;
     static PbClock::time_point last = PbClock::now();
     if (PbClock::now() - last < std::chrono::seconds(3)) return;
     last = PbClock::now();
@@ -320,7 +333,11 @@ void ct_planb_frame() {
     const Pb2 s2 = g_pb2;
     g_pb2 = Pb2{};
     if (s2.frames)
-        LOG("[ct planb] build 2b, 3 s: %u frames drawn once per eye; left %.2f ms and %.0f draws, right %.2f ms and %.0f draws a frame; "
+        LOG("[ct planb] 3 s: eye order: %u of %u frames right eye first (slot 0); buffer size asked below full: width %u, height %u of %u / %u calls, "
+            "forced to full: %u / %u", s2.swapped, s2.frames, s2.narrowAsked[0], s2.narrowAsked[1], s2.sizeCalls[0], s2.sizeCalls[1],
+            s2.narrowForced[0], s2.narrowForced[1]);
+    if (s2.frames)
+        LOG("[ct planb] build 2b, 3 s: %u frames drawn once per eye; first picture %.2f ms and %.0f draws, second %.2f ms and %.0f draws a frame; "
             "counters moved in drawMain calls / in drawView calls (of %u / %u): %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u, %08X %u/%u",
             s2.frames, s2.ms[0] / s2.frames, double(s2.draws[0]) / s2.frames, s2.ms[1] / s2.frames, double(s2.draws[1]) / s2.frames,
             2 * s2.frames, s2.viewCalls, kPbCounters[0], s2.inMain[0], s2.inView[0], kPbCounters[1], s2.inMain[1], s2.inView[1],
@@ -401,8 +418,9 @@ bool pb_planb_begin(Cpu* c) {
             pb_sync_level() == 2 ? "until the GPU has drawn the left eye" : pb_sync_level() == 1 ? "until the renderer has taken the left eye's draws (CT_VR_PLANB_SYNC=1)" : "not at all (CT_VR_PLANB_SYNC=0)");
     }
     g_pb_planb = true;
-    ct_gx2_planb(0x101, 0);
-    pb_put_view(y.eye[0]);
+    g_pb_first = g_pb_swap ? 1 : 0;  // fixed for this frame's two runs
+    ct_gx2_planb(0x101, unsigned(g_pb_first));  // arg 1: this first picture is the right eye's (renderer: ct_planb_swap)
+    pb_put_view(y.eye[g_pb_first]);
     return true;
 }
 // The scene's drawMain for one eye, timed.
@@ -482,7 +500,8 @@ extern "C" void hook_023CEDBC(Cpu* c) {
         if (!told) { told = true; LOG("[ct planb] slot 1 run: %s", swapped ? "view 1 given view 0's entry" : "the view table could not be read; drawn as view 0"); }
     }
     const auto t0 = PbClock::now();
-    if (g_pb_planb) pb_quality_control_off(c->r[3]);
+    static const bool qcOff = [] { const char* e = std::getenv("CT_VR_PLANB_QC_OFF"); return e && e[0] == '1'; }();
+    if (g_pb_planb && qcOff) pb_quality_control_off(c->r[3]);  // session 5's change; shown to do nothing (planb2d.log), now opt-in
     const unsigned long long d0 = pb_draws();
     uint32_t counters[6] = {};
     if (g_pb_planb)
@@ -578,6 +597,60 @@ extern "C" void hook_02290ABC(Cpu* c) {
     --g_pb_depth;
 }
 
+// Session 6: the game's buffer size for view 0's scene (al::GraphicsStressDirector getBufferSizeX 0x023C9018 /
+// getBufferSizeY 0x023C90B0; r3 the director, result in r3, in pixels). Read from build\gen: X = 8 * min([d+0x154],
+// cap) with cap 160 while the settings' enable byte [[d+0x4B4]+0x30] is 0, else 141 or 125 by the levels at
+// settings +0x14 / +0x1C; Y likewise with [d+0x164] and a level at +0x24. Session 5's logs: the byte was 0, yet
+// the left eye drew into 1128x720 (141 units) at times, so the cap is not what narrows it; [d+0x154] is the
+// candidate. Every distinct reason is logged (up to 32 lines); in plan B frames a size below 1280 / 720 is
+// replaced by the full size (CT_VR_FULL_BUFFERS=0: left as the game asks, logged only).
+extern "C" __attribute__((weak)) void f_023C9018_orig(Cpu* c);
+extern "C" __attribute__((weak)) void f_023C90B0_orig(Cpu* c);
+namespace {
+bool pb_full_buffers() {
+    static const bool on = [] { const char* e = std::getenv("CT_VR_FULL_BUFFERS"); return !(e && e[0] == '0'); }();
+    return on;
+}
+void pb_buffer_size(Cpu* c, int axis) {
+    const uint32_t director = c->r[3];
+    if (axis == 0) f_023C9018_orig(c); else f_023C90B0_orig(c);
+    const uint32_t asked = c->r[3], full = axis == 0 ? 1280u : 720u;
+    if (!g_pb_planb) return;
+    ++g_pb2.sizeCalls[axis];
+    if (asked >= full) return;
+    ++g_pb2.narrowAsked[axis];
+    uint32_t settings = 0, limit = 0;
+    unsigned enable = 255;
+    float lv[3] = {0, 0, 0};
+    if (pb_guest(director)) {
+        settings = ld32(director + 0x4B4);
+        limit = ld32(director + (axis == 0 ? 0x154 : 0x164));
+        if (pb_guest(settings)) {
+            enable = ld8(settings + 0x30);
+            lv[0] = u32_as_f32(ld32(settings + 0x14)); lv[1] = u32_as_f32(ld32(settings + 0x1C)); lv[2] = u32_as_f32(ld32(settings + 0x24));
+        }
+    }
+    static uint32_t seen[32];
+    static int nSeen = 0;
+    const uint32_t sig = asked * 2654435761u ^ limit * 40503u ^ enable * 977u ^ uint32_t(axis) * 7u ^ uint32_t(c->lr);
+    bool known = false;
+    for (int i = 0; i < nSeen; ++i) known |= seen[i] == sig;
+    if (!known && nSeen < 32) {
+        seen[nSeen++] = sig;
+        LOG("[ct planb] buffer %s: the game asks %u pixels (caller %08X, director %08X; limit [+0x%X] %u units; enable byte %u; "
+            "levels %.4g %.4g %.4g; drawing the %s eye in slot %d)%s", axis == 0 ? "width" : "height", asked, c->lr, director,
+            axis == 0 ? 0x154 : 0x164, limit, enable, lv[0], lv[1], lv[2], (g_pb_second ? 1 - g_pb_first : g_pb_first) ? "right" : "left",
+            g_pb_second ? 1 : 0, pb_full_buffers() ? "; given the full size" : "; left as asked (CT_VR_FULL_BUFFERS=0)");
+    }
+    if (pb_full_buffers()) {
+        c->r[3] = full;
+        ++g_pb2.narrowForced[axis];
+    }
+}
+}  // namespace
+extern "C" void hook_023C9018(Cpu* c) { pb_buffer_size(c, 0); }
+extern "C" void hook_023C90B0(Cpu* c) { pb_buffer_size(c, 1); }
+
 // EUR v16 0x02297CCC (r3 the stage sequence): the TV picture: the current scene's drawMain, the screen
 // capture, then the sequence's own 2D lists (0x02297C48) and screen cover (0x0241F718: wipes, the vignette
 // a course opens with). Headset test of build 2 (2026-12-05): with only the scene's drawMain run for each
@@ -588,8 +661,9 @@ extern "C" void hook_02297CCC(Cpu* c) {
     f_02297CCC_orig(c);
     if (g_pb_outer == 2) {
         ct_gx2_planb(0x103, unsigned(pb_sync_level()));
-        ct_gx2_planb(0x102, 0);
-        pb_put_view(g_pb_eyes.eye[1]);
+        ct_gx2_planb(0x102, unsigned(g_pb_first));
+        pb_put_view(g_pb_eyes.eye[1 - g_pb_first]);
+        if (g_pb_first) ++g_pb2.swapped;
         g_pb_outer = 3;
         c->r[3] = sequence;
         f_02297CCC_orig(c);

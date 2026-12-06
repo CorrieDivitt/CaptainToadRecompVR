@@ -13,7 +13,9 @@
     "02290ABC",
     "02290CD0",
     "023CEDBC",
-    "02297CCC"
+    "02297CCC",
+    "023C9018",
+    "023C90B0"
   ],
   "status": "playable-android",
   "hook_notes": {
@@ -24,6 +26,8 @@
     "02290ABC": "StageScene::drawMain (r3 scene): the course's picture for the TV; plan B measuring build: timed, and run twice a frame while Insert is on (runtime/ct_frame.cpp)",
     "02290CD0": "StageScene::drawSub: the GamePad picture; plan B measuring build: timed (runtime/ct_frame.cpp)",
     "023CEDBC": "al::ViewRenderer::drawView (r4 view index, r6 SceneCameraInfo, r7 render buffer, r8 viewport): plan B measuring build: logged, timed, given view slot 1 in the second run with CT_VR_SLOT1=1 (runtime/ct_frame.cpp)",
-    "02297CCC": "the stage sequence's TV draw (r3 sequence): the scene's drawMain, then the sequence's own 2D lists and screen cover (wipes, the opening vignette); plan B: run once for each eye (runtime/ct_frame.cpp)"
+    "02297CCC": "the stage sequence's TV draw (r3 sequence): the scene's drawMain, then the sequence's own 2D lists and screen cover (wipes, the opening vignette); plan B: run once for each eye (runtime/ct_frame.cpp)",
+    "023C9018": "al::GraphicsStressDirector getBufferSizeX (r3 director; result r3 in pixels, 8 * min([+0x154], cap)): view 0's scene buffer width; plan B: logged and forced to 1280 (runtime/ct_frame.cpp)",
+    "023C90B0": "al::GraphicsStressDirector getBufferSizeY (r3 director; result r3 in pixels, from [+0x164]): view 0's scene buffer height; plan B: logged and forced to 720 (runtime/ct_frame.cpp)"
   }
 }

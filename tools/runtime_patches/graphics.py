@@ -756,6 +756,13 @@ REPLACEMENTS['src/gfx/vulkan/shaders.cpp'] = [
      '        eyeRows->overflow = true;\n'
      '    put(offsets.offset_alphaTestRef, bitsf(regs[Latte::REGADDR::SX_ALPHA_REF]));\n'),
 ]
+# Captain Toad diagnostic (session 6): CT_SKIP_SHADERS lists shader keys whose draws are dropped (runtime/ct_stereo.cpp).
+REPLACEMENTS['src/gfx/vulkan/draw.cpp'] = REPLACEMENTS.get('src/gfx/vulkan/draw.cpp', []) + [
+    ('__attribute__((weak)) bool ct_stereo_pixel_eye(unsigned long long);\n',
+     '__attribute__((weak)) bool ct_stereo_pixel_eye(unsigned long long);\n__attribute__((weak)) bool ct_skip_draw(unsigned long long, unsigned long long);  // Captain Toad diagnostic: CT_SKIP_SHADERS\n'),
+    ("  // Both eyes use the same sun-cascade atlas, rendered from the light's view.\n",
+     "  if (::ct_skip_draw && ::ct_skip_draw(vs->key, ps->key)) return;  // Captain Toad diagnostic: CT_SKIP_SHADERS (runtime/ct_stereo.cpp)\n  // Both eyes use the same sun-cascade atlas, rendered from the light's view.\n"),
+]
 # Depth-reading effects per eye (runtime/ct_stereo.cpp ct_stereo_apply_pixel): the reference binds a pixel stage
 # with no eye offset; for the pixel shaders Captain Toad's table names, the eye is passed on.
 REPLACEMENTS['src/gfx/vulkan/draw.cpp'] += [
@@ -919,7 +926,7 @@ REPLACEMENTS['src/gfx/vulkan/stereo.h'] = REPLACEMENTS.get('src/gfx/vulkan/stere
     ('extern int stereoEye;\n',
      'extern int stereoEye;\n'
      '// Captain Toad plan B: the game draws each eye itself in this frame; TV scan copies fill the right eye\'s image\n'
-     'extern bool ct_planb_frame, ct_planb_right;\n'),
+     'extern bool ct_planb_frame, ct_planb_right, ct_planb_swap;\n'),
     ('    if (stereo::frame.mode == stereo::Off && !force) {\n',
      '    if ((stereo::frame.mode == stereo::Off || ct_planb_frame) && !force) {\n'),
 ]
@@ -931,19 +938,19 @@ REPLACEMENTS['src/gfx/vulkan/stereo.cpp'] += [
      'namespace gfxvk { void ct_planb_command(unsigned what, unsigned arg); }\n'
      'namespace gx2 { void ct_planb_render(unsigned what, unsigned arg) { gfxvk::ct_planb_command(what, arg); } }\n'
      'namespace gfxvk {\nint stereoEye = 0;\nScreen stereoRight;\n'
-     'bool ct_planb_frame = false, ct_planb_right = false;\n'
+     'bool ct_planb_frame = false, ct_planb_right = false, ct_planb_swap = false;\n'
      'static bool ct_planb_seen = false;\n'
      '// Render thread, in the order of the game\'s commands.\n'
      'void ct_planb_command(unsigned what, unsigned arg) {\n'
-     '    (void)arg;\n'
      '    if (what == 0x101 || what == 0x102) {\n'
+     '        if (what == 0x101) ct_planb_swap = (arg & 1) != 0;  // the first picture is the right eye\'s (End key / CT_VR_PLANB_SWAP)\n'
      '        if (!ct_planb_frame) {\n'
      '            stereo_flush();  // eye 1\'s held commands of the frame so far\n'
      '            stereo_select_eye(0);\n'
      '            ::log_msg("[ct planb] renderer: the game draws each eye itself from here on (one set of surfaces, no second-eye replay)");\n'
      '        }\n'
      '        ct_planb_frame = ct_planb_seen = true;\n'
-     '        if (::ct_stereo_planb_eye) ::ct_stereo_planb_eye(what == 0x102 ? 1 : 0);\n'
+     '        if (::ct_stereo_planb_eye) ::ct_stereo_planb_eye((what == 0x102) != ct_planb_swap ? 1 : 0);\n'
      '    } else if (what == 0x103) {\n'
      '        ct_planb_right = true;\n'
      '    }\n'
@@ -954,7 +961,7 @@ REPLACEMENTS['src/gfx/vulkan/stereo.cpp'] += [
      '        ct_planb_frame = false;\n'
      '        ::log_msg("[ct planb] renderer: a frame without per-eye draws, back to the second-eye replay");\n'
      '    }\n'
-     '    ct_planb_seen = ct_planb_right = false;\n'
+     '    ct_planb_seen = ct_planb_right = ct_planb_swap = false;\n'
      '    if (::ct_stereo_planb_eye) ::ct_stereo_planb_eye(-1);\n'
      '}\n'),
     ('    stereo_flush();\n    const bool wasOff=stereo::frame.mode==stereo::Off;\n',
@@ -967,6 +974,6 @@ REPLACEMENTS['src/gfx/vulkan/draw.cpp'] += [
 ]
 REPLACEMENTS['src/gfx/vulkan/backend.cpp'] += [
     ('  Screen &s = stereoEye ? stereoRight : (target == 4 ? R.drc : R.tv);\n',
-     '  // Captain Toad plan B: after the left picture was copied out, the TV picture is the right eye\'s\n'
-     '  Screen &s = (stereoEye || (ct_planb_frame && ct_planb_right && target != 4)) ? stereoRight : (target == 4 ? R.drc : R.tv);\n'),
+     '  // Captain Toad plan B: the first picture (copied out mid-frame) is the left eye\'s and later TV copies the right eye\'s; with ct_planb_swap the other way round\n'
+     '  Screen &s = (stereoEye || (ct_planb_frame && ct_planb_right != ct_planb_swap && target != 4)) ? stereoRight : (target == 4 ? R.drc : R.tv);\n'),
 ]
