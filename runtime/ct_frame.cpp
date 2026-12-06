@@ -1002,6 +1002,21 @@ bool pb_full_buffers() {
 }
 void pb_buffer_size(Cpu* c, int axis) {
     const uint32_t director = c->r[3];
+    // session 8p: the game's own dynamic resolution held at full size in plan B frames: its limits (units of
+    // 8 pixels) set to 1280 x 720 before it reads them, so all its passes plan the same full-size buffers
+    if (g_pb_planb && pb_full_buffers() && pb_guest(director)) {
+        const uint32_t w = ld32(director + 0x154), h = ld32(director + 0x164);
+        if (w < 160 || h < 90) {
+            static int told = 0;
+            if (told < 6) {
+                ++told;
+                LOG("[ct planb] the game's dynamic resolution held at full size (director %08X: width limit %u, height limit %u units -> 160, 90)",
+                    director, w, h);
+            }
+            if (w < 160) st32(director + 0x154, 160);
+            if (h < 90) st32(director + 0x164, 90);
+        }
+    }
     if (axis == 0) f_023C9018_orig(c); else f_023C90B0_orig(c);
     const uint32_t asked = c->r[3], full = axis == 0 ? 1280u : 720u;
     if (!g_pb_planb) return;
