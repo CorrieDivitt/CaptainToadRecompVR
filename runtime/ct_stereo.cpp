@@ -69,6 +69,11 @@ Camera g_camera;
 std::atomic<uint64_t> g_frameNo{0}, g_planbSeen{0};  // session 7f: atomic; the last frame with a plan B eye
 uint64_t g_cameraSeen = 0;
 bool g_cameraGone = false;
+unsigned g_seenRun = 0;  // session 7h: frames running in which the camera was seen
+// session 7i: a pause (from the game thread) and the panel place latched when it began (metres, room frame)
+std::atomic<bool> g_pausedNow{false};
+bool g_pauseLatched = false;
+double g_pauseCentre[3]{}, g_pauseFacing[3]{};
 bool g_loggedCamera = false;
 uint64_t g_cameraId = 0;
 // The headset's eyes for the frame being drawn (ct_stereo_set_eyes) and the matrices made from them for
@@ -486,18 +491,57 @@ Snapshot snapshot() {
     // session 7e: a camera not seen in the uniforms for 30 frames is gone (the course was left)
     // session 7f: a plan B eye counts as seeing it (a pause draws no 3D view, the eye pictures keep the course)
     // session 7g: no longer (the owner wants a pause full screen); only the camera itself counts, 5 frames
-    const uint64_t seen = g_cameraSeen;
-    const bool gone = g_camera.valid && g_frameNo > seen + 5;
+    // session 7i: a plan B eye counts again: the pause stays in the room (the owner's choice)
+    const uint64_t seen = std::max<uint64_t>(g_cameraSeen, g_planbSeen.load(std::memory_order_relaxed));
+    // session 7h: once gone, back only after 10 frames running with the camera (the exit draws a few stray ones)
+    const bool gone = g_camera.valid && (g_cameraGone ? g_seenRun < 10 : g_frameNo > seen + 5);
     if (gone != g_cameraGone) {
         g_cameraGone = gone;
         static int told = 0;
         if (told < 20) {
             ++told;
             LOG("[ct stereo] %s", gone ? "no course camera for 5 frames: frames are no longer placed in the room (layouts drawn as the game draws them)"
-                                       : "the course camera is seen again");
+                                       : "the course camera is seen again (10 frames running)");
         }
     }
     if (gone) return s;
+    // session 7i: a pause moves the layout panel in front of the player's gaze at that moment
+    {
+        const bool paused = g_pausedNow.load(std::memory_order_relaxed);
+        if (paused != g_pauseLatched) {
+            bool ok = !paused;
+            if (paused && g_eyes.valid) {
+                const CtVrFrame& n = g_eyes.f;
+                double mid[3], fwd[3];
+                for (int k = 0; k < 3; ++k) mid[k] = 0.5 * (n.eye[0].pos[k] + n.eye[1].pos[k]);
+                fwd[0] = -n.eye[0].rot[2];
+                fwd[1] = 0;
+                fwd[2] = -n.eye[0].rot[8];
+                const double l = std::sqrt(fwd[0] * fwd[0] + fwd[2] * fwd[2]);
+                const double dist = std::fabs(n.hudCentre[2]) > 0.3 ? std::fabs(n.hudCentre[2]) : 2.0;
+                if (l > 0.1) {
+                    for (int k = 0; k < 3; ++k) {
+                        g_pauseCentre[k] = mid[k] + dist * fwd[k] / l;
+                        g_pauseFacing[k] = mid[k];
+                    }
+                    ok = true;
+                }
+            }
+            if (ok) {
+                g_pauseLatched = paused;
+                g_matrices.valid = false;
+                static int told = 0;
+                if (told < 20) {
+                    ++told;
+                    if (paused)
+                        LOG("[ct stereo] pause: the menu panel placed where you look, at (%.2f, %.2f, %.2f) m", g_pauseCentre[0],
+                            g_pauseCentre[1], g_pauseCentre[2]);
+                    else
+                        LOG("[ct stereo] pause over: the panel back at the HUD place");
+                }
+            }
+        }
+    }
     if (!g_camera.valid || !g_camera.lens || (!driven && !g_eyes.valid)) return s;
     const uint64_t eyesId = driven ? 0 : g_eyes.id;  // a driven camera carries its own eyes
     if (!g_matrices.valid || g_matrices.camera != g_camera.id || g_matrices.eyes != eyesId) {
@@ -572,13 +616,34 @@ Snapshot snapshot() {
             // the layout panel: clip (x, y, ., w) of a layout draw -> the point (x/w, y/w) of a 16:9 panel
             // in the room, facing the recentre point; 1,000 units to a metre here. Clip z is 0: in front
             // of everything, whatever the draw's depth test.
-            const double k = 1000.0, hw = f.hudHalfWidth * k, hh = hw * 9.0 / 16.0;
-            const double cy = f.hudCentre[1], cz = f.hudCentre[2], cl = std::sqrt(cy * cy + cz * cz);
-            const double ny = cl > 0 ? -cy / cl : 0, nz = cl > 0 ? -cz / cl : 1;  // the panel's normal
-            const double panel[16] = {hw, 0,        0, f.hudCentre[0] * k,   // right (1, 0, 0)
-                                      0,  hh * nz,  0, cy * k,               // up (0, nz, -ny)
-                                      0,  -hh * ny, 0, cz * k,
-                                      0,  0,        0, 1};
+            // session 7j: during a pause the panel is as wide as the menu screen's view (CT_VR_PAUSE_WIDTH, metres)
+            static const double pauseWidth = [] {
+                const char* e = std::getenv("CT_VR_PAUSE_WIDTH");
+                const double v = e && *e ? std::atof(e) : 2.6;
+                return v > 0.3 && v < 10.0 ? v : 2.6;
+            }();
+            const double k = 1000.0, hw = (g_pauseLatched ? 0.5 * pauseWidth : f.hudHalfWidth) * k, hh = hw * 9.0 / 16.0;
+            // session 7i: any direction; the panel faces the recentre point, or during a pause the place
+            // the player's head was when it began (the panel then sits in front of their gaze)
+            double c[3], nrm[3];
+            for (int q = 0; q < 3; ++q) {
+                c[q] = g_pauseLatched ? g_pauseCentre[q] : f.hudCentre[q];
+                nrm[q] = (g_pauseLatched ? g_pauseFacing[q] : 0.0) - c[q];
+            }
+            {
+                const double nl = std::sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+                for (int q = 0; q < 3; ++q) nrm[q] = nl > 0 ? nrm[q] / nl : (q == 2 ? 1.0 : 0.0);
+            }
+            double rt[3] = {nrm[2], 0, -nrm[0]};  // (0, 1, 0) x normal
+            {
+                const double rl = std::sqrt(rt[0] * rt[0] + rt[2] * rt[2]);
+                if (rl > 1e-6) { rt[0] /= rl; rt[2] /= rl; } else { rt[0] = 1; rt[2] = 0; }
+            }
+            const double upv[3] = {nrm[1] * rt[2] - nrm[2] * rt[1], nrm[2] * rt[0] - nrm[0] * rt[2], nrm[0] * rt[1] - nrm[1] * rt[0]};
+            const double panel[16] = {hw * rt[0], hh * upv[0], 0, c[0] * k,
+                                      hw * rt[1], hh * upv[1], 0, c[1] * k,
+                                      hw * rt[2], hh * upv[2], 0, c[2] * k,
+                                      0,          0,           0, 1};
             double view[16]{};
             for (int r = 0; r < 3; ++r) {
                 double t = 0;
@@ -648,6 +713,7 @@ void ct_stereo_set_eyes(const CtVrFrame* frame) {
         g_boxCount = 0;
     }
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_seenRun = g_cameraSeen == g_frameNo ? g_seenRun + 1 : 0;  // session 7h: seen in the frame that ends here
     ++g_frameNo;  // session 7e
     g_eyes.valid = frame != nullptr && frame->unitsPerMetre > 0;
     ++g_eyes.id;
@@ -655,6 +721,7 @@ void ct_stereo_set_eyes(const CtVrFrame* frame) {
 }
 
 unsigned ct_stereo_take_tracked() { return g_tracked.exchange(0); }
+void ct_stereo_set_paused(bool paused) { g_pausedNow.store(paused, std::memory_order_relaxed); }  // session 7i (game thread)
 
 void ct_stereo_set_lookup(CtVrLookup lookup) {
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -1146,7 +1213,9 @@ planb_hud_only:
             }
         }
     }
-    if ((changed || planbSeen) && snap.tracked) {
+    // session 7k: in a pause the frame has only layout draws; placed on the panel they make it a tracked frame
+    const bool pauseLayout = layout && g_pausedNow.load(std::memory_order_relaxed);
+    if ((changed || planbSeen || pauseLayout) && snap.tracked) {
         g_tracked.fetch_add(1, std::memory_order_relaxed);
         if (snap.driven) {
             g_driven.store(snap.driven, std::memory_order_relaxed);

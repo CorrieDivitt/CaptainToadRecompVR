@@ -214,6 +214,8 @@ bool g_pb_double = false;  // Insert: drawMain twice a frame
 bool g_pb_census = false;  // the next double frame compares memory
 bool g_pb_planb = false;   // inside a plan B frame's two scene draws
 bool g_pb_blocked = false; // session 7f: a new scene was set up; no plan B until a 3D view is drawn outside plan B
+bool g_pb_viewThisFrame = false;  // session 7i: the game drew view 0 in this frame's plan B draw
+bool g_pb_paused = false;         // session 7i: plan B frames without a 3D view (the pause)
 // Session 6: which eye the game draws first (in view slot 0); the other is drawn second, in slot 1.
 // CT_VR_PLANB_SWAP=1 starts with the right eye first; End switches while playing (logged).
 bool g_pb_swap = [] { const char* e = std::getenv("CT_VR_PLANB_SWAP"); return e && e[0] == '1'; }();
@@ -613,6 +615,7 @@ extern "C" void hook_023CEDBC(Cpu* c) {
     if (g_pb_planb)
         for (int i = 0; i < 6; ++i) counters[i] = ld32(kPbCounters[i]);
     if (g_pb_planb) pb_shake(info);  // session 6: the same (or no) camera shake in both eyes
+    if (g_pb_planb && view == 0) g_pb_viewThisFrame = true;  // session 7i
     if (!g_pb_planb && view == 0 && g_pb_blocked) {  // session 7f: 3D views drawn the usual way in 10 frames running: plan B may start
         static unsigned long long lastFrame = 0;
         static int run = 0;
@@ -776,9 +779,11 @@ extern "C" void hook_023C90B0(Cpu* c) { pb_buffer_size(c, 1); }
 // capture, then the sequence's own 2D lists (0x02297C48) and screen cover (0x0241F718: wipes, the vignette
 // a course opens with). Headset test of build 2 (2026-12-05): with only the scene's drawMain run for each
 // eye, that vignette was in the right eye's picture alone. So the whole of this runs once for each eye.
+__attribute__((weak)) void ct_stereo_set_paused(bool paused);  // ct_stereo.cpp (session 7i)
 extern "C" void hook_02297CCC(Cpu* c) {
     const uint32_t sequence = c->r[3];
     g_pb_outer = pb_planb_on() ? 1 : 0;
+    g_pb_viewThisFrame = false;
     f_02297CCC_orig(c);
     if (g_pb_outer == 2) {
         ct_gx2_planb(0x103, unsigned(pb_sync_level()));
@@ -792,6 +797,17 @@ extern "C" void hook_02297CCC(Cpu* c) {
         g_pb_planb = false;
         ++g_pb2.frames;
     }
+    // session 7i: a plan B frame with no 3D view is a pause; any frame with one, or no plan B frame, ends it
+    const bool paused = g_pb_outer == 3 && !g_pb_viewThisFrame;
+    if (paused != g_pb_paused) {
+        g_pb_paused = paused;
+        static int told = 0;
+        if (told < 20) {
+            ++told;
+            LOG("[ct planb] %s", paused ? "a per-eye frame without a 3D view: the pause (menu in the room)" : "the pause is over");
+        }
+    }
+    if (ct_stereo_set_paused) ct_stereo_set_paused(g_pb_paused);
     g_pb_outer = 0;
 }
 
