@@ -925,6 +925,7 @@ planb_hud_only:
     // The eye's own half angles go in; the host draws both eyes with one frustum, the same to either
     // side and up and down (ct_xr_host.cpp), so half angles describe it fully.
     const bool hudOnly = planb_pure() == 3;  // session 6: plan B frames: only the HUD panel is written
+    bool planbSeen = false;  // a current-camera matrix recognised in a plan B frame (tags the frame's driven camera)
     if (!hudOnly && snap.tracked && c.p0 > 0 && c.p1 > 0) {
         const int e2 = eyeOffset > 0 ? 1 : 0;
         for (size_t at = 0; at + 16 <= size; at += 16) {
@@ -1047,6 +1048,8 @@ planb_hud_only:
         }
         if (hudOnly) {  // a camera matrix in a plan B frame: the game drew it for this eye already
             note('c');
+            planbSeen = true;
+            if (at < firstCamera) firstCamera = at;
             at += 48;
             continue;
         }
@@ -1092,7 +1095,7 @@ planb_hud_only:
     }
     if (changed && g_statsOn) { std::lock_guard<std::mutex> lock(g_mutex); ++g_stats.applyChanged; }
     traceOut();
-    if (changed && snap.tracked && !(eyeOffset > 0) && size >= 112 && firstCamera >= 48 && firstCamera < size && finite(first, 12)) {
+    if ((changed || planbSeen) && snap.tracked && !(eyeOffset > 0) && size >= 112 && firstCamera >= 48 && firstCamera < size && finite(first, 12)) {
         // rows at right angles to each other with a place beside them: an object's World
         const float* r0 = first; const float* r1 = first + 4; const float* r2 = first + 8;
         const float l0 = len3(r0), l1 = len3(r1), l2 = len3(r2);
@@ -1116,7 +1119,7 @@ planb_hud_only:
             }
         }
     }
-    if (changed && snap.tracked) {
+    if ((changed || planbSeen) && snap.tracked) {
         g_tracked.fetch_add(1, std::memory_order_relaxed);
         if (snap.driven) {
             g_driven.store(snap.driven, std::memory_order_relaxed);
