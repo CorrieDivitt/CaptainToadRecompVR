@@ -147,16 +147,17 @@ const bool g_level = !env_off("CT_VR_LEVEL");  // the game world's up is the roo
 // moves the model away from or towards the player. Page Up / Page Down do what stick up / down do;
 // Home puts the three start values back. CT_VR_UNITS_PER_METRE sets the start size and wins over the file.
 const char* const kScaleFile = "save/ct_vr_scale.txt";
-struct Saved { double units = 3000.0, reach = 1.0, screen = 1.0; };
+struct Saved { double units = 3000.0, reach = 1.0, screen = 1.0, height = 0.0; };  // s10d: height, metres (4th number, optional)
 Saved start_values() {
     Saved v;
     if (FILE* f = std::fopen(kScaleFile, "r")) {
         Saved r;
-        const int n = std::fscanf(f, "%lf %lf %lf", &r.units, &r.reach, &r.screen);
+        const int n = std::fscanf(f, "%lf %lf %lf %lf", &r.units, &r.reach, &r.screen, &r.height);
         std::fclose(f);
         if (n >= 1 && r.units >= 100.0 && r.units <= 100000.0) v.units = r.units;
         if (n >= 2 && r.reach >= 0.15 && r.reach <= 5.0) v.reach = r.reach;
         if (n >= 3 && r.screen >= 0.25 && r.screen <= 4.0) v.screen = r.screen;
+        if (n >= 4 && r.height >= -1.5 && r.height <= 1.5) v.height = r.height;
     }
     const char* e = std::getenv("CT_VR_UNITS_PER_METRE");
     const double env = e && *e ? std::atof(e) : 0.0;
@@ -168,6 +169,28 @@ std::atomic<double> g_unitsPerMetre{g_start.units}, g_reach{g_start.reach}, g_sc
 // the game's controller, as last read (ct_xr_pad): right stick up/down and whether it is pressed in
 std::atomic<float> g_stickY{0.0f};
 std::atomic<bool> g_stickPressed{false};
+// s10d: the course follows Captain Toad (L3 toggles), L1/R1 lower/raise the course
+const bool g_followAllowed = !env_off("CT_VR_TOAD_FOLLOW");  // 0: no follow, L3 not used
+const bool g_padHeight = !env_off("CT_VR_PAD_HEIGHT");       // 0: L1/R1 go to the game, no height offset
+std::atomic<bool> g_followOn{g_followAllowed};
+std::atomic<double> g_heightOffset{g_start.height};  // metres, added to the table height (-1.5 .. 1.5)
+double height_offset() { return g_padHeight ? g_heightOffset.load(std::memory_order_relaxed) : 0.0; }
+// session 8i: the size every course starts at (the player's own size applies after that); Home goes back to it
+const double g_defaultUnits = [] {
+    const char* e = std::getenv("CT_VR_UNITS_PER_METRE");
+    const double v = e && *e ? std::atof(e) : 0.0;
+    return v >= 100.0 && v <= 100000.0 ? v : 1200.0;  // session 8j: 1200 (was 3000)
+}();
+const double g_followDead = [] {
+    const char* e = std::getenv("CT_VR_FOLLOW_DEAD");
+    const double v = e && *e ? std::atof(e) : 30.0;
+    return v >= 0.0 && v <= 5000.0 ? v : 30.0;
+}();
+const double g_followTau = [] {
+    const char* e = std::getenv("CT_VR_FOLLOW_TAU");
+    const double v = e && *e ? std::atof(e) : 1.0;
+    return v >= 0.05 && v <= 60.0 ? v : 1.0;
+}();
 std::atomic<bool> g_showingCourse{false};  // frame loop: the head-tracked view is up (not the menu screen)
 
 // up to three numbers, comma-separated, from an environment variable
@@ -366,6 +389,15 @@ bool recentre_key() {
     was = down;
     return pressed;
 }
+// s10d: write the scale file (the frame loop and the game thread both call it)
+void save_scale() {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lock(m);
+    if (FILE* f = std::fopen(kScaleFile, "w")) {
+        std::fprintf(f, "%.1f %.3f %.3f %.3f\n", g_unitsPerMetre.load(), g_reach.load(), g_screenScale.load(), g_heightOffset.load());
+        std::fclose(f);
+    }
+}
 // Frame loop: the player's size controls (see Saved above). About 1.8x a second at full push.
 void size_controls(double seconds) {
     static bool changing = false;
@@ -376,9 +408,10 @@ void size_controls(double seconds) {
     if (key_down(0x22 /* VK_NEXT */)) push = -1.0;
     const double step = std::exp(0.6 * push * std::fmin(seconds, 0.05));
     if (reset) {
-        g_unitsPerMetre = 3000.0;
+        g_unitsPerMetre = g_defaultUnits;  // s10d: the same as each course starts at (was 3000)
         g_reach = 1.0;
         g_screenScale = 1.0;
+        g_heightOffset = 0.0;
     } else if (push != 0) {
         if (!g_showingCourse) g_screenScale = std::fmin(std::fmax(g_screenScale.load() * step, 0.25), 4.0);
         else if (g_stickPressed) g_reach = std::fmin(std::fmax(g_reach.load() * step, 0.15), 5.0);  // up: away
@@ -389,10 +422,7 @@ void size_controls(double seconds) {
         changing = false;
         LOG("[ct vr] course size %.0f game units to a metre, distance x%.2f, menu screen x%.2f", g_unitsPerMetre.load(),
             g_reach.load(), g_screenScale.load());
-        if (FILE* f = std::fopen(kScaleFile, "w")) {
-            std::fprintf(f, "%.1f %.3f %.3f\n", g_unitsPerMetre.load(), g_reach.load(), g_screenScale.load());
-            std::fclose(f);
-        }
+        save_scale();
     }
 }
 
@@ -1062,7 +1092,7 @@ bool current_frame(ViewSet& v, CtVrFrame& frame) {
     frame.unitsPerMetre = g_unitsPerMetre.load();
     frame.level = g_level;
     frame.table[0] = 0;
-    frame.table[1] = -g_layout.table[1] * g_reach.load();
+    frame.table[1] = -g_layout.table[1] * g_reach.load() + height_offset();  // s10d: + the L1/R1 offset
     frame.table[2] = -g_layout.table[0] * g_reach.load();
     frame.hud = g_layout.hudOn;
     frame.hudCentre[0] = 0;
@@ -1145,6 +1175,7 @@ void ct_xr_game_frame() {
 // session 8h: Captain Toad's position (ct_frame.cpp, game thread, like this function); the course starts
 // centred on him. CT_VR_START=middle: the middle of the course's objects, as before.
 int ct_toad_positions(float (*out)[3], int max);
+bool ct_toad_scene_active();  // s10d (ct_frame.cpp)
 bool ct_iris_now(double* point);  // session 8l (ct_frame.cpp)
 unsigned long long ct_iris_serial();  // session 8n (ct_frame.cpp)
 namespace {
@@ -1153,12 +1184,6 @@ const double g_toadHeight = [] {
     const char* e = std::getenv("CT_VR_TOAD_HEIGHT");
     const double v = e && *e ? std::atof(e) : 60.0;
     return v >= -200.0 && v <= 400.0 ? v : 60.0;
-}();
-// session 8i: the size every course starts at (the player's own size applies after that)
-const double g_defaultUnits = [] {
-    const char* e = std::getenv("CT_VR_UNITS_PER_METRE");
-    const double v = e && *e ? std::atof(e) : 0.0;
-    return v >= 100.0 && v <= 100000.0 ? v : 1200.0;  // session 8j: 1200 (was 3000)
 }();
 // session 8j: CT_VR_OPENING_ZOOM=<factor> scales the opening close-up's size (1: as the flat game frames it)
 const double g_openingZoom = [] {
@@ -1272,7 +1297,9 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             an.gliding = true;
             an.glideStart = g_gameFrames;
         };
+        bool snappedNow = false;  // s10d
         if (g_anchorReset.exchange(false, std::memory_order_relaxed) && an.set) {
+            snappedNow = true;
             // F8: the middle of everything seen so far, at once
             if (an.probing && an.probe.set) an.course.add(an.probe.lo, an.probe.hi);
             an.probing = an.gliding = false;
@@ -1334,6 +1361,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 say("not found in this view, held by the camera's own point", nullptr);
             }
         }
+        bool openingNow = false;  // s10d
         {
             // session 8i: the course's opening close-up (the game camera looking at Toad's head from close by)
             static bool opening = false;
@@ -1380,6 +1408,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 LOG("[ct vr] the opening close-up is over: Captain Toad's middle to the table point over one second");
             }
             opening = now;
+            openingNow = opening;
             if (opening) {
                 std::memcpy(an.p, headPt, sizeof headPt);
                 an.gliding = false;
@@ -1409,7 +1438,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 if (openSize > 0.0) g_unitsPerMetre = openSize + w * (g_defaultUnits - openSize);  // session 8j: to the default size
                 if (u >= 1.0) openSize = 0.0;
             }
-            g_gameFrame.table[1] = -g_layout.table[1] * g_reach.load() * (1.0 - lift);
+            g_gameFrame.table[1] = (-g_layout.table[1] * g_reach.load() + height_offset()) * (1.0 - lift);  // s10d
             // session 8k: and at the HUD panel's distance during the close-up
             g_gameFrame.table[2] = -(g_layout.table[0] * g_reach.load() * (1.0 - lift) + (g_layout.hud[0] + 0.05) * lift);
         }
@@ -1418,6 +1447,34 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             const double w = u >= 1.0 ? 1.0 : u * u * (3.0 - 2.0 * u);
             for (int k = 0; k < 3; ++k) an.p[k] = an.from[k] + w * (an.to[k] - an.from[k]);
             if (u >= 1.0) an.gliding = false;
+        }
+        // s10d: follow Captain Toad. The anchor drifts sideways (game x and z only) towards him, an exponential
+        // approach (time constant g_followTau game seconds, 60 game frames a second) past a dead zone, counted once
+        // per game frame (g_gameFrames) however often this camera hook runs. Only while the course scene is drawn,
+        // no glide, no opening close-up and no F8 snap; otherwise nothing, and the camera-cut logic above is free
+        // to re-anchor (follow just continues from the new anchor).
+        {
+            static unsigned long long followFrame = 0;
+            if (g_followOn.load(std::memory_order_relaxed) && an.set && !an.gliding && !openingNow && !snappedNow &&
+                !g_anchorReset.load(std::memory_order_relaxed) && ct_toad_scene_active()) {
+                if (g_gameFrames != followFrame) {
+                    const unsigned long long n = followFrame && g_gameFrames > followFrame ? std::min<unsigned long long>(g_gameFrames - followFrame, 6) : 1;
+                    followFrame = g_gameFrames;
+                    double toad[3];
+                    if (toad_point(toad)) {
+                        const double dx = toad[0] - an.p[0], dz = toad[2] - an.p[2];
+                        const double dist = std::sqrt(dx * dx + dz * dz);
+                        if (dist > g_followDead && std::isfinite(dist)) {
+                            const double alpha = 1.0 - std::exp(-double(n) / 60.0 / g_followTau);
+                            const double k = alpha * (dist - g_followDead) / dist;
+                            an.p[0] += dx * k;
+                            an.p[2] += dz * k;
+                        }
+                    }
+                }
+            } else {
+                followFrame = 0;
+            }
         }
         for (int r = 0; r < 3; ++r)
             held[r] = double(view[4 * r]) * an.p[0] + double(view[4 * r + 1]) * an.p[1] + double(view[4 * r + 2]) * an.p[2] + double(view[4 * r + 3]);
@@ -1725,6 +1782,45 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
         return;
     }
     const bool pressed = (*buttons & 0x00040000u) != 0;  // input.h kStickL: the left stick pressed in
+    static bool told = false;
+    if (!told) {
+        told = true;
+        LOG("[ct follow] CT_VR_TOAD_FOLLOW %s (follow starts %s; L3 tap toggles; dead zone %.0f units, time constant %.2f s); "
+            "[ct height] CT_VR_PAD_HEIGHT %s (L1 lower, R1 raise, 0.3 m/s; offset %+.2f m)",
+            g_followAllowed ? "on" : "off", g_followOn.load() ? "on" : "off", g_followDead, g_followTau, g_padHeight ? "on" : "off",
+            g_heightOffset.load());
+    }
+    {  // s10d: L3 pressed and released without the right stick moving toggles the follow; with the stick it adjusts the reach as before
+        static bool was = false, moved = false;
+        if (pressed && !was) moved = false;
+        if (pressed && (std::fabs(*rx) > 0.25f || std::fabs(*ry) > 0.25f)) moved = true;
+        if (!pressed && was && g_followAllowed && !moved) {
+            const bool on = !g_followOn.load();
+            g_followOn = on;
+            LOG("[ct follow] %s", on ? "on" : "off");
+        }
+        was = pressed;
+    }
+    {  // s10d: L1 (kL 0x20) lowers, R1 (kR 0x10) raises the course while held; the game does not see them (only while the course is shown)
+        static auto last = std::chrono::steady_clock::now();
+        static bool changing = false;
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::fmin(std::chrono::duration<double>(now - last).count(), 0.05);
+        last = now;
+        int dir = 0;
+        if (g_padHeight && g_showingCourse) {
+            dir = ((*buttons & 0x10u) ? 1 : 0) - ((*buttons & 0x20u) ? 1 : 0);
+            *buttons &= ~0x30u;
+        }
+        if (dir) {
+            g_heightOffset = std::fmin(std::fmax(g_heightOffset.load() + dir * 0.3 * dt, -1.5), 1.5);
+            changing = true;
+        } else if (changing) {
+            changing = false;
+            LOG("[ct height] %+.2f m", g_heightOffset.load());
+            save_scale();
+        }
+    }
     g_stickY = *ry;
     g_stickPressed = pressed;
     *ry = 0;

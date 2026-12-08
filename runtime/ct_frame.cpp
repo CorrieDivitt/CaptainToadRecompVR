@@ -780,6 +780,8 @@ int ct_toad_positions(float (*out)[3], int max) {
     }
     return n;
 }
+// s10d: true while the course scene is being drawn (ct_toad_probe runs from StageScene::drawMain, at most 2 game frames ago)
+bool ct_toad_scene_active() { return g_toad_frame != ~0ull && g_ct_lens_frame <= g_toad_frame + 2; }
 void ct_toad_probe(Cpu* c) {
     if (g_toad_frame == g_ct_lens_frame) return;  // once a game frame (plan B draws the scene twice)
     g_toad_frame = g_ct_lens_frame;

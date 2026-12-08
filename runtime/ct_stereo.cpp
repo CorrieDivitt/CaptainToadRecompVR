@@ -811,6 +811,21 @@ bool ct_skip_draw(unsigned long long vs, unsigned long long ps) {
         if (!k.empty()) LOG("[ct skip] CT_SKIP_SHADERS: %zu shader key(s); their draws are dropped (Delete switches this off and on)", k.size());
         return k;
     }();
+    // s10a: the game's edge-smoothing pass (1280x720, about 4 draws a frame) makes soft glows around far
+    // characters in VR (run s10a). Dropped in VR; both keys must match (the vertex shader is a generic quad).
+    // CT_VR_EDGE_AA=1 keeps the pass.
+    static const bool dropEdgeAa = [] {
+        const char* vr = std::getenv("CT_VR");
+        const char* e = std::getenv("CT_VR_EDGE_AA");
+        const bool isVr = vr && vr[0] == '1', keep = e && e[0] == '1';
+        if (isVr) LOG("[ct edgeaa] edge-smoothing pass (vertex 308ea5a18e405e2d, pixel c60208757deb8064): %s (CT_VR_EDGE_AA=1 keeps it)", keep ? "KEPT" : "DROPPED");
+        return isVr && !keep;
+    }();
+    if (dropEdgeAa && vs == 0x308ea5a18e405e2dull && ps == 0xc60208757deb8064ull) {
+        static bool told = false;
+        if (!told) { told = true; LOG("[ct edgeaa] first edge-smoothing draw dropped"); }
+        return true;
+    }
     if (keys.empty()) return false;
     static bool on = true, wasDown = false;
     static std::chrono::steady_clock::time_point lastPoll{}, lastLog = std::chrono::steady_clock::now();
