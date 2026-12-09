@@ -52,6 +52,7 @@
 #include "android_driver.h"
 #include "stutter_trace.h"
 #include "pipeline_worker.h"
+#include "ct_vr_watch.h"  // Captain Toad VR s11b: watchdog scopes
 // Captain Toad VR host (CaptainToadRecomp runtime/ct_xr_host.cpp); weak: absent unless built
 __attribute__((weak)) bool ct_xr_create_vk_instance(const VkInstanceCreateInfo*, PFN_vkGetInstanceProcAddr, VkInstance*, VkResult*);
 __attribute__((weak)) VkPhysicalDevice ct_xr_vk_physical_device(VkInstance);
@@ -1309,7 +1310,7 @@ static void retire_submission(Renderer::Submission& slot, WaitTiming& timing=sub
     vk_check(timed_call(timing,[&] {
       // Submission serial identifies the fence; deque slots have no contiguous index.
       if (handoff_trace::enabled()) handoff_trace::emit(handoff_trace::Lane::Producer, handoff_trace::Kind::FenceWaitBegin, 0, R.frame, slot.serial, 0);
-      const auto result = vkWaitForFences(R.device,1,&slot.fence,VK_TRUE,UINT64_MAX);
+      const auto result = [&] { CtWdScope wd("vkWaitForFences (submission retirement)"); return vkWaitForFences(R.device,1,&slot.fence,VK_TRUE,UINT64_MAX); }();
       if (handoff_trace::enabled()) handoff_trace::emit(handoff_trace::Lane::Producer, handoff_trace::Kind::FenceWaitEnd, 0, R.frame, slot.serial, uint64_t(int64_t(result)));
       return result;
     },rprof::kWaitGpu),"wait submission retirement");
@@ -1448,7 +1449,7 @@ static void submit(VkSemaphore wait = VK_NULL_HANDLE,
     if(snapshotSignal)signals[si.signalSemaphoreCount++]=snapshotSignal;
 #endif
     si.pWaitSemaphores=waits.data();si.pWaitDstStageMask=stages.data();si.pSignalSemaphores=signals.data();
-    vk_check(timed_call(queueSubmitTiming,[&]{std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());return vkQueueSubmit(R.queue,1,&si,slot.fence);}),"submit graphics");
+    vk_check(timed_call(queueSubmitTiming,[&]{CtWdQueueLock queueLock("queue lock wait: vkQueueSubmit (backend)","vkQueueSubmit (backend, queue lock held)");return vkQueueSubmit(R.queue,1,&si,slot.fence);}),"submit graphics");
 #ifdef __ANDROID__
     if(snapshotSignal && isolatedSecondary && isolatedSecondary->prepared()) {
       isolatedSecondary->primary_submitted();
@@ -1579,7 +1580,8 @@ static VkResult device_wait_idle() {
 #ifdef __ANDROID__
   wait_secondary_present(); // synchronize host access to the dedicated queue
 #endif
-  std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());
+  CtWdXrQueueGuard xrQueueGuard;  // s11g2: the XR queue mutex first (CT_VR_XR_QUEUE=1), then the game lock; released after the wait
+  CtWdQueueLock queueLock("queue lock wait: vkDeviceWaitIdle","vkDeviceWaitIdle (queue lock held)");
   return vkDeviceWaitIdle(R.device);
 }
 void wait_idle() {
@@ -1622,7 +1624,7 @@ static void make_swapchain(Screen &s) {
     // Primary views only reference graphics-queue work. Do not synchronize
     // the separate WSI queue just to resize the main display.
     drain_record_commands();
-  { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());
+  { CtWdQueueLock queueLock("queue lock wait: vkQueueWaitIdle (resize)","vkQueueWaitIdle (resize, queue lock held)");
     vk_check(vkQueueWaitIdle(R.queue), "primary resize graphics idle"); }
   } else if (!R.secondaryPresentFences) {
     ++R.secondaryIdleWaits;
@@ -1857,7 +1859,7 @@ static void recreate_surface(Screen &s) {
     return;
   }
   drain_record_commands();
-  { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());
+  { CtWdQueueLock queueLock("queue lock wait: vkQueueWaitIdle (surface recreation)","vkQueueWaitIdle (surface recreation, queue lock held)");
     vk_check(vkQueueWaitIdle(R.queue), "primary surface recreation graphics idle"); }
   reset_present_screen(s);
   if (s.swapchain)
@@ -2165,7 +2167,7 @@ static void wait_secondary_present() {
   // Explicit drain/shutdown paths may wait; normal frames only poll.
   if(R.secondaryPresentPending)finish_secondary_present(secondaryPresentWorker->wait());
   if(secondaryAcquireFencePending) {
-    vk_check(vkWaitForFences(R.device,1,&secondaryAcquireFence,VK_TRUE,UINT64_MAX),"drain secondary acquisition");
+    vk_check([&] { CtWdScope wd("vkWaitForFences (drain secondary acquisition)"); return vkWaitForFences(R.device,1,&secondaryAcquireFence,VK_TRUE,UINT64_MAX); }(),"drain secondary acquisition");
     secondaryAcquireFencePending=false;
   }
 }
@@ -2423,11 +2425,11 @@ static VkResult queue_present(Screen &s, VkSwapchainKHR swapchain, uint32_t inde
         observedTimes.pTimes = &observedTime;
         observedTimes.pNext = pi.pNext;
         pi.pNext = &observedTimes;
-        std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());
+        CtWdQueueLock queueLock("queue lock wait: vkQueuePresentKHR (observed)","vkQueuePresentKHR (observed, queue lock held)");
         return vkQueuePresentKHR(R.queue, &pi);
       }
     }
-    std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());
+    CtWdQueueLock queueLock("queue lock wait: vkQueuePresentKHR","vkQueuePresentKHR (queue lock held)");
     VkResult result=vkQueuePresentKHR(R.queue, &pi);
 #ifdef __ANDROID__
     if(secondary)result=secondary_present_result(result);
@@ -2685,6 +2687,7 @@ static bool present(Screen &s) {
     if(secondary && R.secondaryInjectAcquireLoss.exchange(false))return VK_ERROR_SURFACE_LOST_KHR;
 #endif
     if (handoff_trace::enabled()) handoff_trace::emit(handoff_trace::Lane::Producer, handoff_trace::Kind::AcquireBegin, 0, R.frame, &s == &R.tv ? 1 : 2, acquireIndex);
+    CtWdScope wdAcq(&s == &R.tv ? "vkAcquireNextImageKHR (desktop window)" : "vkAcquireNextImageKHR (secondary window)");  // s11c
     const auto result = vkAcquireNextImageKHR(R.device, s.swapchain, present_acquire_timeout(secondary),
                                 acquireSemaphore, VK_NULL_HANDLE, &index);
     if (handoff_trace::enabled()) handoff_trace::emit(handoff_trace::Lane::Producer, handoff_trace::Kind::AcquireEnd, 0, R.frame, &s == &R.tv ? 1 : 2, uint64_t(int64_t(result)));
@@ -2834,14 +2837,14 @@ static bool present(Screen &s) {
     derive_dependency(s.imageUses[index], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
   }
   record_present_capture(s,index);
-  if (&s == &R.tv && ::ct_xr_record) ::ct_xr_record();  // Captain Toad VR: the eyes' pictures
+  if (&s == &R.tv && ::ct_xr_record) { CtWdScope wdRec("present: ct_xr_record (eye images, XR blit)"); ::ct_xr_record(); }  // Captain Toad VR: the eyes' pictures
   VkSemaphore finishedSemaphore = s.finished;
   if (async || workerAcquired) {
     if (ap.finished.size() != s.images.size()) {  // new swapchain
 #ifdef __ANDROID__
       if (!secondary) {
         drain_record_commands();
-        { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex());
+        { CtWdQueueLock queueLock("queue lock wait: vkQueueWaitIdle (presentation semaphores)","vkQueueWaitIdle (presentation semaphores, queue lock held)");
           vk_check(vkQueueWaitIdle(R.queue), "primary presentation semaphores idle"); }
       }
       else if (!R.secondaryPresentFences) vk_check(device_wait_idle(), "presentation semaphores idle");
@@ -2856,14 +2859,14 @@ static bool present(Screen &s) {
     }
     finishedSemaphore = ap.finished[index];
     const size_t slot = R.activeSubmission;
-    submit(acquireSemaphore, finishedSemaphore, async);
+    { CtWdScope wdSub("present: submit of the frame (carries the XR blit)"); submit(acquireSemaphore, finishedSemaphore, async); }
     ap.slot[acquireIndex] = slot;
     ap.serial[acquireIndex] = R.submissions[slot].serial;
   } else {
-    submit(s.acquired, s.finished);
+    CtWdScope wdSub("present: submit of the frame (carries the XR blit)"); submit(s.acquired, s.finished);
   }
   finish_present_capture(s);
-  if (&s == &R.tv && ::ct_xr_submitted) ::ct_xr_submitted();  // Captain Toad VR
+  if (&s == &R.tv && ::ct_xr_submitted) { CtWdScope wdRel("present: ct_xr_submitted (hand eye images back)"); ::ct_xr_submitted(); }  // Captain Toad VR
   VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
   pi.waitSemaphoreCount = 1;
   pi.pWaitSemaphores = &finishedSemaphore;
@@ -2937,7 +2940,7 @@ static bool present(Screen &s) {
   if (&s == &R.tv && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) quest_theater::presented(stereo::frame.mode);
 #endif
   if (!async)
-    vk_check(timed_call(timing.idle, [&] { std::lock_guard<std::mutex> queueLock(graphics_queue_mutex()); return vkQueueWaitIdle(R.queue); }, rprof::kWaitGpu),
+    vk_check(timed_call(timing.idle, [&] { CtWdQueueLock queueLock("queue lock wait: vkQueueWaitIdle (present completion)","vkQueueWaitIdle (present completion, queue lock held)"); return vkQueueWaitIdle(R.queue); }, rprof::kWaitGpu),
              "present completion");
   return pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR;
 }

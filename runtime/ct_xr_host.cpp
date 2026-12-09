@@ -42,13 +42,152 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdarg>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
+#include <algorithm>
+#include <map>
+#include <string>
+#define CT_WD_WEAK  // s11b: the watchdog hooks are defined in this file
+#include "gfx/vulkan/ct_vr_watch.h"
 
-namespace gfxvk { std::mutex& graphics_queue_mutex(); }  // the renderer's queue lock (pod_commands.cpp)
+// s11c: every "[ct vr ...]" line starts with the local wall-clock time (to match SteamVR's logs) and a short thread number:
+// "12:34:56.789 t3 [ct vr] ...". The other log lines (game, [ct follow], [ct height]) are untouched.
+static void vr_logf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vr_logf(const char* fmt, ...) {
+    static std::atomic<int> nextThread{0};
+    thread_local const int tid = ++nextThread;
+    char body[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(body, sizeof body, fmt, ap);
+    va_end(ap);
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t t = std::chrono::system_clock::to_time_t(now);
+    const int ms = int(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    std::tm tmv{};
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    log_msg("%02d:%02d:%02d.%03d t%d %s", tmv.tm_hour, tmv.tm_min, tmv.tm_sec, ms, tid, body);
+}
+
+// ---- s11b: watchdog. Each thread keeps a small stack of "call, start time" entries (CtWdScope, CtWdQueueLock around
+// the XR calls and the queue lock here, and around vkQueueSubmit/vkQueuePresentKHR/wait-idle/fence waits in the
+// renderer). A watchdog thread logs any call that has been inside for 500 ms or more (then every 2 s), and what every
+// other tracked thread is doing. Logging only. On with CT_VR=1 once the session is made; CT_VR_WATCHDOG=0: off.
+namespace ctwd {
+using clk = std::chrono::steady_clock;
+constexpr int kSlots = 24, kDepth = 8;
+struct Entry { std::atomic<const char*> name{nullptr}; std::atomic<long long> startNs{0}; };
+struct Slot {
+    std::atomic<const char*> name{nullptr};
+    char fallback[64]{};
+    std::atomic<int> depth{0};
+    Entry e[kDepth];
+};
+Slot slots[kSlots];
+std::atomic<int> count{0};
+std::atomic<bool> on{false}, quit{false};
+std::thread th;
+thread_local Slot* mine = nullptr;
+thread_local bool full = false;
+long long now_ns() { return std::chrono::duration_cast<std::chrono::nanoseconds>(clk::now().time_since_epoch()).count(); }
+Slot* me(const char* first) {
+    if (mine) return mine;
+    if (full) return nullptr;
+    const int i = count.fetch_add(1);
+    if (i >= kSlots) { full = true; count.store(kSlots); return nullptr; }
+    Slot& s = slots[i];
+    std::snprintf(s.fallback, sizeof s.fallback, "thread-%d@%s", i, first ? first : "?");
+    s.name.store(s.fallback);
+    mine = &s;
+    return mine;
+}
+// "idle" or "in <innermost call> for N ms (stack: outer N ms > inner N ms)"
+void describe(Slot& s, long long now, char* out, size_t cap) {
+    const int d = s.depth.load(std::memory_order_acquire);
+    if (d <= 0 || d > kDepth) { std::snprintf(out, cap, "idle"); return; }
+    size_t n = 0;
+    out[0] = 0;
+    const long long inner = (now - s.e[d - 1].startNs.load()) / 1000000;
+    n += size_t(std::snprintf(out, cap, "in %s for %lld ms (stack: ", s.e[d - 1].name.load() ? s.e[d - 1].name.load() : "?", inner));
+    for (int i = 0; i < d && n < cap; ++i) {
+        const char* nm = s.e[i].name.load();
+        n += size_t(std::snprintf(out + n, cap - n, "%s%s %lld ms", i ? " > " : "", nm ? nm : "?", (now - s.e[i].startNs.load()) / 1000000));
+    }
+    if (n < cap) std::snprintf(out + n, cap - n, ")");
+}
+void run() {
+    struct Rep { long long start = 0, last = 0; const char* name = nullptr; } rep[kSlots];
+    while (!quit.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const long long now = now_ns();
+        const int n = std::min<int>(count.load(), kSlots);
+        for (int i = 0; i < n; ++i) {
+            Slot& s = slots[i];
+            const int d = s.depth.load(std::memory_order_acquire);
+            if (d <= 0 || d > kDepth) { rep[i] = Rep{}; continue; }
+            int pick = -1;
+            for (int e = d - 1; e >= 0; --e)
+                if (now - s.e[e].startNs.load() >= 500000000LL) { pick = e; break; }
+            if (pick < 0) { rep[i] = Rep{}; continue; }
+            const char* call = s.e[pick].name.load();
+            const long long start = s.e[pick].startNs.load();
+            if (rep[i].name == call && rep[i].start == start && now - rep[i].last < 2000000000LL) continue;
+            rep[i] = Rep{start, now, call};
+            char buf[640];
+            vr_logf("[ct vr watchdog] %s stuck in %s for %lld ms", s.name.load() ? s.name.load() : "?", call ? call : "?", (now - start) / 1000000);
+            for (int j = 0; j < n; ++j) {
+                describe(slots[j], now, buf, sizeof buf);
+                vr_logf("[ct vr watchdog]   %s%s: %s", j == i ? "(stuck) " : "", slots[j].name.load() ? slots[j].name.load() : "?", buf);
+            }
+        }
+    }
+}
+void start() {
+    const char* e = std::getenv("CT_VR_WATCHDOG");
+    if ((e && e[0] == '0') || on.load()) return;
+    quit = false;
+    on = true;
+    th = std::thread(run);
+    vr_logf("[ct vr watchdog] on: logs any call stuck 500 ms or more, with what every thread is doing (CT_VR_WATCHDOG=0: off)");
+}
+void stop() {
+    quit = true;
+    on = false;
+    if (th.joinable()) th.join();
+}
+}  // namespace ctwd
+namespace xrt { thread_local bool tlRender = false; }  // s11f: this thread is the render thread
+bool ct_vr_wd_enter(const char* call) {
+    if (!ctwd::on.load(std::memory_order_relaxed)) return false;
+    ctwd::Slot* s = ctwd::me(call);
+    if (!s) return false;
+    const int d = s->depth.load(std::memory_order_relaxed);
+    if (d >= ctwd::kDepth) return false;
+    s->e[d].name.store(call, std::memory_order_relaxed);
+    s->e[d].startNs.store(ctwd::now_ns(), std::memory_order_relaxed);
+    s->depth.store(d + 1, std::memory_order_release);
+    return true;
+}
+void ct_vr_wd_leave(bool recorded) {
+    if (!recorded || !ctwd::mine) return;
+    const int d = ctwd::mine->depth.load(std::memory_order_relaxed);
+    if (d > 0) ctwd::mine->depth.store(d - 1, std::memory_order_release);
+}
+void ct_vr_wd_thread(const char* name) {
+    if (name && std::strcmp(name, "render") == 0) xrt::tlRender = true;  // s11f
+    if (!ctwd::on.load(std::memory_order_relaxed)) return;
+    if (ctwd::Slot* s = ctwd::me(name)) s->name.store(name);
+}  // the renderer's queue lock (pod_commands.cpp)
 // session 8a: headset timing, logging only. Every 3 s one "[ct vr timing]" line: how regularly the frame
 // loop ran (8.3 ms at 120 Hz; over 12 ms = a headset frame missed), how long it waited for the renderer's
 // queue lock, and on the render thread how long handing pictures to the headset took.
@@ -64,6 +203,103 @@ struct Stat {
 std::mutex m;
 Stat loop, waitFrame, beginLock, endLock, endFrame, recordLock, imageWait, submittedLock;
 unsigned noRender = 0, fresh = 0;
+// s11f: queue lock statistics per site (key = the wait-name literal), own mutex; renderWaitNs = waits on the render thread
+struct LockSite { const char* key = nullptr; const char* hold = nullptr; unsigned n = 0; double waitSum = 0, waitMax = 0, holdSum = 0, holdMax = 0; };
+constexpr int kSites = 32;
+std::mutex sm;
+LockSite sites[kSites];
+double renderWaitMs = 0;
+// s11e: the runtime is SteamVR (set once at instance creation); first layered frame seen; timing windows since then; last class
+bool steamvr = false;
+bool layeredSeen = false;
+int windowsAfterLayer = 0;
+int lastClass = -1;  // 0 NORMAL, 1 INTERMEDIATE, 2 DEGRADED
+}
+// s11f: called from CtWdQueueLock when a queue lock is released
+void ct_vr_lock_stat(const char* site, const char* hold, long long waitNs, long long holdNs) {
+    const double w = double(waitNs) * 1e-6, h = double(holdNs) * 1e-6;
+    std::lock_guard<std::mutex> l(xrt::sm);
+    xrt::LockSite* e = nullptr;
+    for (auto& x : xrt::sites) { if (x.key == site) { e = &x; break; } if (!x.key) { x.key = site; x.hold = hold; e = &x; break; } }
+    if (!e) return;
+    ++e->n; e->waitSum += w; e->holdSum += h;
+    if (w > e->waitMax) e->waitMax = w;
+    if (h > e->holdMax) e->holdMax = h;
+    if (xrt::tlRender) xrt::renderWaitMs += w;
+}
+// s11f: the per-site text for the timing line, then reset
+static std::string take_lock_sites(unsigned pictures) {
+    std::string out;
+    std::lock_guard<std::mutex> l(xrt::sm);
+    for (auto& x : xrt::sites) {
+        if (!x.key || !x.n) continue;
+        const char* nm = x.key;
+        if (std::strncmp(nm, "queue lock wait: ", 17) == 0) nm += 17;
+        char b[320];
+        std::snprintf(b, sizeof b, "%s%s n=%u wait avg %.2f max %.2f hold avg %.2f max %.2f", out.empty() ? "" : "; ", nm, x.n,
+            x.waitSum / x.n, x.waitMax, x.holdSum / x.n, x.holdMax);
+        out += b;
+        x.n = 0; x.waitSum = x.waitMax = x.holdSum = x.holdMax = 0;
+    }
+    char t[160];
+    std::snprintf(t, sizeof t, "%ssum of render-thread lock waits %.1f ms = %.2f ms per picture (%u pictures)", out.empty() ? "" : "; ",
+        xrt::renderWaitMs, pictures ? xrt::renderWaitMs / pictures : 0.0, pictures);
+    out += t;
+    xrt::renderWaitMs = 0;
+    return out;
+}
+// s11g CT_VR_XR_QUEUE=1: OpenXR on its own queue (same family, one more queue) with its own mutex.
+namespace xrq {
+std::mutex mtx;                 // guards the XR queue and every call that may use it (OpenXR external synchronisation)
+bool deviceExtra = false;       // the device was created with the extra queue
+bool on = false;                // the session is bound to the extra queue; set once in ct_xr_vk_ready, before any lock is taken
+uint32_t family = 0, index = 0, familyCount = 0;
+VkQueue queue = VK_NULL_HANDLE; // the XR queue
+VkSemaphore sem = VK_NULL_HANDLE;  // signalled by an empty batch on the game queue, waited for by an empty batch on the XR queue
+VkFence fence = VK_NULL_HANDLE;    // signalled by that XR batch
+bool pending = false;           // the XR batch was submitted and the fence not yet waited for / reset
+bool broken = false;            // an ordering submit failed: no more ordering (logged once)
+}
+// The lock(s) a site takes. Switch 0 (xrq::on false): exactly the game's queue lock (CtWdQueueLock, same names as before).
+// Switch 1: XrOnly = the XR mutex; Both = the XR mutex, then the game lock. Released in the reverse order.
+struct CtXrSite {
+    enum Kind { XrOnly, Both };
+    bool useXr, useGame;
+    std::unique_lock<std::mutex> xr{xrq::mtx, std::defer_lock};
+    const char *gw, *gh, *xw, *xh;
+    bool xrec = false;
+    std::chrono::steady_clock::time_point t0{}, t1{};
+    std::optional<CtWdQueueLock> game;
+    CtXrSite(Kind k, const char* gameWait, const char* gameHold, const char* xrWait, const char* xrHold)
+        : useXr(xrq::on), useGame(!xrq::on || k == Both), gw(gameWait), gh(gameHold), xw(xrWait), xh(xrHold) { lock(); }
+    void lock() {
+        if (useXr) {
+            t0 = std::chrono::steady_clock::now();
+            { CtWdScope s(xw); xr.lock(); }
+            t1 = std::chrono::steady_clock::now();
+            xrec = ct_wd_enter(xh);
+        }
+        if (useGame) game.emplace(gw, gh);
+    }
+    void unlock() {
+        game.reset();  // the game lock first
+        if (useXr && xr.owns_lock()) {
+            const auto t2 = std::chrono::steady_clock::now();
+            ct_wd_leave(xrec); xrec = false; xr.unlock();
+            ct_wd_lock_stat(xw, xh,
+                (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count(),
+                (long long)std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
+        }
+    }
+    ~CtXrSite() { unlock(); }
+    CtXrSite(const CtXrSite&) = delete;
+    CtXrSite& operator=(const CtXrSite&) = delete;
+};
+// s11g2: vkDeviceWaitIdle (gfx/vulkan/backend.cpp device_wait_idle) needs every queue externally synchronised, the XR queue included.
+// Called with lock=true BEFORE the game's queue lock and lock=false after the wait. Does nothing unless CT_VR_XR_QUEUE=1 is active.
+void ct_vr_xr_queue_lock(bool lock) {
+    if (!xrq::on) return;  // xrq::on is set once in ct_xr_vk_ready, before any lock is taken
+    if (lock) xrq::mtx.lock(); else xrq::mtx.unlock();
 }
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int);  // user32: the recentre key
@@ -102,7 +338,15 @@ struct Host {
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool swapchainsFailed = false;
     bool acquired[2]{false, false};        // render thread: an image waits for its release
+    // s11b CT_VR_SWAP_TIMEOUT_SKIP: an image kept acquired after a timed-out wait; ready: acquired and waited for
+    bool ready[2]{false, false};
+    uint32_t keptIndex[2]{0, 0};
+    bool frameSkipped = false;             // this game frame's picture was not blitted (timed-out wait): nothing to hand back
     std::atomic<bool> hasPicture{false};   // a released picture can be shown
+    // s11d CT_VR_FIRST_LAYER_DELAY_MS: steady-clock ns when the eye swapchains were made (0: none yet); 'ended': delay-over logged
+    std::atomic<long long> swapMadeNs{0};
+    std::atomic<bool> delayEnded{false};
+    std::atomic<unsigned> delayFrames{0};
     // P4.5c head tracking
     std::mutex poseMutex;                  // latest, recentre, the reference
     ViewSet latest;                        // frame loop: the eyes predicted for the coming headset frame
@@ -118,6 +362,7 @@ struct Host {
         // process exit: end the frame loop; the runtime cleans up after the process
         stop = true;
         if (thread.joinable()) thread.join();
+        ctwd::stop();
     }
 };
 Host g;
@@ -344,7 +589,7 @@ bool camera_lookup(const float* view12, CtVrFrame* out) {
     static bool told = false;
     if (!told) {
         told = true;
-        LOG("[ct vr] a View the game uploads is not bit for bit the driven one (it is within 0.02 units): taken as that one");
+        vr_logf("[ct vr] a View the game uploads is not bit for bit the driven one (it is within 0.02 units): taken as that one");
     }
     *out = near_->frame;
     g_foundSerial = near_->serial;
@@ -420,7 +665,7 @@ void size_controls(double seconds) {
     if (reset || push != 0) changing = true;
     else if (changing) {
         changing = false;
-        LOG("[ct vr] course size %.0f game units to a metre, distance x%.2f, menu screen x%.2f", g_unitsPerMetre.load(),
+        vr_logf("[ct vr] course size %.0f game units to a metre, distance x%.2f, menu screen x%.2f", g_unitsPerMetre.load(),
             g_reach.load(), g_screenScale.load());
         save_scale();
     }
@@ -432,9 +677,36 @@ const char* result_text(XrResult r) {
     std::snprintf(text, sizeof text, "XrResult %d", int(r));
     return text;
 }
-bool ok(XrResult r, const char* what) {
+// s11b: every result that is not exactly XR_SUCCESS (success codes too: XR_TIMEOUT_EXPIRED, XR_FRAME_DISCARDED,
+// XR_SESSION_NOT_FOCUSED ...) is logged with the call name: the first 20 per call in full, after that counted
+// and shown in the 3 s "[ct vr timing]" line.
+std::mutex g_resMutex;
+std::map<std::string, unsigned> g_resLogged;   // per call name
+std::map<std::string, unsigned> g_resPending;  // "call CODE" -> count since the last timing line
+void note_result(XrResult r, const char* call) {
+    if (r == XR_SUCCESS) return;
+    const char* text = result_text(r);
+    std::lock_guard<std::mutex> lock(g_resMutex);
+    unsigned& n = g_resLogged[call];
+    if (n < 20) {
+        ++n;
+        vr_logf("[ct vr xrresult] %s returned %s (%d), #%u%s", call, text, int(r), n, n == 20 ? " (the last one in full; counts follow in the [ct vr timing] line)" : "");
+    } else {
+        ++g_resPending[std::string(call) + " " + text];
+    }
+}
+std::string take_results() {
+    std::lock_guard<std::mutex> lock(g_resMutex);
+    std::string s;
+    for (const auto& kv : g_resPending) s += (s.empty() ? "" : "; ") + kv.first + " x" + std::to_string(kv.second);
+    g_resPending.clear();
+    return s.empty() ? std::string("none") : s;
+}
+// call: the OpenXR function's name for the log (default: the description)
+bool ok(XrResult r, const char* what, const char* call = nullptr) {
+    if (r != XR_SUCCESS) note_result(r, call ? call : what);
     if (XR_SUCCEEDED(r)) return true;
-    LOG("[ct vr] %s failed: %s", what, result_text(r));
+    vr_logf("[ct vr] %s failed: %s", what, result_text(r));
     return false;
 }
 template <class F> bool proc(const char* name, F& out) {
@@ -454,7 +726,7 @@ bool start_instance() {
     bool vulkan2 = false;
     for (const auto& e : extensions) vulkan2 |= !std::strcmp(e.extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
     if (!vulkan2) {
-        LOG("[ct vr] the active VR runtime has no %s; running flat", XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
+        vr_logf("[ct vr] the active VR runtime has no %s; running flat", XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
         return false;
     }
     const char* enabled[] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
@@ -468,9 +740,15 @@ bool start_instance() {
     ci.enabledExtensionNames = enabled;
     if (!ok(xrCreateInstance(&ci, &g.instance), "creating the OpenXR instance")) return false;
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
-    if (XR_SUCCEEDED(xrGetInstanceProperties(g.instance, &ip)))
-        LOG("[ct vr] runtime: %s %u.%u.%u", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
+    if (XR_SUCCEEDED(xrGetInstanceProperties(g.instance, &ip))) {
+        {   // s11e: case-insensitive "SteamVR" in the runtime name
+            std::string rn = ip.runtimeName;
+            for (auto& c : rn) c = char(std::tolower((unsigned char)c));
+            xrt::steamvr = rn.find("steamvr") != std::string::npos;
+        }
+        vr_logf("[ct vr] runtime: %s %u.%u.%u", ip.runtimeName, XR_VERSION_MAJOR(ip.runtimeVersion),
             XR_VERSION_MINOR(ip.runtimeVersion), XR_VERSION_PATCH(ip.runtimeVersion));
+    }
     XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
     si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (!ok(xrGetSystem(g.instance, &si, &g.system), "finding the headset (is it connected and awake?)")) {
@@ -480,7 +758,7 @@ bool start_instance() {
     }
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
     if (XR_SUCCEEDED(xrGetSystemProperties(g.instance, g.system, &sp)))
-        LOG("[ct vr] headset: %s (vendor %u), largest image %ux%u, position tracking %s", sp.systemName, sp.vendorId,
+        vr_logf("[ct vr] headset: %s (vendor %u), largest image %ux%u, position tracking %s", sp.systemName, sp.vendorId,
             sp.graphicsProperties.maxSwapchainImageWidth, sp.graphicsProperties.maxSwapchainImageHeight,
             sp.trackingProperties.positionTracking ? "yes" : "no");
     uint32_t views = 0;
@@ -489,7 +767,7 @@ bool start_instance() {
     if (views && XR_SUCCEEDED(xrEnumerateViewConfigurationViews(g.instance, g.system,
             XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, views, &views, vc.data())))
         for (uint32_t i = 0; i < views; ++i)
-            LOG("[ct vr] eye %u: recommended image %ux%u (largest %ux%u), %u samples", i, vc[i].recommendedImageRectWidth,
+            vr_logf("[ct vr] eye %u: recommended image %ux%u (largest %ux%u), %u samples", i, vc[i].recommendedImageRectWidth,
                 vc[i].recommendedImageRectHeight, vc[i].maxImageRectWidth, vc[i].maxImageRectHeight,
                 vc[i].recommendedSwapchainSampleCount);
     if (!proc("xrGetVulkanGraphicsRequirements2KHR", g.requirements) ||
@@ -503,7 +781,7 @@ bool start_instance() {
     // must precede the Vulkan calls and the session
     XrGraphicsRequirementsVulkan2KHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN2_KHR};
     if (ok(g.requirements(g.instance, g.system, &req), "reading the runtime's Vulkan requirements"))
-        LOG("[ct vr] the runtime accepts Vulkan %u.%u to %u.%u", XR_VERSION_MAJOR(req.minApiVersionSupported),
+        vr_logf("[ct vr] the runtime accepts Vulkan %u.%u to %u.%u", XR_VERSION_MAJOR(req.minApiVersionSupported),
             XR_VERSION_MINOR(req.minApiVersionSupported), XR_VERSION_MAJOR(req.maxApiVersionSupported),
             XR_VERSION_MINOR(req.maxApiVersionSupported));
     return true;
@@ -513,6 +791,7 @@ double degrees(float radians) { return double(radians) * 57.29577951308232; }
 
 // The headset's frame loop (P4.5a: empty frames) and the session's life, on its own thread.
 void frame_loop() {
+    ct_vr_wd_thread("frame-loop");
     bool running = false, loggedViews = false, loggedRate = false;
     int shownAs = -1, layerLogs = 0;  // 1: around the player, 0: on the screen
     int failures = 0;  // in a row: the loop gives up after 20
@@ -521,23 +800,35 @@ void frame_loop() {
         while (xrPollEvent(g.instance, &event) == XR_SUCCESS) {
             if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 const auto& changed = *reinterpret_cast<XrEventDataSessionStateChanged*>(&event);
-                LOG("[ct vr] session state %d", int(changed.state));
+                vr_logf("[ct vr] session state %d", int(changed.state));
                 if (changed.state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                     bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
-                    running = ok(xrBeginSession(g.session, &bi), "starting the VR session");
+                    XrResult rbs;
+                    {
+                        std::optional<CtXrSite> both;  // s11g: switch 1 only
+                        if (xrq::on) both.emplace(CtXrSite::Both, "queue lock wait: xrBeginSession", "queue lock held: xrBeginSession",
+                                                  "xr mutex wait: xrBeginSession", "xr mutex held: xrBeginSession");
+                        CtWdScope wd("xrBeginSession"); rbs = xrBeginSession(g.session, &bi);
+                    }
+                    running = ok(rbs, "starting the VR session", "xrBeginSession");
                     g.running = running;
                     if (running) {
                         stereo::set_mode(stereo::FullSBS);  // both eyes' pictures (ct_stereo.cpp)
                         if (stereo::requestedDepth.load() < 0.05f) stereo::set_depth(1.0f);  // 0 would leave both eyes alike
-                        LOG("[ct vr] VR session running; 3D output set to Full SBS for the headset");
+                        vr_logf("[ct vr] VR session running; 3D output set to Full SBS for the headset");
                     }
                 } else if (changed.state == XR_SESSION_STATE_STOPPING) {
                     running = false;
                     g.running = false;
-                    ok(xrEndSession(g.session), "ending the VR session");
+                    {
+                        std::optional<CtXrSite> both;  // s11g: switch 1 only
+                        if (xrq::on) both.emplace(CtXrSite::Both, "queue lock wait: xrEndSession", "queue lock held: xrEndSession",
+                                                  "xr mutex wait: xrEndSession", "xr mutex held: xrEndSession");
+                        CtWdScope wd("xrEndSession"); ok(xrEndSession(g.session), "ending the VR session", "xrEndSession");
+                    }
                 } else if (changed.state == XR_SESSION_STATE_EXITING || changed.state == XR_SESSION_STATE_LOSS_PENDING) {
-                    LOG("[ct vr] the runtime closed the session; the game continues flat");
+                    vr_logf("[ct vr] the runtime closed the session; the game continues flat");
                     return;
                 }
             } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
@@ -545,7 +836,7 @@ void frame_loop() {
                 std::lock_guard<std::mutex> lock(g.poseMutex);
                 g.recentre = true;
             } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
-                LOG("[ct vr] the VR runtime is going away; the game continues flat");
+                vr_logf("[ct vr] the VR runtime is going away; the game continues flat");
                 return;
             }
             event = {XR_TYPE_EVENT_DATA_BUFFER};
@@ -556,8 +847,10 @@ void frame_loop() {
         }
         XrFrameState fs{XR_TYPE_FRAME_STATE};
         const auto t8wait = xrt::clk::now();
-        const XrResult r8 = xrWaitFrame(g.session, nullptr, &fs);
+        XrResult r8;
+        { CtWdScope wd("xrWaitFrame"); r8 = xrWaitFrame(g.session, nullptr, &fs); }
         const bool waited8 = XR_SUCCEEDED(r8);
+        if (waited8) note_result(r8, "xrWaitFrame");
         {
             static xrt::clk::time_point last8{};
             const auto now8 = xrt::clk::now();
@@ -571,34 +864,55 @@ void frame_loop() {
             if (now8 - report8 > std::chrono::seconds(3) && lines8 < 400) {
                 report8 = now8;
                 ++lines8;
-                LOG("[ct vr timing] 3 s: %u headset frames (%u not to be drawn); loop interval avg %.2f max %.2f ms, %u over 12 ms; "
+                const std::string results8 = take_results();
+                vr_logf("[ct vr timing] 3 s: %u headset frames (%u not to be drawn); loop interval avg %.2f max %.2f ms, %u over 12 ms; "
                     "xrWaitFrame avg %.2f max %.2f; queue lock wait at begin avg %.2f max %.2f (%u over 4 ms), at end avg %.2f max %.2f "
                     "(%u over 4 ms); xrEndFrame avg %.2f max %.2f; pictures handed to the headset %u; render thread: queue lock wait in "
-                    "record avg %.2f max %.2f, eye image wait avg %.2f max %.2f, queue lock wait in hand-back avg %.2f max %.2f",
+                    "record avg %.2f max %.2f, eye image wait avg %.2f max %.2f, queue lock wait in hand-back avg %.2f max %.2f; "
+                    "xr results other than SUCCESS beyond the first 20 per call: %s; queue lock by site (ms): %s",
                     xrt::loop.n + 1, xrt::noRender, xrt::loop.avg(), xrt::loop.max, xrt::loop.over, xrt::waitFrame.avg(),
                     xrt::waitFrame.max, xrt::beginLock.avg(), xrt::beginLock.max, xrt::beginLock.over, xrt::endLock.avg(),
                     xrt::endLock.max, xrt::endLock.over, xrt::endFrame.avg(), xrt::endFrame.max, xrt::fresh, xrt::recordLock.avg(),
-                    xrt::recordLock.max, xrt::imageWait.avg(), xrt::imageWait.max, xrt::submittedLock.avg(), xrt::submittedLock.max);
+                    xrt::recordLock.max, xrt::imageWait.avg(), xrt::imageWait.max, xrt::submittedLock.avg(), xrt::submittedLock.max, results8.c_str(), take_lock_sites(xrt::fresh).c_str());
+                // s11e: start classification from the second window after the first layered frame; later changes only
+                if (xrt::layeredSeen) {
+                    ++xrt::windowsAfterLayer;
+                    if (xrt::windowsAfterLayer >= 2) {
+                        const double ea = xrt::endFrame.avg();
+                        const int cls = ea >= 7.0 ? 2 : (ea >= 2.0 ? 1 : 0);
+                        static const char* const names[3] = {"NORMAL", "INTERMEDIATE", "DEGRADED"};
+                        if (xrt::lastClass < 0)
+                            vr_logf("[ct vr] start: %s (xrWaitFrame avg %.2f, xrEndFrame avg %.2f, pictures %u per 3 s)",
+                                names[cls], xrt::waitFrame.avg(), ea, xrt::fresh);
+                        else if (cls != xrt::lastClass)
+                            vr_logf("[ct vr] state now %s (xrWaitFrame avg %.2f, xrEndFrame avg %.2f, pictures %u per 3 s)",
+                                names[cls], xrt::waitFrame.avg(), ea, xrt::fresh);
+                        xrt::lastClass = cls;
+                    }
+                }
                 xrt::loop = xrt::waitFrame = xrt::beginLock = xrt::endLock = xrt::endFrame = xrt::Stat{};
                 xrt::recordLock = xrt::imageWait = xrt::submittedLock = xrt::Stat{};
                 xrt::noRender = xrt::fresh = 0;
             }
         }
         if (!waited8) {
-            ok(r8, "waiting for the headset's frame");
+            ok(r8, "waiting for the headset's frame", "xrWaitFrame");
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             continue;
         }
         if (!loggedRate && fs.predictedDisplayPeriod > 0) {
             loggedRate = true;
-            LOG("[ct vr] headset refresh %.1f Hz", 1e9 / double(fs.predictedDisplayPeriod));
+            vr_logf("[ct vr] headset refresh %.1f Hz", 1e9 / double(fs.predictedDisplayPeriod));
         }
         {
             const auto t8 = xrt::clk::now();
-            std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+            CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: frame loop, before xrBeginFrame", "queue lock held: frame loop, xrBeginFrame",
+                           "xr mutex wait: frame loop, before xrBeginFrame", "xr mutex held: frame loop, xrBeginFrame");
             { std::lock_guard<std::mutex> l8(xrt::m); xrt::beginLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
-            if (!ok(xrBeginFrame(g.session, nullptr), "beginning a headset frame") && ++failures > 20) {
-                LOG("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
+            XrResult rbf;
+            { CtWdScope wd("xrBeginFrame"); rbf = xrBeginFrame(g.session, nullptr); }
+            if (!ok(rbf, "beginning a headset frame", "xrBeginFrame") && ++failures > 20) {
+                vr_logf("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
                 return;
             }
         }
@@ -617,7 +931,7 @@ void frame_loop() {
                 const bool down = key_down(0x76 /* VK_F7 */);
                 if (down && !was && g_burst.load() <= 0) {
                     g_burst = 120;
-                    LOG("[ct vr] F7: saving the next 120 frames as screenshots, with a trace of their matrices");
+                    vr_logf("[ct vr] F7: saving the next 120 frames as screenshots, with a trace of their matrices");
                 }
                 was = down;
             }
@@ -627,13 +941,16 @@ void frame_loop() {
                 if (down && !was && g_burst.load() <= 0 && g_truth.load() <= 0) {
                     g_truth = 120;
                     g_burst = 120;
-                    LOG("[ct vr] F6: comparison capture, 120 frames with the head pose frozen: 4 frames as usual, 4 from the left eye, 4 from the right eye, in turn");
+                    vr_logf("[ct vr] F6: comparison capture, 120 frames with the head pose frozen: 4 frames as usual, 4 from the left eye, 4 from the right eye, in turn");
                 }
                 was = down;
             }
             size_controls(fs.predictedDisplayPeriod > 0 ? double(fs.predictedDisplayPeriod) * 1e-9 : 1.0 / 90.0);
             const XrViewStateFlags tracked = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
-            if (XR_SUCCEEDED(xrLocateViews(g.session, &li, &vs, 2, &n, v)) && n == 2 &&
+            XrResult rlv;
+            { CtWdScope wd("xrLocateViews"); rlv = xrLocateViews(g.session, &li, &vs, 2, &n, v); }
+            note_result(rlv, "xrLocateViews");
+            if (XR_SUCCEEDED(rlv) && n == 2 &&
                 (vs.viewStateFlags & tracked) == tracked) {
                 if (!loggedViews) {
                     loggedViews = true;
@@ -641,11 +958,11 @@ void frame_loop() {
                     const auto& b = v[1].pose.position;
                     const double ipd = std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
                     for (int i = 0; i < 2; ++i)
-                        LOG("[ct vr] eye %d field of view: left %.1f, right %.1f, up %.1f, down %.1f degrees", i,
+                        vr_logf("[ct vr] eye %d field of view: left %.1f, right %.1f, up %.1f, down %.1f degrees", i,
                             degrees(v[i].fov.angleLeft), degrees(v[i].fov.angleRight), degrees(v[i].fov.angleUp),
                             degrees(v[i].fov.angleDown));
-                    LOG("[ct vr] eye distance %.1f mm; head %.2f m above the start point", ipd * 1000.0, (a.y + b.y) * 0.5);
-                    LOG("[ct vr] head tracking %s; %.0f game units to a metre (right stick up/down; with L3 held: nearer/farther; Home resets); "
+                    vr_logf("[ct vr] eye distance %.1f mm; head %.2f m above the start point", ipd * 1000.0, (a.y + b.y) * 0.5);
+                    vr_logf("[ct vr] head tracking %s; %.0f game units to a metre (right stick up/down; with L3 held: nearer/farther; Home resets); "
                         "course model %.2f m ahead, %.2f m below the eyes, %s; HUD panel %s (%.1f m away, %.1f m wide); "
                         "%s; F8 recentres",
                         g_headTracking ? "on" : "off (CT_VR_HEAD=0)", g_unitsPerMetre.load(), g_layout.table[0],
@@ -663,7 +980,7 @@ void frame_loop() {
                     g.recentre = false;
                     g_anchorReset.store(true, std::memory_order_relaxed);  // and the course back onto the camera's target
                     set_reference(g.latest);
-                    LOG("[ct vr] recentred: head at (%.2f, %.2f, %.2f) m, turned %.0f degrees", g.refPos[0], g.refPos[1],
+                    vr_logf("[ct vr] recentred: head at (%.2f, %.2f, %.2f) m, turned %.0f degrees", g.refPos[0], g.refPos[1],
                         g.refPos[2], degrees(float(std::atan2(g.refSin, g.refCos))));
                 }
             }
@@ -680,12 +997,62 @@ void frame_loop() {
         const XrCompositionLayerBaseHeader* layers[2]{};
         // from here to xrEndFrame under the queue lock: the picture and its eyes change together (ct_xr_submitted)
         const auto t8end = xrt::clk::now();
-        std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+        CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: frame loop, before xrEndFrame", "queue lock held: frame loop, building and sending the frame",
+                       "xr mutex wait: frame loop, before xrEndFrame", "xr mutex held: frame loop, building and sending the frame");
         { std::lock_guard<std::mutex> l8(xrt::m); xrt::endLock.add(xrt::ms(xrt::clk::now() - t8end), 4.0); }
-        if (fs.shouldRender && g.hasPicture && g.shownTracked) {
+        // s11c CT_VR_FLAT_AS_PROJECTION=1 (default off): the flat / stereo-screen picture goes out as ONE projection layer
+        // (the two eye images as they are, with the latest located eye poses and FOVs), never as quad layers.
+        static const bool flatProj = [] { const char* e = std::getenv("CT_VR_FLAT_AS_PROJECTION"); return e && e[0] == '1'; }();
+        if (flatProj) {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                vr_logf("[ct vr] CT_VR_FLAT_AS_PROJECTION=1: the flat picture is sent as a projection layer, no quad layers (diagnostic; it will look wrong)");
+            }
+        }
+        // s11d/s11e CT_VR_FIRST_LAYER_DELAY_MS: no layers while less than N ms have passed since the eye swapchains were made.
+        // Default 1000 on SteamVR, 0 elsewhere; an explicit value (including 0) always wins. Workaround for a SteamVR
+        // first-use stall (session 11): turns most launch hangs into normal or slow starts; not a fix.
+        static const long long delayMs = [] {
+            const char* e = std::getenv("CT_VR_FIRST_LAYER_DELAY_MS");
+            const bool fromEnv = e && *e;
+            const long long v = fromEnv ? std::atoll(e) : (xrt::steamvr ? 1000LL : 0LL);
+            if (v > 0) vr_logf("[ct vr] CT_VR_FIRST_LAYER_DELAY_MS=%lld (%s): no layers for %lld ms after the eye swapchains are made",
+                v, fromEnv ? "from the environment" : "SteamVR default", v);
+            return v > 0 ? v : 0LL;
+        }();
+        bool holdLayers = false;
+        if (delayMs > 0) {
+            const long long madeNs = g.swapMadeNs.load();
+            if (madeNs) {
+                const long long sinceNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count() - madeNs;
+                if (sinceNs < delayMs * 1000000LL) {
+                    holdLayers = true;
+                    g.delayFrames.fetch_add(1);
+                } else if (!g.delayEnded.exchange(true)) {
+                    vr_logf("[ct vr] first-layer delay over after %lld ms (%u frames with 0 layers)", delayMs, g.delayFrames.load());
+                }
+            }
+        }
+        const bool showPicture = g.hasPicture && !holdLayers;
+        const bool flatAsProj = flatProj && fs.shouldRender && showPicture && !g.shownTracked;
+        ViewSet flatViews;  // the latest located eyes, for flatAsProj
+        if (flatAsProj) {
+            { std::lock_guard<std::mutex> lock(g.poseMutex); flatViews = g.latest; }
+            if (!flatViews.valid) {  // no located views yet: straight ahead, about 80 degrees across
+                for (int eye = 0; eye < 2; ++eye) {
+                    flatViews.eye[eye].pose.orientation = {0, 0, 0, 1};
+                    flatViews.eye[eye].pose.position = {0, 0, 0};
+                    flatViews.eye[eye].fov = {-0.7f, 0.7f, 0.7f, -0.7f};
+                }
+            }
+        }
+        if (fs.shouldRender && showPicture && (g.shownTracked || flatAsProj)) {
+            const ViewSet& shownViews = flatAsProj ? flatViews : g.shown;
             for (int eye = 0; eye < 2; ++eye) {
-                eyes[eye].pose = g.shown.eye[eye].pose;
-                eyes[eye].fov = g.shown.eye[eye].fov;
+                eyes[eye].pose = shownViews.eye[eye].pose;
+                eyes[eye].fov = shownViews.eye[eye].fov;
                 eyes[eye].subImage.swapchain = g.swapchain[eye];
                 eyes[eye].subImage.imageRect = {{0, 0}, {int32_t(g.width), int32_t(g.height)}};
             }
@@ -695,7 +1062,7 @@ void frame_loop() {
             layers[0] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
             ei.layerCount = 1;
             ei.layers = layers;
-        } else if (fs.shouldRender && g.hasPicture) {
+        } else if (fs.shouldRender && showPicture) {
             for (int eye = 0; eye < 2; ++eye) {
                 auto& q = quad[eye];
                 q.space = g.local;
@@ -733,22 +1100,54 @@ void frame_loop() {
             if (now - last > std::chrono::seconds(3) && lines < 30 && g_countUpdates.load()) {
                 last = now;
                 ++lines;
-                LOG("[ct vr] 3 s: camera worked out %u times, %u different Views; pictures with their own eyes %u, with newer eyes %u, "
+                vr_logf("[ct vr] 3 s: camera worked out %u times, %u different Views; pictures with their own eyes %u, with newer eyes %u, "
                     "not from a driven camera %u", g_countUpdates.exchange(0), g_countViews.exchange(0), g_countPictures.exchange(0),
                     g_countLost.exchange(0), g_countFlat.exchange(0));
             }
         }
-        if (g.hasPicture && int(g.shownTracked) != shownAs && layerLogs < 12) {
+        if (showPicture && int(g.shownTracked) != shownAs && layerLogs < 12) {
             shownAs = int(g.shownTracked);
             ++layerLogs;
-            LOG("[ct vr] showing the game %s", shownAs ? "around you, head-tracked" : "on the stereo screen (no course camera)");
+            vr_logf("[ct vr] showing the game %s", shownAs ? "around you, head-tracked" : "on the stereo screen (no course camera)");
+        }
+        // s11b CT_VR_ENDFRAME_NOLOCK=1: DIAGNOSTIC ONLY, NOT TO SHIP. The renderer's queue lock is let go just before
+        // xrEndFrame and taken again after it. OpenXR requires external synchronisation of the queue the session
+        // uses, so this breaks the spec (the runtime may touch the queue inside xrEndFrame while the renderer submits).
+        // It only tells whether a freeze is the frame loop waiting inside xrEndFrame while holding the lock.
+        static const bool endNoLock = [] { const char* e = std::getenv("CT_VR_ENDFRAME_NOLOCK"); return e && e[0] == '1'; }();
+        if (endNoLock) {
+            static bool told = false;
+            if (!told) {
+                told = true;
+                vr_logf("[ct vr] CT_VR_ENDFRAME_NOLOCK=1: xrEndFrame runs WITHOUT the queue lock (diagnostic only, breaks the OpenXR threading rule)");
+            }
+            queue.unlock();
+        }
+        // s11c: the first xrEndFrame that carries layers: what goes in, and how long the call takes
+        static bool firstLayered = true;
+        const bool logFirst = firstLayered && ei.layerCount > 0;
+        if (logFirst) {
+            firstLayered = false;
+            { std::lock_guard<std::mutex> lk(xrt::m); xrt::layeredSeen = true; }
+            unsigned quads = 0, projs = 0;
+            for (uint32_t i = 0; i < ei.layerCount; ++i) {
+                if (ei.layers[i]->type == XR_TYPE_COMPOSITION_LAYER_QUAD) ++quads;
+                else if (ei.layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) ++projs;
+            }
+            vr_logf("[ct vr] first layered frame: %u quad layers, %u projection layers, swapchain image indices left %u right %u "
+                "(last acquired and released), picture %s, eye images %ux%u", quads, projs, g.keptIndex[0], g.keptIndex[1],
+                g.shownTracked ? "head-tracked" : "flat", g.width, g.height);
         }
         const auto t8ef = xrt::clk::now();
-        const bool ended8 = ok(xrEndFrame(g.session, &ei), "submitting a headset frame");
+        XrResult ref8;
+        { CtWdScope wd("xrEndFrame"); ref8 = xrEndFrame(g.session, &ei); }
+        if (logFirst) vr_logf("[ct vr] first layered xrEndFrame returned after %.0f ms (%s)", xrt::ms(xrt::clk::now() - t8ef), result_text(ref8));
+        if (endNoLock) queue.lock();
+        const bool ended8 = ok(ref8, "submitting a headset frame", "xrEndFrame");
         { std::lock_guard<std::mutex> l8(xrt::m); xrt::endFrame.add(xrt::ms(xrt::clk::now() - t8ef), 4.0); }
         if (ended8) failures = 0;
         else if (++failures > 20) {
-            LOG("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
+            vr_logf("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
             return;
         }
     }
@@ -769,7 +1168,7 @@ bool ct_xr_create_vk_instance(const VkInstanceCreateInfo* createInfo, PFN_vkGetI
         return false;
     *result = vk;
     if (vk == VK_SUCCESS) g.vkInstance = *out;
-    else LOG("[ct vr] Vulkan refused the instance the VR runtime asked for (VkResult %d)", int(vk));
+    else vr_logf("[ct vr] Vulkan refused the instance the VR runtime asked for (VkResult %d)", int(vk));
     return true;
 }
 
@@ -790,7 +1189,7 @@ bool ct_xr_create_vk_device(VkPhysicalDevice physical, const VkDeviceCreateInfo*
                             PFN_vkGetInstanceProcAddr getProc, VkDevice* out, VkResult* result) {
     if (!g.instance || !g.vkPhysical) return false;
     if (physical != g.vkPhysical) {
-        LOG("[ct vr] the game chose another GPU than the headset's (setting or WWHD_VK_DEVICE); running flat");
+        vr_logf("[ct vr] the game chose another GPU than the headset's (setting or WWHD_VK_DEVICE); running flat");
         return false;
     }
     XrVulkanDeviceCreateInfoKHR ci{XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
@@ -799,7 +1198,62 @@ bool ct_xr_create_vk_device(VkPhysicalDevice physical, const VkDeviceCreateInfo*
     ci.vulkanPhysicalDevice = physical;
     ci.vulkanCreateInfo = createInfo;
     VkResult vk = VK_SUCCESS;
-    if (!ok(g.createDevice(g.instance, &ci, out, &vk), "creating the Vulkan device through the VR runtime"))
+    // s11h CT_VR_XR_QUEUE (default 1; only "0" switches it off): the graphics family's queue request grows by one; that queue is for OpenXR.
+    // Verified session 11 (runs s11g: no device loss; the game no longer waits on SteamVR's xrEndFrame).
+    // "0" = the old single-queue path exactly. Fallbacks (no spare queue, device refused) still end in 0.
+    static const bool wantQ = [] {
+        const char* e = std::getenv("CT_VR_XR_QUEUE");
+        const bool on = !(e && std::strcmp(e, "0") == 0);
+        if (on) vr_logf("[ct vr] CT_VR_XR_QUEUE=1 (%s): OpenXR gets its own queue if the device has a spare one", e ? "from the environment" : "default");
+        else vr_logf("[ct vr] CT_VR_XR_QUEUE=0: old single-queue path (from the environment)");
+        return on;
+    }();
+    std::vector<VkDeviceQueueCreateInfo> qci;
+    std::vector<float> prio;
+    VkDeviceCreateInfo copy{};
+    if (wantQ) {
+        uint32_t nf = 0;
+        gfxvk::vkGetPhysicalDeviceQueueFamilyProperties(physical, &nf, nullptr);
+        std::vector<VkQueueFamilyProperties> fp(nf);
+        gfxvk::vkGetPhysicalDeviceQueueFamilyProperties(physical, &nf, fp.data());
+        const uint32_t fam = gfxvk::R.queueFamily;
+        qci.assign(createInfo->pQueueCreateInfos, createInfo->pQueueCreateInfos + createInfo->queueCreateInfoCount);
+        int gi = -1;
+        for (size_t i = 0; i < qci.size(); ++i)
+            if (qci[i].queueFamilyIndex == fam) gi = int(i);
+        if (gi < 0 || fam >= nf) {
+            vr_logf("[ct vr] CT_VR_XR_QUEUE=1: the graphics family %u is not in the device's queue request; falling back to 0 (shared queue)", fam);
+        } else if (qci[gi].flags != 0) {
+            vr_logf("[ct vr] CT_VR_XR_QUEUE=1: the graphics family's queue request has flags 0x%x; falling back to 0 (shared queue)", unsigned(qci[gi].flags));
+        } else if (qci[gi].queueCount + 1 > fp[fam].queueCount) {
+            vr_logf("[ct vr] CT_VR_XR_QUEUE=1: no spare queue (family %u has %u queues, the game already asks for %u); falling back to 0 (shared queue)",
+                fam, fp[fam].queueCount, qci[gi].queueCount);
+        } else {
+            const uint32_t c = qci[gi].queueCount;
+            prio.assign(qci[gi].pQueuePriorities, qci[gi].pQueuePriorities + c);
+            prio.push_back(1.0f);
+            qci[gi].queueCount = c + 1;
+            qci[gi].pQueuePriorities = prio.data();
+            copy = *createInfo;
+            copy.queueCreateInfoCount = uint32_t(qci.size());
+            copy.pQueueCreateInfos = qci.data();
+            ci.vulkanCreateInfo = &copy;
+            xrq::family = fam;
+            xrq::index = c;  // the next free index in that family (the game's own queues are 0..c-1)
+            xrq::familyCount = fp[fam].queueCount;
+            xrq::deviceExtra = true;
+        }
+    }
+    XrResult rdev = g.createDevice(g.instance, &ci, out, &vk);
+    if (xrq::deviceExtra && (XR_FAILED(rdev) || vk != VK_SUCCESS)) {
+        vr_logf("[ct vr] CT_VR_XR_QUEUE=1: the device with one more queue was refused (XrResult %d, VkResult %d); retrying without it (shared queue)",
+            int(rdev), int(vk));
+        xrq::deviceExtra = false;
+        ci.vulkanCreateInfo = createInfo;
+        vk = VK_SUCCESS;
+        rdev = g.createDevice(g.instance, &ci, out, &vk);
+    }
+    if (!ok(rdev, "creating the Vulkan device through the VR runtime"))
         return false;
     *result = vk;
     g.vkDevice = vk == VK_SUCCESS;
@@ -816,16 +1270,44 @@ void ct_xr_vk_ready(VkInstance instance, VkPhysicalDevice physical, VkDevice dev
     binding.device = device;
     binding.queueFamilyIndex = queueFamily;
     binding.queueIndex = queueIndex;
+    if (xrq::deviceExtra && xrq::family == queueFamily) {  // s11g CT_VR_XR_QUEUE=1
+        using namespace gfxvk;
+        VkQueue q0 = VK_NULL_HANDLE;
+        vkGetDeviceQueue(device, queueFamily, queueIndex, &q0);
+        vkGetDeviceQueue(device, queueFamily, xrq::index, &xrq::queue);
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (xrq::queue && xrq::queue != q0 && vkCreateSemaphore(device, &sci, nullptr, &xrq::sem) == VK_SUCCESS &&
+            vkCreateFence(device, &fci, nullptr, &xrq::fence) == VK_SUCCESS) {
+            xrq::on = true;
+            binding.queueIndex = xrq::index;
+            vr_logf("[ct vr] CT_VR_XR_QUEUE=1: OpenXR on its own queue (family %u, index %u), XR mutex separate from the game's queue lock; "
+                "ordering by semaphore (an empty batch on the game queue signals it, an empty batch on the XR queue waits for it and signals a fence, "
+                "then xrReleaseSwapchainImage)", xrq::family, xrq::index);
+            vr_logf("[ct vr] CT_VR_XR_QUEUE=1: family %u has %u queues; game queue %p (index %u), XR queue %p (index %u); the session is bound to index %u",
+                xrq::family, xrq::familyCount, (void*)q0, queueIndex, (void*)xrq::queue, xrq::index, uint32_t(binding.queueIndex));
+        } else {
+            vr_logf("[ct vr] CT_VR_XR_QUEUE=1: could not get a distinct queue or make the ordering objects (queue %p, game queue %p); the session uses the game queue as with 0",
+                (void*)xrq::queue, (void*)q0);
+            if (xrq::sem) vkDestroySemaphore(device, xrq::sem, nullptr);
+            xrq::sem = VK_NULL_HANDLE;
+            xrq::queue = VK_NULL_HANDLE;
+        }
+    }
     XrSessionCreateInfo si{XR_TYPE_SESSION_CREATE_INFO};
     si.next = &binding;
     si.systemId = g.system;
-    if (!ok(xrCreateSession(g.instance, &si, &g.session), "opening the VR session")) return;
+    ctwd::start();  // s11b: the watchdog lives from here until ct_xr_shutdown
+    ct_vr_wd_thread("init");
+    XrResult rcs;
+    { CtWdScope wd("xrCreateSession"); rcs = xrCreateSession(g.instance, &si, &g.session); }
+    if (!ok(rcs, "opening the VR session", "xrCreateSession")) return;
     XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     rs.poseInReferenceSpace.orientation.w = 1;
     if (!ok(xrCreateReferenceSpace(g.session, &rs, &g.local), "creating the seated reference space")) return;
     ct_stereo_set_lookup(camera_lookup);
-    LOG("[ct vr] VR session opened; waiting for the headset");
+    vr_logf("[ct vr] VR session opened; waiting for the headset");
     g.thread = std::thread(frame_loop);
 }
 namespace {
@@ -836,6 +1318,7 @@ bool srgb(VkFormat f) {
 // then keeps its colours), otherwise an 8-bit UNORM one.
 bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
     if (g.swapchain[0]) return true;
+    CtWdScope wdMake("make_swapchains (xrCreateSwapchain, xrEnumerateSwapchainImages)");
     if (g.swapchainsFailed) return false;
     // the eye images take the game picture's own size (its internal resolution), so nothing is rescaled
     // on the way; a head-tracked picture spreads these pixels over the headset's whole view
@@ -860,7 +1343,7 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
         for (int64_t f : formats)
             if (g.format == VK_FORMAT_UNDEFINED && f == int64_t(w)) g.format = w;
     if (g.format == VK_FORMAT_UNDEFINED) {
-        LOG("[ct vr] the headset offers no 8-bit RGBA image format; no picture");
+        vr_logf("[ct vr] the headset offers no 8-bit RGBA image format; no picture");
         return false;
     }
     for (int eye = 0; eye < 2; ++eye) {
@@ -883,7 +1366,10 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
             return false;
     }
     g.swapchainsFailed = false;
-    LOG("[ct vr] eye images %ux%u, Vulkan format %d (game picture format %d, %s values)", g.width, g.height,
+    g.delayFrames = 0;  // s11d: the delay counts from now
+    g.delayEnded = false;
+    g.swapMadeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    vr_logf("[ct vr] eye images %ux%u, Vulkan format %d (game picture format %d, %s values)", g.width, g.height,
         int(g.format), int(source), linearValues ? "linear" : "display-encoded");
     return true;
 }
@@ -893,6 +1379,9 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
 // finished picture into that eye's swapchain image, in the renderer's command buffer.
 void ct_xr_record() {
     using namespace gfxvk;
+    ct_vr_wd_thread("render");
+    g.frameSkipped = false;
+    static const bool swapSkip = [] { const char* e = std::getenv("CT_VR_SWAP_TIMEOUT_SKIP"); return e && e[0] == '1'; }();
     const unsigned trackedDraws = ct_stereo_take_tracked();  // every frame: the count is per frame
     const unsigned drivenSerial = ct_stereo_take_driven();
     if (!g.running || !R.tv.scan || !stereoRight.scan) return;
@@ -904,29 +1393,60 @@ void ct_xr_record() {
         // the runtime may use the queue in any of these calls, making the swapchains included (made
         // outside the lock, the first headset picture lost the device once, 2026-12-05)
         const auto t8 = xrt::clk::now();
-        std::lock_guard<std::mutex> queue(graphics_queue_mutex());
+        // s11g: with the XR queue, the game lock is added only when swapchains are made or destroyed (queue-wide calls)
+        const bool changing = !g.swapchain[0] || extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight;
+        CtXrSite queue(changing ? CtXrSite::Both : CtXrSite::XrOnly,
+                       "queue lock wait: render thread, recording the eye images", "queue lock held: render thread, acquiring and waiting for the eye images",
+                       changing ? "xr mutex wait: render thread, recording the eye images (swapchain change, both locks)" : "xr mutex wait: render thread, recording the eye images",
+                       changing ? "xr mutex held: render thread, acquiring and waiting for the eye images (swapchain change, both locks)" : "xr mutex held: render thread, acquiring and waiting for the eye images");
         { std::lock_guard<std::mutex> l8(xrt::m); xrt::recordLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
         if (g.swapchain[0] && (extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight)) {
             // the game picture changed size (resolution setting, or the eye-shaped targets coming on):
             // new eye images. Nothing is acquired here, and the frame loop reads them under this lock.
             for (auto& sc : g.swapchain) {
-                if (sc) xrDestroySwapchain(sc);
+                if (sc) { CtWdScope wd("xrDestroySwapchain"); xrDestroySwapchain(sc); }
                 sc = XR_NULL_HANDLE;
             }
+            g.acquired[0] = g.acquired[1] = g.ready[0] = g.ready[1] = false;  // s11b: nothing stays acquired on destroyed chains
             g.hasPicture = false;
             g.format = VK_FORMAT_UNDEFINED;
         }
         if (!make_swapchains(source[0]->fmt.pixel, R.tv.scanSrgb, extent[0])) return;
         for (int eye = 0; eye < 2; ++eye) {
-            XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-            if (!ok(xrAcquireSwapchainImage(g.swapchain[eye], &ai, &index[eye]), "taking an eye image")) return;
-            g.acquired[eye] = true;
+            if (swapSkip && g.acquired[eye]) {
+                index[eye] = g.keptIndex[eye];  // s11b: the image kept from a frame whose wait timed out
+            } else {
+                XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+                XrResult rac;
+                { CtWdScope wd("xrAcquireSwapchainImage"); rac = xrAcquireSwapchainImage(g.swapchain[eye], &ai, &index[eye]); }
+                if (!ok(rac, "taking an eye image", "xrAcquireSwapchainImage")) return;
+                g.acquired[eye] = true;
+                g.keptIndex[eye] = index[eye];
+                g.ready[eye] = false;
+            }
+            if (swapSkip && g.ready[eye]) continue;  // acquired and waited for in an earlier frame
             XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
             wi.timeout = 100000000;  // 100 ms
             const auto t8w = xrt::clk::now();
-            const bool got8 = ok(xrWaitSwapchainImage(g.swapchain[eye], &wi), "waiting for an eye image");
+            XrResult rwa;
+            { CtWdScope wd("xrWaitSwapchainImage"); rwa = xrWaitSwapchainImage(g.swapchain[eye], &wi); }
+            const bool got8 = ok(rwa, "waiting for an eye image", "xrWaitSwapchainImage");
             { std::lock_guard<std::mutex> l8(xrt::m); xrt::imageWait.add(xrt::ms(xrt::clk::now() - t8w), 4.0); }
             if (!got8) return;
+            if (swapSkip && rwa == XR_TIMEOUT_EXPIRED) {
+                // s11b CT_VR_SWAP_TIMEOUT_SKIP=1: the spec says a timed-out wait is repeated before the image is used or
+                // released. No blit, no release; the image stays acquired and the wait is repeated in the next game frame.
+                // This game frame's picture is not handed to the headset (ct_xr_submitted releases nothing); the headset
+                // keeps showing the last picture it was given. The other eye (if acquired and waited for) is kept as is.
+                static std::atomic<unsigned> timeouts{0};
+                const unsigned n = ++timeouts;
+                if (n <= 200 || n % 100 == 0)
+                    vr_logf("[ct vr] CT_VR_SWAP_TIMEOUT_SKIP: xrWaitSwapchainImage timed out for eye %d (#%u): no blit, image kept acquired, "
+                        "wait repeated next frame, this frame's picture not handed over", eye, n);
+                g.frameSkipped = true;
+                return;
+            }
+            g.ready[eye] = true;
         }
     }
     // this picture was drawn for these eyes; with no course camera in it, it is a flat picture
@@ -949,7 +1469,7 @@ void ct_xr_record() {
             static int reported = 0;
             if (reported < 10) {
                 ++reported;
-                LOG("[ct vr] the eyes of driven frame %u are gone (newest %u): its picture goes out with newer ones", drivenSerial,
+                vr_logf("[ct vr] the eyes of driven frame %u are gone (newest %u): its picture goes out with newer ones", drivenSerial,
                     g_drivenSerial);
             }
         }
@@ -965,7 +1485,7 @@ void ct_xr_record() {
         if (int(flatPicture) != last && told < 12) {
             ++told;
             last = int(flatPicture);
-            LOG("[ct vr] eye images: %s", flatPicture ? "flat picture, both eyes from the right eye's image" : "each eye its own image");
+            vr_logf("[ct vr] eye images: %s", flatPicture ? "flat picture, both eyes from the right eye's image" : "each eye its own image");
         }
     }
     if (flatPicture) {
@@ -1004,8 +1524,10 @@ void ct_xr_record() {
 // backend.cpp present(), TV screen, after its commands were submitted: hand the eye images back.
 void ct_xr_submitted() {
     if (!g.acquired[0] && !g.acquired[1]) return;
+    if (g.frameSkipped) { g.frameSkipped = false; return; }  // s11b CT_VR_SWAP_TIMEOUT_SKIP: keep the images acquired
     const auto t8 = xrt::clk::now();
-    std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+    CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: render thread, handing the eye images back", "queue lock held: render thread, handing the eye images back",
+                   "xr mutex wait: render thread, handing the eye images back", "xr mutex held: render thread, handing the eye images back");
     { std::lock_guard<std::mutex> l8(xrt::m); xrt::submittedLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
     // The eye images go back to the runtime only once the GPU has finished drawing into them. Handed back
     // right after the commands were queued, the runtime could show an image before this frame was in
@@ -1017,26 +1539,76 @@ void ct_xr_submitted() {
     static const bool wait = [] { const char* e = std::getenv("CT_VR_SYNC"); return e && e[0] == '1'; }();
     if (wait) {
         using namespace gfxvk;
-        const VkResult idle = vkQueueWaitIdle(R.queue);
+        static bool told = false;
+        if (!told) {
+            told = true;
+            vr_logf("[ct vr] CT_VR_SYNC=1: vkQueueWaitIdle before every xrReleaseSwapchainImage (first picture included)");
+        }
+        VkResult idle;
+        {
+            std::optional<CtWdQueueLock> gameLock;  // s11g: with the XR queue the game queue needs the game lock (XR mutex is held already)
+            if (xrq::on) gameLock.emplace("queue lock wait: CT_VR_SYNC wait idle", "queue lock held: CT_VR_SYNC wait idle");
+            CtWdScope wd("CT_VR_SYNC queue wait idle before release"); idle = vkQueueWaitIdle(R.queue);
+        }
         static bool reported = false;
         if (idle != VK_SUCCESS && !reported) {
             reported = true;
-            LOG("[ct vr] waiting for the GPU before handing the eye images back failed (VkResult %d)", int(idle));
+            vr_logf("[ct vr] waiting for the GPU before handing the eye images back failed (VkResult %d)", int(idle));
+        }
+    }
+    if (xrq::on && !xrq::broken) {
+        // s11g: the blit was submitted on the game queue (present's submit has returned: the batch is queued, see backend.cpp
+        // submit(): present's semaphores force the ordered tail out first). An empty batch behind it on the game queue signals our
+        // semaphore (a semaphore signal covers everything submitted earlier on that queue); an empty batch on the XR queue waits for
+        // it, so the release below, which is ordered on the XR queue, comes after the blit.
+        using namespace gfxvk;
+        if (xrq::pending) {  // the previous picture's XR batch: normally long done
+            CtWdScope wd("xr ordering: waiting for the previous XR batch");
+            vkWaitForFences(R.device, 1, &xrq::fence, VK_TRUE, UINT64_MAX);
+            vkResetFences(R.device, 1, &xrq::fence);
+            xrq::pending = false;
+        }
+        VkResult r1 = VK_SUCCESS, r2 = VK_SUCCESS;
+        {
+            CtWdQueueLock gameLock("queue lock wait: render thread, ordering signal on the game queue", "queue lock held: render thread, ordering signal on the game queue");
+            VkSubmitInfo sg{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            sg.signalSemaphoreCount = 1;
+            sg.pSignalSemaphores = &xrq::sem;
+            CtWdScope wd("xr ordering: vkQueueSubmit on the game queue (signal)");
+            r1 = vkQueueSubmit(R.queue, 1, &sg, VK_NULL_HANDLE);
+        }
+        if (r1 == VK_SUCCESS) {
+            const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            VkSubmitInfo sx{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            sx.waitSemaphoreCount = 1;
+            sx.pWaitSemaphores = &xrq::sem;
+            sx.pWaitDstStageMask = &stage;
+            CtWdScope wd("xr ordering: vkQueueSubmit on the XR queue (wait)");
+            r2 = vkQueueSubmit(xrq::queue, 1, &sx, xrq::fence);
+            if (r2 == VK_SUCCESS) xrq::pending = true;
+        }
+        if (r1 != VK_SUCCESS || r2 != VK_SUCCESS) {
+            xrq::broken = true;
+            vr_logf("[ct vr] CT_VR_XR_QUEUE=1: the ordering submits failed (game queue VkResult %d, XR queue VkResult %d); no more ordering, images are handed back unordered",
+                int(r1), int(r2));
         }
     }
     bool both = true;
     for (int eye = 0; eye < 2; ++eye) {
         if (!g.acquired[eye]) { both = false; continue; }
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-        both &= ok(xrReleaseSwapchainImage(g.swapchain[eye], &ri), "handing an eye image back");
+        XrResult rrel;
+        { CtWdScope wd("xrReleaseSwapchainImage"); rrel = xrReleaseSwapchainImage(g.swapchain[eye], &ri); }
+        both &= ok(rrel, "handing an eye image back", "xrReleaseSwapchainImage");
         g.acquired[eye] = false;
+        g.ready[eye] = false;
     }
     if (both) {
         { std::lock_guard<std::mutex> l8(xrt::m); ++xrt::fresh; }
         g.shown = g.recorded;
         g.shownTracked = g.recordedTracked;
     }
-    if (both && !g.hasPicture.exchange(true)) LOG("[ct vr] first picture sent to the headset");
+    if (both && !g.hasPicture.exchange(true)) vr_logf("[ct vr] first picture sent to the headset");
 }
 
 // vulkan/stereo.cpp stereo_latch, the frame boundary (render thread): the newest eye poses become the eyes
@@ -1193,7 +1765,7 @@ const double g_openingZoom = [] {
 }();
 void default_size(const char* why) {
     if (g_unitsPerMetre.load() == g_defaultUnits && g_reach.load() == 1.0) return;
-    LOG("[ct vr] course size back to the default %.0f game units to a metre, distance x1 (%s; was %.0f, x%.2f)", g_defaultUnits, why,
+    vr_logf("[ct vr] course size back to the default %.0f game units to a metre, distance x1 (%s; was %.0f, x%.2f)", g_defaultUnits, why,
         g_unitsPerMetre.load(), g_reach.load());
     g_unitsPerMetre = g_defaultUnits;
     g_reach = 1.0;
@@ -1280,13 +1852,13 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             if (logs >= 80) return;
             ++logs;
             if (box && box->set)
-                LOG("[ct vr] course %s: anchor (%.0f, %.0f, %.0f); objects seen from (%.0f, %.0f, %.0f) to (%.0f, %.0f, %.0f) in %u frames; "
+                vr_logf("[ct vr] course %s: anchor (%.0f, %.0f, %.0f); objects seen from (%.0f, %.0f, %.0f) to (%.0f, %.0f, %.0f) in %u frames; "
                     "game camera %08X at (%.0f, %.0f, %.0f), target %.0f units ahead%s",
                     what, an.gliding ? an.to[0] : an.p[0], an.gliding ? an.to[1] : an.p[1], an.gliding ? an.to[2] : an.p[2], box->lo[0], box->lo[1],
                     box->lo[2], box->hi[0], box->hi[1], box->hi[2], box->frames, camera, cam[0], cam[1], cam[2], double(targetAway),
                     believable ? "" : " (not believable)");
             else
-                LOG("[ct vr] course %s: anchor (%.0f, %.0f, %.0f); no objects seen; game camera %08X at (%.0f, %.0f, %.0f), target %.0f units ahead%s",
+                vr_logf("[ct vr] course %s: anchor (%.0f, %.0f, %.0f); no objects seen; game camera %08X at (%.0f, %.0f, %.0f), target %.0f units ahead%s",
                     what, an.p[0], an.p[1], an.p[2], camera, cam[0], cam[1], cam[2], double(targetAway), believable ? "" : " (not believable)");
         };
         const auto glideTo = [&](double x, double y, double z) {
@@ -1398,14 +1970,14 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             }
             if (now && !opening) {
                 default_size("the course's opening");
-                LOG("[ct vr] the course's opening iris: the game's point on Captain Toad (%.0f, %.0f, %.0f) held straight ahead at eye height",
+                vr_logf("[ct vr] the course's opening iris: the game's point on Captain Toad (%.0f, %.0f, %.0f) held straight ahead at eye height",
                     headPt[0], headPt[1], headPt[2]);
             }
             if (!now && opening) {
                 double toad[3];
                 if (toad_point(toad)) glideTo(toad[0], toad[1], toad[2]);
                 liftFrom = g_gameFrames;
-                LOG("[ct vr] the opening close-up is over: Captain Toad's middle to the table point over one second");
+                vr_logf("[ct vr] the opening close-up is over: Captain Toad's middle to the table point over one second");
             }
             opening = now;
             openingNow = opening;
@@ -1426,7 +1998,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 const double size = g_openingZoom * camDist * gameAcross / ((g_layout.hud[0] + 0.05) * panelAngle);
                 if (std::isfinite(size) && size >= 100.0 && size <= 100000.0) {
                     if (openSize == 0.0)
-                        LOG("[ct vr] the opening close-up framed as in the flat game: %.0f game units to a metre (game camera %.0f units from his head)",
+                        vr_logf("[ct vr] the opening close-up framed as in the flat game: %.0f game units to a metre (game camera %.0f units from his head)",
                             size, camDist);
                     openSize = size;
                     g_unitsPerMetre = size;
@@ -1587,7 +2159,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             const double degrees_ = std::acos(std::fmin(1.0, std::fmax(-1.0, turn))) * 57.29578;
             if (drivenOff > 0.5 && logs < 60) {
                 ++logs;
-                LOG("[ct vr] two Views in game frame %llu: camera %08X against the frame's first %08X: game Views %.3f degrees and %.1f units apart, "
+                vr_logf("[ct vr] two Views in game frame %llu: camera %08X against the frame's first %08X: game Views %.3f degrees and %.1f units apart, "
                     "driven Views %.1f units apart%s", g_gameFrames, camera, first.camera, degrees_, move, drivenOff,
                     oneView && degrees_ < 3.0 ? "; given the first one's" : "");
             }
@@ -1698,7 +2270,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     static bool logged = false;
     if (!logged) {
         logged = true;
-        LOG("[ct vr] driving the game's camera from the headset (%s; the course %s)",
+        vr_logf("[ct vr] driving the game's camera from the headset (%s; the course %s)",
             mode == 2 ? "the head's own view and lens" : "the head's place, looking at the table",
             g_fixedCourse ? "stays fixed on the table" : "follows the game camera's target (CT_VR_FOLLOW=1)");
     }
@@ -1744,16 +2316,27 @@ void ct_xr_shutdown() {
     if (!g.instance) return;
     g.stop = true;
     if (g.thread.joinable()) g.thread.join();
-    std::lock_guard<std::mutex> queue(gfxvk::graphics_queue_mutex());
+    CtXrSite queue(CtXrSite::Both, "queue lock wait: shutdown", "queue lock held: shutdown",
+                   "xr mutex wait: shutdown", "xr mutex held: shutdown");
     for (auto& sc : g.swapchain)
         if (sc) xrDestroySwapchain(sc);
+    if (xrq::on) {  // s11g: the ordering objects (the session still exists; the XR batch, if any, only waits for the already signalled semaphore)
+        using namespace gfxvk;
+        if (xrq::pending) vkWaitForFences(R.device, 1, &xrq::fence, VK_TRUE, 2000000000ull);
+        xrq::pending = false;
+        if (xrq::fence) vkDestroyFence(R.device, xrq::fence, nullptr);
+        if (xrq::sem) vkDestroySemaphore(R.device, xrq::sem, nullptr);
+        xrq::fence = VK_NULL_HANDLE;
+        xrq::sem = VK_NULL_HANDLE;
+    }
     if (g.local) xrDestroySpace(g.local);
     if (g.session) xrDestroySession(g.session);
     xrDestroyInstance(g.instance);
     g.local = XR_NULL_HANDLE;
     g.session = XR_NULL_HANDLE;
     g.instance = XR_NULL_HANDLE;
-    LOG("[ct vr] VR session closed");
+    vr_logf("[ct vr] VR session closed");
+    ctwd::stop();
 }
 
 // vulkan/surfaces.cpp latch_aspect (render thread, frame boundary): the shape of the game's screen-sized
