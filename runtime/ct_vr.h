@@ -32,6 +32,7 @@ struct CtVrFrame {
     double gameCamera[3];
     double gameLens[2];
     double focus;                               // game units from the head to the table: where the course is
+    double nearUnits;                           // s11p: first person: the near plane wanted, game units (0: the game's own)
 };
 
 // Driving the game's camera (P4.2). The host's hook on the game's camera update replaces the camera's

@@ -12,6 +12,7 @@
 
 namespace interp { bool repeat_input(); bool fresh_sticks(); void trace_read(const char*); uint64_t logic_steps(); }
 __attribute__((weak)) void ct_xr_pad(uint32_t*, float*, float*);  // Captain Toad VR host (runtime/ct_xr_host.cpp)
+__attribute__((weak)) void ct_xr_touch(bool*, float*, float*);  // s11o: the VR host's cursor touch (touch down, x, y; 0..1 from the top left)
 
 // nn::Result: bit 31 set = failure
 static constexpr uint32_t kResultOk = 0;
@@ -112,6 +113,7 @@ HLE(vpad, VPADRead) {
     }
     last_p = p;
     if (!repeat && ::ct_xr_pad) ::ct_xr_pad(&p.buttons, &p.rx, &p.ry);  // Captain Toad VR: the right stick's up/down
+    if (::ct_xr_touch) ::ct_xr_touch(&p.touch, &p.tx, &p.ty);  // s11o: the VR cursor's touch, also on repeated reads; leaves the mouse's alone when its mode is off
     story_notebook::pad(p, c);  // the story notebook's page takes the controller while it is open
     story_scenes::mute(p);
     story_bag::pad(p, c);       // then the Delivery Bag's extra pages (mod items), while open

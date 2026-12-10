@@ -85,6 +85,7 @@ static void ct_background_pause() {
 // Captain Toad VR (runtime/ct_xr_host.cpp); weak: absent unless built
 __attribute__((weak)) void ct_xr_game_frame();
 __attribute__((weak)) int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera);
+__attribute__((weak)) double ct_xr_fp_near_units(double* metres);  // s11p: first person's near plane, game units (0: none)
 
 // The game's lens for a layer (0 TV, 1 GamePad). The object hook_023734F8 leaves in r3 (the layer's
 // camera is 0x18 further on) holds, read from the log of headset test 12:
@@ -101,11 +102,25 @@ static float g_ct_lens_wanted[2] = {0, 0};  // tangents of the half angles, acro
 // longer drives a camera (after a course the course book was drawn with the headset's lens).
 struct CtLensSaved { uint32_t object = 0; float aspect = 0, degrees = 0, ourAspect = 0, ourDegrees = 0; };
 static CtLensSaved g_ct_lens_saved[2];
+// s11p: the near plane (+0x128) while first person is on: the game's value and the one we wrote, per layer
+struct CtNearSaved { uint32_t object = 0; float game = 0, ours = 0; };
+static CtNearSaved g_ct_near_saved[2];
+static bool g_ct_near_told = false;
+static void ct_near_restore(int layer, bool writeBack, const char* why) {
+    CtNearSaved& n = g_ct_near_saved[layer];
+    if (!n.object) return;
+    const float now = u32_as_f32(ld32(n.object + 0x128));
+    const bool ours = writeBack && std::fabs(now - n.ours) <= 1e-6f * std::fabs(n.ours);
+    if (ours) st32(n.object + 0x128, f32_as_u32(n.game));
+    LOG("[ct fp] layer %d near plane back to the game's %.4g units (%s): %s", layer, n.game, why, ours ? "put back" : "left alone");
+    n = CtNearSaved{};
+}
 static unsigned long long g_ct_lens_frame = 0, g_ct_lens_driven = 0;  // game frames; the last one with a driven lens
 static void ct_lens_restore(const char* why, bool writeBack) {
     const bool wanted = g_ct_lens_wanted[0] > 0 || g_ct_lens_wanted[1] > 0;
     g_ct_lens_wanted[0] = g_ct_lens_wanted[1] = 0;
     static int logs = 0;
+    for (int layer = 0; layer < 2; ++layer) ct_near_restore(layer, writeBack, why);
     for (int layer = 0; layer < 2; ++layer) {
         CtLensSaved& v = g_ct_lens_saved[layer];
         if (!v.object) continue;
@@ -144,6 +159,29 @@ static void ct_write_lens(const char* when) {
                     farthest, was, degrees);
             }
             continue;
+        }
+        {
+            // s11p: first person's near plane, the game's far kept (the game makes its projection from +0x128/+0x12C each frame)
+            double metres = 0.0;
+            const float wantNear = ct_xr_fp_near_units ? float(ct_xr_fp_near_units(&metres)) : 0.0f;
+            CtNearSaved& ns = g_ct_near_saved[layer];
+            if (wantNear > 0.0f) {
+                const bool ours = ns.object == o && std::fabs(nearest - ns.ours) <= 1e-6f * std::fabs(ns.ours);
+                if (!ours && wantNear < nearest) {
+                    ns.object = o;
+                    ns.game = nearest;
+                    ns.ours = wantNear;
+                    st32(o + 0x128, f32_as_u32(wantNear));
+                    if (!g_ct_near_told) {
+                        g_ct_near_told = true;
+                        LOG("[ct fp] near %.4g units (%.3f m), far %.0f units (the game's near was %.4g)", wantNear, metres,
+                            farthest, nearest);
+                    }
+                }
+            } else {
+                g_ct_near_told = false;
+                ct_near_restore(layer, true, "first person is off");
+            }
         }
         const float tall = 2.0f * std::atan(g_ct_lens_wanted[1]) * 57.29578f, aspect = g_ct_lens_wanted[0] / g_ct_lens_wanted[1];
         if (std::fabs(degrees - tall) < 1e-3f && std::fabs(was - aspect) < 1e-4f) continue;  // ours already
@@ -780,6 +818,89 @@ int ct_toad_positions(float (*out)[3], int max) {
     }
     return n;
 }
+// s11r: player 0's facing from its pose keeper P = ld32(actor+0x28): the vtable at P+0xC says how the rotation is held.
+//   TFSV/TFUSV/TFGSV (1009F23C/F2EC/F39C): front vector, 3 floats at P+0x10
+//   TRSV/TRMSV (1009F0DC/F18C): Euler rotate at P+0x10, Euler DEGREES (x,y,z) seen as (0,y,0) and (180,y,180); forward = Rx*Ry*Rz*(0,0,1), horizontal part (sin y, cos y * cos x); CT_TOAD_YAW_UNIT=rad overrides the unit
+//   TQSV/TQGSV (1009F44C/F4FC): quaternion x,y,z,w at P+0x10, forward = q * (0,0,1)
+// Result: the horizontal facing (x, z; unit length). `raw`: the 4 numbers read; `vt`/`type`: for the log. Returns 0: no player / not readable,
+// 1: unknown vtable (no facing), 2: facing valid.
+namespace {
+int toad_front_read(float* fx, float* fz, uint32_t* vtOut, const char** typeOut, float* raw) {
+    if (!pb_guest(g_toad_holder) || !toad_holder_ok(g_toad_holder)) return 0;
+    if (ld32(g_toad_holder + 8) < 1) return 0;
+    const uint32_t entries = ld32(g_toad_holder);
+    const uint32_t actor = ld32(entries);
+    if (!pb_guest(actor)) return 0;
+    const uint32_t P = ld32(actor + 0x28);
+    if (!pb_guest(P) || !pb_guest(P + 0x20)) return 0;
+    const uint32_t vt = ld32(P + 0xC);
+    raw[0] = raw[1] = raw[2] = raw[3] = 0.0f;
+    if (vtOut) *vtOut = vt;
+    const char* type = "?";
+    enum { kUnknown, kFront, kYaw, kQuat } kind = kUnknown;
+    switch (vt) {
+    case 0x1009F23C: type = "TFSV"; kind = kFront; break;
+    case 0x1009F2EC: type = "TFUSV"; kind = kFront; break;
+    case 0x1009F39C: type = "TFGSV"; kind = kFront; break;
+    case 0x1009F0DC: type = "TRSV"; kind = kYaw; break;
+    case 0x1009F18C: type = "TRMSV"; kind = kYaw; break;
+    case 0x1009F44C: type = "TQSV"; kind = kQuat; break;
+    case 0x1009F4FC: type = "TQGSV"; kind = kQuat; break;
+    default: break;
+    }
+    if (typeOut) *typeOut = type;
+    {  // the first time each vtable is seen
+        static uint32_t seen[16];
+        static int nseen = 0;
+        bool known = false;
+        for (int i = 0; i < nseen; ++i) known = known || seen[i] == vt;
+        if (!known && nseen < 16) {
+            seen[nseen++] = vt;
+            LOG("[ct toad] first sight of pose keeper vt=%08X (%s) at P=%08X, actor %08X; words +0x10..+0x1C: %g %g %g %g", vt, type, P, actor,
+                u32_as_f32(ld32(P + 0x10)), u32_as_f32(ld32(P + 0x14)), u32_as_f32(ld32(P + 0x18)), u32_as_f32(ld32(P + 0x1C)));
+        }
+    }
+    if (kind == kUnknown) return 1;
+    double x = 0.0, z = 0.0;
+    if (kind == kFront) {
+        for (int k = 0; k < 3; ++k) raw[k] = u32_as_f32(ld32(P + 0x10 + 4 * k));
+        if (!std::isfinite(raw[0] + raw[1] + raw[2])) return 1;
+        x = raw[0];
+        z = raw[2];
+    } else if (kind == kYaw) {
+        static const bool rad = [] {  // s11s: degrees always; CT_TOAD_YAW_UNIT=rad is the only override
+            const char* e = std::getenv("CT_TOAD_YAW_UNIT");
+            return e && !std::strcmp(e, "rad");
+        }();
+        static const double flip = [] { const char* e = std::getenv("CT_TOAD_YAW_FLIP"); return e && *e == '1' ? -1.0 : 1.0; }();
+        for (int k = 0; k < 3; ++k) raw[k] = u32_as_f32(ld32(P + 0x10 + 4 * k));
+        if (!std::isfinite(raw[0] + raw[1] + raw[2])) return 1;
+        // Rx*Ry*Rz applied to +Z (Rz leaves it): (sin y, -cos y sin x, cos y cos x). (0,y,0) -> (sin y, cos y); (180,y,180) -> (sin y, -cos y) = yaw 180 - y.
+        const double k = rad ? 1.0 : 3.14159265358979323846 / 180.0;
+        const double ax = double(raw[0]) * k, ay = double(raw[1]) * k;
+        x = flip * std::sin(ay);
+        z = std::cos(ay) * std::cos(ax);
+    } else {
+        for (int k = 0; k < 4; ++k) raw[k] = u32_as_f32(ld32(P + 0x10 + 4 * k));
+        if (!std::isfinite(raw[0] + raw[1] + raw[2] + raw[3])) return 1;
+        const double qx = raw[0], qy = raw[1], qz = raw[2], qw = raw[3];
+        const double n = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (!(n > 0.9 && n < 1.1)) return 1;
+        x = 2.0 * (qx * qz + qw * qy) / (n * n);
+        z = (1.0 - 2.0 * (qx * qx + qy * qy) / (n * n));
+    }
+    const double h = std::sqrt(x * x + z * z);
+    if (!(h > 1e-3) || !std::isfinite(h)) return 1;
+    *fx = float(x / h);
+    *fz = float(z / h);
+    return 2;
+}
+}  // namespace
+// s11r: player 0's horizontal facing (game world x, z; unit length). False: not known (no player, or an unknown pose keeper type).
+bool ct_toad_front(float* fx, float* fz) {
+    float raw[4];
+    return toad_front_read(fx, fz, nullptr, nullptr, raw) == 2;
+}
 // s10d: true while the course scene is being drawn (ct_toad_probe runs from StageScene::drawMain, at most 2 game frames ago)
 bool ct_toad_scene_active() { return g_toad_frame != ~0ull && g_ct_lens_frame <= g_toad_frame + 2; }
 void ct_toad_probe(Cpu* c) {
@@ -834,6 +955,25 @@ void ct_toad_probe(Cpu* c) {
             ++g_toad_notes;
             LOG("[ct toad] scene %08X, actor kit %08X: player holder %08X at kit+0x%X%s, %u of %u players", scene, kit, found, at,
                 at == 0x28 ? " (as the game's own code reads it)" : " (NOT the expected +0x28)", ld32(found + 8), ld32(found + 4));
+        }
+    }
+    {  // s11r: the facing, once a second (CT_TOAD_FRONT_LOG=0 off)
+        static const bool on = [] { const char* e = std::getenv("CT_TOAD_FRONT_LOG"); return !(e && *e == '0'); }();
+        static auto lastFront = PbClock::now();
+        static int frontLines = 0;
+        if (on && frontLines < 3000 && PbClock::now() - lastFront >= std::chrono::seconds(1)) {
+            lastFront = PbClock::now();
+            ++frontLines;
+            float fx = 0, fz = 0, raw[4];
+            uint32_t vt = 0;
+            const char* type = "?";
+            const int st = toad_front_read(&fx, &fz, &vt, &type, raw);
+            if (st == 2)
+                LOG("[ct toad] vt=%08X type=%s raw=(%g, %g, %g, %g) yaw=%.1f deg (front %.3f, %.3f)", vt, type, raw[0], raw[1], raw[2], raw[3],
+                    std::atan2(fx, fz) * 180.0 / 3.14159265358979323846, fx, fz);
+            else
+                LOG("[ct toad] vt=%08X type=%s raw=(%g, %g, %g, %g): %s", vt, type, raw[0], raw[1], raw[2], raw[3],
+                    st == 1 ? "no facing (unknown type or bad numbers)" : "player not readable");
         }
     }
     static auto last = PbClock::now();

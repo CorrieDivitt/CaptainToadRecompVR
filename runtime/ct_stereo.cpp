@@ -559,6 +559,16 @@ Snapshot snapshot() {
             lens[5] = 2.0 / (y.tanUp - y.tanDown);
             lens[6] = (y.tanUp + y.tanDown) / (y.tanUp - y.tanDown);
             for (int i = 8; i < 16; ++i) lens[i] = g_camera.p[i];
+            if (f.nearUnits > 0) {
+                // s11p: first person: a nearer near plane, the game's far kept. Row 2 = (0 0 A B), A = -(f+n)/(f-n), B = -2fn/(f-n)
+                // (GL clip, row-major, row 3 = 0 0 -1 0): n = B/(A-1), f = B/(A+1)
+                const double A = lens[10], B = lens[11];
+                const double gn = (A - 1.0) != 0.0 ? B / (A - 1.0) : 0.0, gf = (A + 1.0) != 0.0 ? B / (A + 1.0) : 0.0;
+                if (gn > 0 && gf > gn && f.nearUnits < gn) {
+                    lens[10] = -(gf + f.nearUnits) / (gf - f.nearUnits);
+                    lens[11] = -2.0 * gf * f.nearUnits / (gf - f.nearUnits);
+                }
+            }
             // game camera space -> eye space, in game units: level it (L), move the point the camera
             // looks at (0, 0, -pivot) to the table, then into the eye:
             //   x_eye = R^T * (L * (x - target) + units * (table - eye position))

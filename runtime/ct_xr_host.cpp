@@ -32,6 +32,7 @@
 #include "gfx/vulkan/backend.h"
 #include "gfx/vulkan/deferred_dispatch.h"
 #include "gfx/vulkan/stereo.h"
+#include "input_map.h"
 #include "gfx/stereo.h"
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <vulkan/vulkan.h>
@@ -439,6 +440,88 @@ const double g_followTau = [] {
 }();
 std::atomic<bool> g_showingCourse{false};  // frame loop: the head-tracked view is up (not the menu screen)
 
+// s11n: first person (L2 toggles, only while a course is shown). CT_VR_FP=0: L2 goes to the game as before.
+// The course is drawn life-size around the player: units per metre = Toad's eye height (CT_VR_FP_EYE game units
+// above his feet) / the player's standing eye height above the floor (from a STAGE / LOCAL_FLOOR space when the
+// runtime has one, else CT_VR_FP_PLAYER_EYE metres); CT_VR_FP_UNITS overrides the result. Toad's feet are held on
+// the floor point under the player's head at toggle time, every frame (CT_VR_FP_SMOOTH: weight of the old value
+// per 60 Hz frame, 0 = off), and CT_VR_FP_FORWARD moves the eye ahead of Toad along the game camera's horizontal view.
+const bool g_fpAllowed = !env_off("CT_VR_FP");
+double fp_env(const char* name, double def, double lo, double hi) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return def;
+    const double v = std::atof(e);
+    return v >= lo && v <= hi ? v : def;
+}
+// s11q: Toad's eye height in game units above his feet: default 95; L1/R1 change it live in first person (30..200, ~40 units/s) and the
+// value is kept in save/ct_vr_fp.txt; CT_VR_FP_EYE overrides what the file says at start.
+const char* const kFpFile = "save/ct_vr_fp.txt";
+double fp_eye_start() {
+    double v = 95.0;
+    if (FILE* f = std::fopen(kFpFile, "r")) {
+        double r = 0.0;
+        const int n = std::fscanf(f, "%lf", &r);
+        std::fclose(f);
+        if (n == 1 && r >= 30.0 && r <= 200.0) v = r;
+    }
+    return fp_env("CT_VR_FP_EYE", v, 10.0, 400.0);
+}
+std::atomic<double> g_fpEye{fp_eye_start()};
+const double g_fpPlayerEye = fp_env("CT_VR_FP_PLAYER_EYE", 1.6, 0.5, 2.5);
+const double g_fpUnitsEnv = fp_env("CT_VR_FP_UNITS", 0.0, 5.0, 100000.0);
+const double g_fpSmooth = fp_env("CT_VR_FP_SMOOTH", 0.2, 0.0, 0.95);
+const double g_fpForward = fp_env("CT_VR_FP_FORWARD", 0.0, -500.0, 500.0);
+// s11r: the eye (held point) sits CT_VR_FP_FACE_FORWARD game units ahead of Toad's feet along Toad's own horizontal facing (needs a known
+// pose keeper type, see ct_toad_front in ct_frame.cpp); the facing is smoothed as an angle, CT_VR_FP_FACE_SMOOTH = weight of the old
+// angle per 60 Hz frame. The view itself never turns with Toad.
+const double g_fpFaceForward = fp_env("CT_VR_FP_FACE_FORWARD", 35.0, -100.0, 200.0);
+const double g_fpFaceSmooth = fp_env("CT_VR_FP_FACE_SMOOTH", 0.7, 0.0, 0.95);
+// s11p: near plane while first person is on, metres (CT_VR_FP_NEAR; 0 = the game's own near). At ~37 units/m the game's near of
+// 100 units is 2.7 m and cut away everything close; 0.1 m is about 3.75 units.
+const double g_fpNear = fp_env("CT_VR_FP_NEAR", 0.1, 0.0, 5.0);
+struct FpState {
+    double units = 0.0, playerEye = 0.0, table[3] = {0, 0, 0}, feet[3] = {0, 0, 0};
+    bool feetSet = false;
+    unsigned long long feetFrame = 0;
+    double faceAng = 0.0;  // s11r: smoothed facing as atan2(x, z)
+    bool faceSet = false;
+    unsigned long long faceFrame = 0;
+    int missing = 0;
+};
+FpState g_fp;
+std::mutex g_fpMutex;
+std::atomic<bool> g_fpOn{false};
+std::atomic<double> g_headFloorY{-1.0};  // frame loop: the eyes' height above the floor space's floor, -1 = unknown
+XrSpace g_floorSpace = XR_NULL_HANDLE;
+void fp_leave(const char* why);
+
+// s11o: touch cursor (Xbox-style pad). Hold ZR: the right stick moves a cursor over the GamePad picture, the pad's "A" held is a touch.
+// CT_VR_TOUCH_CURSOR=0: off. CT_VR_TOUCH_SPEED: picture widths per second at full stick (default 1/1.2). CT_VR_TOUCH_DEPTH: metres in front
+// of the head at which the cursor is drawn (default 1.5). CT_VR_TOUCH_BUTTON=<hex VPAD bit>: the touch button (default: the one the
+// controls mapping gives the pad's bottom button, by default VPAD B 0x4000).
+const bool g_touchCursor = !env_off("CT_VR_TOUCH_CURSOR");
+const double g_touchSpeed = fp_env("CT_VR_TOUCH_SPEED", 1.0 / 1.2, 0.05, 10.0);
+const double g_touchDepth = fp_env("CT_VR_TOUCH_DEPTH", 1.5, 0.3, 10.0);
+// s11q: CT_VR_TOUCH_RECENTRE=0: the cursor stays where it was between uses (default: back to the middle at each ZR press).
+// CT_VR_TOUCH_HEADFOLLOW 0..1 (default 0.5): how much of a head turn the cursor goes with (1 = fixed in the picture as before, 0 = fixed in the world).
+const bool g_touchRecentre = !env_off("CT_VR_TOUCH_RECENTRE");
+const double g_touchFollow = fp_env("CT_VR_TOUCH_HEADFOLLOW", 0.5, 0.0, 1.0);
+std::atomic<bool> g_curOn{false};    // ct_xr_pad (game thread): cursor mode is on
+std::atomic<bool> g_curDown{false};  // the touch button is held in cursor mode
+std::atomic<float> g_curU{0.5f}, g_curV{0.5f};  // the cursor on the GamePad picture, 0..1 from the top left
+uint32_t touch_button_bit() {
+    if (const char* e = std::getenv("CT_VR_TOUCH_BUTTON")) {
+        const unsigned long v = std::strtoul(e, nullptr, 16);
+        if (v) return uint32_t(v);
+    }
+    for (int a = input_map::kA; a <= input_map::kY; ++a)
+        if (input_map::face_input(a) == input_map::kPadA) {
+            const uint32_t bit = input_map::action_bit(a);
+            if (bit) return bit;
+        }
+    return 0x4000u;
+}
+
 // up to three numbers, comma-separated, from an environment variable
 void env_numbers(const char* name, double* out, int count) {
     const char* e = std::getenv(name);
@@ -652,6 +735,7 @@ void size_controls(double seconds) {
     push = std::fabs(push) < 0.25 ? 0.0 : (push - (push > 0 ? 0.25 : -0.25)) / 0.75;
     if (key_down(0x21 /* VK_PRIOR */)) push = 1.0;
     if (key_down(0x22 /* VK_NEXT */)) push = -1.0;
+    if (g_fpOn.load()) push = 0.0;  // s11n: the size is fixed in first person
     const double step = std::exp(0.6 * push * std::fmin(seconds, 0.05));
     if (reset) {
         g_unitsPerMetre = g_defaultUnits;  // s10d: the same as each course starts at (was 3000)
@@ -670,6 +754,44 @@ void size_controls(double seconds) {
             g_reach.load(), g_screenScale.load());
         save_scale();
     }
+}
+
+// s11n, frame loop: the eyes' height above the floor, from a floor-anchored reference space (LOCAL_FLOOR, else
+// STAGE; tried once). `li` is the locate info of this frame's views (copied, its space replaced).
+void fp_measure_floor(XrViewLocateInfo li) {
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        const XrReferenceSpaceType kinds[2] = {XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR, XR_REFERENCE_SPACE_TYPE_STAGE};
+        const char* names[2] = {"LOCAL_FLOOR", "STAGE"};
+        for (int i = 0; i < 2 && g_floorSpace == XR_NULL_HANDLE; ++i) {
+            XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+            rs.referenceSpaceType = kinds[i];
+            rs.poseInReferenceSpace.orientation.w = 1;
+            const XrResult r = xrCreateReferenceSpace(g.session, &rs, &g_floorSpace);
+            if (XR_SUCCEEDED(r)) {
+                vr_logf("[ct fp] floor reference space: %s", names[i]);
+            } else {
+                g_floorSpace = XR_NULL_HANDLE;
+                vr_logf("[ct fp] no %s reference space (XrResult %d)", names[i], int(r));
+            }
+        }
+        if (g_floorSpace == XR_NULL_HANDLE)
+            vr_logf("[ct fp] no floor space: the player's eye height will be CT_VR_FP_PLAYER_EYE = %.2f m", g_fpPlayerEye);
+    }
+    if (g_floorSpace == XR_NULL_HANDLE) {
+        g_headFloorY = -1.0;
+        return;
+    }
+    li.space = g_floorSpace;
+    XrViewState vs{XR_TYPE_VIEW_STATE};
+    XrView v2[2]{{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+    uint32_t n = 0;
+    const XrViewStateFlags tracked = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+    if (XR_SUCCEEDED(xrLocateViews(g.session, &li, &vs, 2, &n, v2)) && n == 2 && (vs.viewStateFlags & tracked) == tracked)
+        g_headFloorY = 0.5 * (double(v2[0].pose.position.y) + double(v2[1].pose.position.y));
+    else
+        g_headFloorY = -1.0;
 }
 
 const char* result_text(XrResult r) {
@@ -971,6 +1093,7 @@ void frame_loop() {
                         g_layout.hudOn ? "on" : "off", g_layout.hud[0], g_layout.hud[1],
                         g_sharedFov ? "both eyes draw one shared frustum" : "each eye draws its own frustum");
                 }
+                if (g_fpAllowed && g_showingCourse.load()) fp_measure_floor(li);  // s11n
                 std::lock_guard<std::mutex> lock(g.poseMutex);
                 g.latest.valid = true;
                 for (int i = 0; i < 2; ++i) {
@@ -981,6 +1104,7 @@ void frame_loop() {
                     g.recentre = false;
                     g_anchorReset.store(true, std::memory_order_relaxed);  // and the course back onto the camera's target
                     set_reference(g.latest);
+                    fp_leave("the view was recentred");  // s11n: the player's floor point is in the old reference
                     vr_logf("[ct vr] recentred: head at (%.2f, %.2f, %.2f) m, turned %.0f degrees", g.refPos[0], g.refPos[1],
                         g.refPos[2], degrees(float(std::atan2(g.refSin, g.refCos))));
                 }
@@ -1376,6 +1500,61 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
 }
 }  // namespace
 
+namespace {
+// s11o, render thread: where the cursor goes in each eye image (pixels). The GamePad picture is view 0: the head's place with the
+// left eye's turn and the game lens (the frustum both eye images were drawn with, recorded.eye[e].fov); the touch picks what is at
+// (u,v) of it. The point is placed g_touchDepth metres from the head along that direction and each eye sees it from where it is
+// (so both eyes see it at one depth). A flat picture: the same pixel in both eyes.
+void cursor_pixels(bool flat, bool* ok, long* px, long* py) {
+    const double u = g_curU.load(), v = g_curV.load(), W = double(g.width), H = double(g.height);
+    ok[0] = ok[1] = false;
+    const ViewSet& rec = g.recorded;
+    if (!flat && rec.valid) {
+        double tl[2], tr[2], tu[2], td[2], m[2][9], p[2][3];
+        bool good = true;
+        for (int e = 0; e < 2; ++e) {
+            tl[e] = std::tan(rec.eye[e].fov.angleLeft);
+            tr[e] = std::tan(rec.eye[e].fov.angleRight);
+            tu[e] = std::tan(rec.eye[e].fov.angleUp);
+            td[e] = std::tan(rec.eye[e].fov.angleDown);
+            good = good && tr[e] - tl[e] > 0.1 && tu[e] - td[e] > 0.1;
+            rotation(rec.eye[e].pose.orientation, m[e]);
+            p[e][0] = rec.eye[e].pose.position.x;
+            p[e][1] = rec.eye[e].pose.position.y;
+            p[e][2] = rec.eye[e].pose.position.z;
+        }
+        if (good) {
+            double d[3] = {tl[0] + u * (tr[0] - tl[0]), tu[0] - v * (tu[0] - td[0]), -1.0};
+            const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            for (double& c : d) c /= n;
+            double pt[3];
+            for (int k = 0; k < 3; ++k)
+                pt[k] = 0.5 * (p[0][k] + p[1][k]) + g_touchDepth * (m[0][3 * k] * d[0] + m[0][3 * k + 1] * d[1] + m[0][3 * k + 2] * d[2]);
+            bool both = true;
+            long qx[2] = {0, 0}, qy[2] = {0, 0};
+            for (int e = 0; e < 2; ++e) {
+                double w[3], ve[3];
+                for (int k = 0; k < 3; ++k) w[k] = pt[k] - p[e][k];
+                for (int i = 0; i < 3; ++i) ve[i] = m[e][i] * w[0] + m[e][3 + i] * w[1] + m[e][6 + i] * w[2];  // M^T w
+                if (!(ve[2] < -0.05)) { both = false; break; }
+                const double tx = ve[0] / -ve[2], ty = ve[1] / -ve[2];
+                qx[e] = std::lround((tx - tl[e]) / (tr[e] - tl[e]) * W);
+                qy[e] = std::lround((tu[e] - ty) / (tu[e] - td[e]) * H);
+            }
+            if (both) {
+                for (int e = 0; e < 2; ++e) { ok[e] = true; px[e] = qx[e]; py[e] = qy[e]; }
+                return;
+            }
+        }
+    }
+    for (int e = 0; e < 2; ++e) {
+        ok[e] = true;
+        px[e] = std::lround(u * W);
+        py[e] = std::lround(v * H);
+    }
+}
+}  // namespace
+
 // backend.cpp present(), TV screen, after its composition is recorded (render thread): blit each eye's
 // finished picture into that eye's swapchain image, in the renderer's command buffer.
 void ct_xr_record() {
@@ -1493,6 +1672,30 @@ void ct_xr_record() {
         source[0] = source[1];
         extent[0] = extent[1];
     }
+    // s11o: the touch cursor, drawn into the eye images after the blit (staging buffer: a block of black and a block of yellow pixels)
+    bool curOk[2]{false, false};
+    long curX[2]{0, 0}, curY[2]{0, 0};
+    static gfxvk::Buffer cursorBuf;
+    static VkFormat cursorBufFormat = VK_FORMAT_UNDEFINED;
+    constexpr VkDeviceSize kCursorBlock = 128 * 128 * 4;
+    if (g_touchCursor && g_curOn.load()) {
+        cursor_pixels(flatPicture, curOk, curX, curY);
+        if (!cursorBuf.buffer)
+            cursorBuf = gfxvk::create_buffer(2 * kCursorBlock, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (cursorBuf.mapped && cursorBufFormat != g.format) {
+            cursorBufFormat = g.format;
+            const bool bgra = g.format == VK_FORMAT_B8G8R8A8_SRGB || g.format == VK_FORMAT_B8G8R8A8_UNORM;
+            const uint8_t yellow[4] = {uint8_t(bgra ? 0 : 255), 225, uint8_t(bgra ? 255 : 0), 255};
+            const uint8_t black[4] = {0, 0, 0, 255};
+            uint8_t* mem = static_cast<uint8_t*>(cursorBuf.mapped);
+            for (VkDeviceSize i = 0; i < kCursorBlock; i += 4) {
+                std::memcpy(mem + i, black, 4);
+                std::memcpy(mem + kCursorBlock + i, yellow, 4);
+            }
+        }
+        if (!cursorBuf.mapped) curOk[0] = curOk[1] = false;
+    }
     for (int eye = 0; eye < 2; ++eye) {
         transition_image(source[eye], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_ACCESS_TRANSFER_READ_BIT);
@@ -1513,6 +1716,53 @@ void ct_xr_record() {
         blit.dstOffsets[1] = {int32_t(g.width), int32_t(g.height), 1};
         record::vkCmdBlitImage(cmd, source[eye]->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        if (curOk[eye]) {
+            // s11o: black outline first, then the yellow reticle on it (a barrier between each write to the same pixels)
+            const int W = int(g.width), Hh = int(g.height);
+            const int S = std::min(50, std::max(14, W / 90)), half = S / 2, th = std::max(2, S / 8), ol = std::max(1, th / 2);  // s11q: half the size
+            const int cx = int(curX[eye]), cy = int(curY[eye]);
+            auto rect = [&](std::vector<VkBufferImageCopy>& v, VkDeviceSize off, int x0, int y0, int x1, int y1) {
+                x0 = std::max(x0, 0); y0 = std::max(y0, 0); x1 = std::min(x1, W); y1 = std::min(y1, Hh);
+                if (x1 <= x0 || y1 <= y0) return;
+                VkBufferImageCopy c{};
+                c.bufferOffset = off;
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.imageOffset = {x0, y0, 0};
+                c.imageExtent = {uint32_t(x1 - x0), uint32_t(y1 - y0), 1};
+                v.push_back(c);
+            };
+            auto frame = [&](std::vector<VkBufferImageCopy>& v, VkDeviceSize off, int h, int t) {
+                rect(v, off, cx - h, cy - h, cx + h, cy - h + t);
+                rect(v, off, cx - h, cy + h - t, cx + h, cy + h);
+                rect(v, off, cx - h, cy - h + t, cx - h + t, cy + h - t);
+                rect(v, off, cx + h - t, cy - h + t, cx + h, cy + h - t);
+            };
+            VkImageMemoryBarrier w = b;
+            w.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            w.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            w.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            w.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            std::vector<VkBufferImageCopy> dark, bright;
+            frame(dark, 0, half + ol, th + 2 * ol);
+            rect(dark, 0, cx - 2, cy - 2, cx + 3, cy + 3);
+            frame(bright, kCursorBlock, half, th);
+            rect(bright, kCursorBlock, cx - 1, cy - 1, cx + 2, cy + 2);
+            record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &w);
+            if (!dark.empty())
+                record::vkCmdCopyBufferToImage(cmd, cursorBuf.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(dark.size()), dark.data());
+            record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &w);
+            if (!bright.empty())
+                record::vkCmdCopyBufferToImage(cmd, cursorBuf.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(bright.size()), bright.data());
+            static int told = 0;
+            static long lastX = -1, lastY = -1;
+            if (eye == 0 && told < 12 && (std::labs(curX[0] - lastX) > 150 || std::labs(curY[0] - lastY) > 150)) {
+                ++told;
+                lastX = curX[0];
+                lastY = curY[0];
+                vr_logf("[ct touch] cursor drawn at eye pixels left (%ld, %ld) right (%ld, %ld) of %ux%u (%s)", curX[0], curY[0], curX[1], curY[1],
+                    g.width, g.height, flatPicture ? "flat picture: same pixel" : "head-tracked: one depth for both eyes");
+            }
+        }
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;  // as the runtime takes it back
         b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1663,10 +1913,19 @@ bool current_frame(ViewSet& v, CtVrFrame& frame) {
         eyes[e].tanDown = std::tan(v.eye[e].fov.angleDown);
     }
     frame.unitsPerMetre = g_unitsPerMetre.load();
+    frame.nearUnits = 0.0;  // s11p: only first person sets it
     frame.level = g_level;
     frame.table[0] = 0;
     frame.table[1] = -g_layout.table[1] * g_reach.load() + height_offset();  // s10d: + the L1/R1 offset
     frame.table[2] = -g_layout.table[0] * g_reach.load();
+    if (g_fpOn.load(std::memory_order_relaxed)) {  // s11n: first person: life-size, the player's floor point
+        std::lock_guard<std::mutex> fl(g_fpMutex);
+        if (g_fp.units > 0.0) {
+            frame.unitsPerMetre = g_fp.units;
+            for (int k = 0; k < 3; ++k) frame.table[k] = g_fp.table[k];
+            if (g_fpNear > 0.0) frame.nearUnits = g_fpNear * g_fp.units;  // s11p
+        }
+    }
     frame.hud = g_layout.hudOn;
     frame.hudCentre[0] = 0;
     frame.hudCentre[1] = g_layout.hud[2];
@@ -1750,6 +2009,7 @@ void ct_xr_game_frame() {
 int ct_toad_positions(float (*out)[3], int max);
 bool ct_toad_scene_active();  // s10d (ct_frame.cpp)
 bool ct_iris_now(double* point);  // session 8l (ct_frame.cpp)
+bool ct_toad_front(float* fx, float* fz);  // s11r (ct_frame.cpp)
 unsigned long long ct_iris_serial();  // session 8n (ct_frame.cpp)
 namespace {
 const bool g_startOnToad = [] { const char* e = std::getenv("CT_VR_START"); return !(e && !std::strcmp(e, "middle")); }();
@@ -1781,7 +2041,173 @@ bool toad_point(double* at) {
     at[2] = pos[0][2];
     return std::isfinite(at[0]) && std::isfinite(at[1]) && std::isfinite(at[2]);
 }
+// ---- s11n: first person ----
+// Captain Toad's feet (player 0), game world units.
+bool fp_toad_feet(double* out) {
+    float pos[4][3];
+    if (ct_toad_positions(pos, 4) < 1) return false;
+    for (int k = 0; k < 3; ++k) out[k] = pos[0][k];
+    return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+}
+// the middle between the eyes in the reference frame (what current_frame calls head), metres
+bool fp_head_now(double* head) {
+    std::lock_guard<std::mutex> lock(g.poseMutex);
+    if (!g.latest.valid) return false;
+    const auto& a = g.latest.eye[0].pose.position;
+    const auto& b = g.latest.eye[1].pose.position;
+    const double d[3] = {0.5 * (a.x + b.x) - g.refPos[0], 0.5 * (a.y + b.y) - g.refPos[1], 0.5 * (a.z + b.z) - g.refPos[2]};
+    head[0] = g.refCos * d[0] - g.refSin * d[2];
+    head[1] = d[1];
+    head[2] = g.refSin * d[0] + g.refCos * d[2];
+    return true;
+}
+// s11q, game thread: the head as view 0 has it (the newest located left eye, the pose view 0 is driven by): where it looks, as yaw (to the
+// left positive) and pitch (up positive) in radians, and the tangent widths of view 0's frustum (what the cursor's u,v run over).
+bool head_view0(double* yaw, double* pitch, double* tanW, double* tanH) {
+    std::lock_guard<std::mutex> lock(g.poseMutex);
+    if (!g.latest.valid) return false;
+    double m[9];
+    rotation(g.latest.eye[0].pose.orientation, m);
+    const double fx = -m[2], fy = -m[5], fz = -m[8];  // the viewing direction (-z of the eye)
+    *yaw = std::atan2(-fx, -fz);
+    *pitch = std::asin(std::fmin(1.0, std::fmax(-1.0, fy)));
+    const XrFovf& f = g.latest.eye[0].fov;
+    *tanW = std::tan(f.angleRight) - std::tan(f.angleLeft);
+    *tanH = std::tan(f.angleUp) - std::tan(f.angleDown);
+    return *tanW > 0.1 && *tanH > 0.1;
+}
+// s11q: L1/R1 in first person (dir +1 = eye up): Toad's eye height in game units; units per metre follow, the floor stays where it is
+void fp_eye_change(double delta) {
+    const double e = std::fmin(200.0, std::fmax(30.0, g_fpEye.load() + delta));
+    g_fpEye = e;
+    if (g_fpUnitsEnv > 0.0) return;
+    std::lock_guard<std::mutex> l(g_fpMutex);
+    if (g_fp.units > 0.0 && g_fp.playerEye > 0.0) g_fp.units = e / g_fp.playerEye;
+}
+void fp_eye_save() {
+    if (FILE* f = std::fopen(kFpFile, "w")) {
+        std::fprintf(f, "%.1f\n", g_fpEye.load());
+        std::fclose(f);
+    }
+}
+void fp_leave(const char* why) {
+    if (!g_fpOn.exchange(false)) return;
+    vr_logf("[ct fp] first person OFF: %s; the course view is back as before (height offset %+.2f m kept)", why, g_heightOffset.load());
+}
+void fp_enter() {
+    double feet[3], head[3];
+    if (!fp_toad_feet(feet)) {
+        vr_logf("[ct fp] first person not started: Captain Toad's position is not available");
+        return;
+    }
+    if (!fp_head_now(head)) {
+        vr_logf("[ct fp] first person not started: no head pose yet");
+        return;
+    }
+    double eye = g_headFloorY.load();
+    const char* src = "the floor space";
+    if (!(eye > 0.3 && eye < 2.6)) {
+        eye = g_fpPlayerEye;
+        src = "CT_VR_FP_PLAYER_EYE (no floor space)";
+    }
+    const double units = g_fpUnitsEnv > 0.0 ? g_fpUnitsEnv : g_fpEye.load() / eye;
+    {
+        std::lock_guard<std::mutex> l(g_fpMutex);
+        g_fp.units = units;
+        g_fp.playerEye = eye;  // s11q: for the live eye-height change
+        g_fp.table[0] = head[0];
+        g_fp.table[1] = head[1] - eye;  // the floor under the head
+        g_fp.table[2] = head[2];
+        for (int k = 0; k < 3; ++k) g_fp.feet[k] = feet[k];
+        g_fp.feetSet = true;
+        g_fp.feetFrame = 0;
+        g_fp.faceSet = false;
+        g_fp.faceFrame = 0;
+        g_fp.missing = 0;
+    }
+    g_fpOn = true;
+    vr_logf("[ct fp] first person ON: %.1f game units to a metre (%s; player's eye %.2f m from %s; Toad's eye %.0f units), "
+        "Toad's feet (%.0f, %.0f, %.0f) on the floor point (%.2f, %.2f, %.2f) m, smoothing %.2f, forward %.0f units; "
+        "L1/R1 height ignored until it is off",
+        units, g_fpUnitsEnv > 0.0 ? "CT_VR_FP_UNITS" : "eye units / player's eye", eye, src, g_fpEye.load(), feet[0], feet[1], feet[2],
+        head[0], head[1] - eye, head[2], g_fpSmooth, g_fpForward);
+    {
+        float fx, fz;
+        const bool ok = ct_toad_front(&fx, &fz);
+        vr_logf("[ct fp] eye forward along Toad's facing: %.0f units (CT_VR_FP_FACE_FORWARD), facing smoothing %.2f (CT_VR_FP_FACE_SMOOTH); "
+            "Toad's facing now %s (%.1f deg)", g_fpFaceForward, g_fpFaceSmooth, ok ? "known" : "NOT known, no shift",
+            ok ? std::atan2(double(fx), double(fz)) * 180.0 / 3.14159265358979323846 : 0.0);
+    }
+}
+// ct_xr_pad every VPADRead: leave when the course is off screen or Toad's position stays unavailable (30 reads of grace)
+void fp_tick() {
+    if (!g_fpOn.load()) return;
+    double feet[3];
+    const bool showing = g_showingCourse.load();
+    const bool toad = showing && fp_toad_feet(feet);
+    bool leave = false;
+    {
+        std::lock_guard<std::mutex> l(g_fpMutex);
+        if (toad) g_fp.missing = 0;
+        else leave = ++g_fp.missing > 30;
+    }
+    if (leave) fp_leave(showing ? "Captain Toad's position is gone" : "the course is not on screen");
+}
+// the camera hook (game thread, g_drivenMutex held): Toad's feet, smoothed once per game frame; false: not in first person
+bool fp_feet_smoothed(unsigned long long frame, double* out) {
+    std::lock_guard<std::mutex> l(g_fpMutex);
+    if (!g_fp.feetSet) return false;
+    if (g_fp.feetFrame != frame) {
+        double raw[3];
+        if (fp_toad_feet(raw)) {
+            const unsigned long long n = g_fp.feetFrame && frame > g_fp.feetFrame ? std::min<unsigned long long>(frame - g_fp.feetFrame, 6) : 6;
+            double jump = 0;
+            for (int k = 0; k < 3; ++k) jump += (raw[k] - g_fp.feet[k]) * (raw[k] - g_fp.feet[k]);
+            const double w = g_fpSmooth > 0.0 && std::sqrt(jump) < 1500.0 ? std::pow(g_fpSmooth, double(n)) : 0.0;
+            for (int k = 0; k < 3; ++k) g_fp.feet[k] = w * g_fp.feet[k] + (1.0 - w) * raw[k];
+        }
+        g_fp.feetFrame = frame;
+    }
+    for (int k = 0; k < 3; ++k) out[k] = g_fp.feet[k];
+    return true;
+}
+// s11r, camera hook (game thread): Toad's facing, smoothed as an angle once per game frame; false: not known (no shift)
+bool fp_face_smoothed(unsigned long long frame, double* fx, double* fz) {
+    std::lock_guard<std::mutex> l(g_fpMutex);
+    if (g_fp.faceFrame != frame) {
+        float rx, rz;
+        if (ct_toad_front(&rx, &rz)) {
+            const double raw = std::atan2(double(rx), double(rz));
+            if (!g_fp.faceSet) {
+                g_fp.faceAng = raw;
+                g_fp.faceSet = true;
+            } else {
+                const double pi = 3.14159265358979323846;
+                const unsigned long long n = g_fp.faceFrame && frame > g_fp.faceFrame ? std::min<unsigned long long>(frame - g_fp.faceFrame, 6) : 6;
+                double d = raw - g_fp.faceAng;
+                while (d > pi) d -= 2.0 * pi;
+                while (d < -pi) d += 2.0 * pi;
+                const double w = std::pow(g_fpFaceSmooth, double(n));
+                g_fp.faceAng += (1.0 - w) * d;
+            }
+        } else {
+            g_fp.faceSet = false;  // lost: the next valid reading starts fresh
+        }
+        g_fp.faceFrame = frame;
+    }
+    if (!g_fp.faceSet) return false;
+    *fx = std::sin(g_fp.faceAng);
+    *fz = std::cos(g_fp.faceAng);
+    return true;
+}
 }  // namespace
+// s11p: the near plane wanted now, game units (0: none; the game's own). Game thread (ct_frame.cpp ct_write_lens).
+double ct_xr_fp_near_units(double* metres) {
+    if (!(g_fpNear > 0.0) || !g_fpOn.load(std::memory_order_relaxed)) return 0.0;
+    std::lock_guard<std::mutex> fl(g_fpMutex);
+    if (metres) *metres = g_fpNear;
+    return g_fp.units > 0.0 ? g_fpNear * g_fp.units : 0.0;
+}
 int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     static const int mode = [] {
         const char* e = std::getenv("CT_VR_DRIVE");
@@ -2069,6 +2495,29 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             }
         }
     }
+    if (g_fpOn.load(std::memory_order_relaxed)) {
+        // s11n first person: Toad's (smoothed) feet are the held point, at the floor point under the player's head
+        // (g_gameFrame carries the life-size units and that table point, see current_frame); the eye may sit
+        // CT_VR_FP_FORWARD units ahead of him along the game camera's horizontal view. R (the head's turn) is untouched.
+        double feet[3];
+        if (fp_feet_smoothed(g_gameFrames, feet)) {
+            {  // s11r: ahead of Toad along his own facing (world horizontal), when the facing is known
+                double fx, fz;
+                if (g_fpFaceForward != 0.0 && fp_face_smoothed(g_gameFrames, &fx, &fz)) {
+                    feet[0] += fx * g_fpFaceForward;
+                    feet[2] += fz * g_fpFaceForward;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> fl(g_fpMutex);
+                g_gameFrame.unitsPerMetre = g_fp.units;
+                for (int k = 0; k < 3; ++k) g_gameFrame.table[k] = g_fp.table[k];
+            }
+            for (int r = 0; r < 3; ++r)
+                held[r] = double(view[4 * r]) * feet[0] + double(view[4 * r + 1]) * feet[1] + double(view[4 * r + 2]) * feet[2] +
+                          double(view[4 * r + 3]) - g_fpForward * level[6 + r];
+        }
+    }
     const double head[3] = {0.5 * (f.eye[0].pos[0] + f.eye[1].pos[0]), 0.5 * (f.eye[0].pos[1] + f.eye[1].pos[1]),
                             0.5 * (f.eye[0].pos[2] + f.eye[1].pos[2])};
     double rot[9];
@@ -2330,6 +2779,10 @@ void ct_xr_shutdown() {
         xrq::fence = VK_NULL_HANDLE;
         xrq::sem = VK_NULL_HANDLE;
     }
+    if (g_floorSpace) {
+        xrDestroySpace(g_floorSpace);
+        g_floorSpace = XR_NULL_HANDLE;
+    }
     if (g.local) xrDestroySpace(g.local);
     if (g.session) xrDestroySession(g.session);
     xrDestroyInstance(g.instance);
@@ -2363,6 +2816,9 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
     if (!g.running) {
         g_stickY = 0.0f;
         g_stickPressed = false;
+        g_curOn = false;  // s11o
+        g_curDown = false;
+        if (g_fpOn.load()) fp_leave("VR is not running");
         return;
     }
     const bool pressed = (*buttons & 0x00040000u) != 0;  // input.h kStickL: the left stick pressed in
@@ -2370,9 +2826,89 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
     if (!told) {
         told = true;
         LOG("[ct follow] CT_VR_TOAD_FOLLOW %s (follow starts %s; L3 tap toggles; dead zone %.0f units, time constant %.2f s); "
-            "[ct height] CT_VR_PAD_HEIGHT %s (L1 lower, R1 raise, 0.3 m/s; offset %+.2f m)",
+            "[ct height] CT_VR_PAD_HEIGHT %s (R1 raise view / course down, L1 lower view / course up, 0.3 m/s; offset %+.2f m)",
             g_followAllowed ? "on" : "off", g_followOn.load() ? "on" : "off", g_followDead, g_followTau, g_padHeight ? "on" : "off",
             g_heightOffset.load());
+        LOG("[ct fp] CT_VR_FP %s (L2 toggles first person in a course; L1/R1 there = eye down/up (30..200, kept in save/ct_vr_fp.txt); Toad's eye %.0f units, player's eye %.2f m if no floor space, "
+            "units override %.1f, smoothing %.2f, forward %.0f units)",
+            g_fpAllowed ? "on" : "off", g_fpEye.load(), g_fpPlayerEye, g_fpUnitsEnv, g_fpSmooth, g_fpForward);
+        LOG("[ct touch] CT_VR_TOUCH_CURSOR %s (hold ZR: right stick moves the cursor, the pad's bottom button or L1 = touch; speed %.2f picture widths/s, "
+            "cursor drawn %.1f m in front of the head; recentre at each ZR press %s; head follow %.2f)", g_touchCursor ? "on" : "off", g_touchSpeed,
+            g_touchDepth, g_touchRecentre ? "on" : "off", g_touchFollow);
+    }
+    {  // s11o: hold ZR (kZR 0x40) = cursor mode: the right stick moves the cursor, the touch button (A) held = touch. The game sees none of the three.
+        static bool wasOn = false, wasDown = false;
+        static uint32_t abit = 0x4000u;
+        static int lines = 0;
+        static bool havePrev = false;  // s11q: head baseline for the damping
+        static double prevYaw = 0.0, prevPitch = 0.0;
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::fmin(std::chrono::duration<double>(now - last).count(), 0.05);
+        last = now;
+        if (g_touchCursor && (*buttons & 0x40u) != 0) {
+            if (!wasOn) {
+                abit = touch_button_bit();
+                havePrev = false;
+                if (g_touchRecentre) {
+                    g_curU = 0.5f;
+                    g_curV = 0.5f;
+                }
+                if (lines < 200) {
+                    ++lines;
+                    LOG("[ct touch] cursor mode ON (cursor at %.2f, %.2f; touch button VPAD bit 0x%04X)", g_curU.load(), g_curV.load(), abit);
+                }
+            }
+            const bool a = (*buttons & (abit | 0x20u)) != 0;  // s11q: the bottom button or L1
+            {   // s11q: the cursor goes with only part (CT_VR_TOUCH_HEADFOLLOW) of a head turn: shift it back by the rest, in view 0's picture units
+                double yaw, pitch, tw, th;
+                if (head_view0(&yaw, &pitch, &tw, &th)) {
+                    if (havePrev) {
+                        double dy = yaw - prevYaw;
+                        if (dy > 3.14159265358979) dy -= 6.28318530717959;
+                        if (dy < -3.14159265358979) dy += 6.28318530717959;
+                        const double dp = pitch - prevPitch;
+                        if (std::fabs(dy) < 1.0 && std::fabs(dp) < 1.0) {
+                            const double k = 1.0 - g_touchFollow;
+                            g_curU = float(std::fmin(1.0, std::fmax(0.0, double(g_curU.load()) + k * std::tan(dy) / tw)));
+                            g_curV = float(std::fmin(1.0, std::fmax(0.0, double(g_curV.load()) + k * std::tan(dp) / th)));
+                        }
+                    }
+                    prevYaw = yaw;
+                    prevPitch = pitch;
+                    havePrev = true;
+                } else {
+                    havePrev = false;
+                }
+            }
+            auto dead = [](float x) {
+                const float m = std::fabs(x);
+                return m < 0.15f ? 0.0f : std::copysign((m - 0.15f) / 0.85f, x);
+            };
+            g_curU = float(std::fmin(1.0, std::fmax(0.0, double(g_curU.load()) + dead(*rx) * g_touchSpeed * dt)));
+            g_curV = float(std::fmin(1.0, std::fmax(0.0, double(g_curV.load()) - dead(*ry) * g_touchSpeed * dt)));
+            *buttons &= ~(0x40u | 0x20u | abit);  // s11q: L1 too: it is the touch now, not the eye/height button
+            *rx = 0.0f;
+            *ry = 0.0f;
+            g_curOn = true;
+            g_curDown = a;
+            if (a != wasDown && lines < 200) {
+                ++lines;
+                LOG("[ct touch] touch %s at %.3f, %.3f", a ? "DOWN" : "UP", g_curU.load(), g_curV.load());
+            }
+            wasDown = a;
+            wasOn = true;
+        } else {
+            if (wasOn && lines < 200) {
+                ++lines;
+                if (wasDown) LOG("[ct touch] touch UP at %.3f, %.3f (cursor mode ended)", g_curU.load(), g_curV.load());
+                LOG("[ct touch] cursor mode OFF");
+            }
+            wasOn = wasDown = false;
+            havePrev = false;
+            g_curOn = false;
+            g_curDown = false;
+        }
     }
     {  // s10d: L3 pressed and released without the right stick moving toggles the follow; with the stick it adjusts the reach as before
         static bool was = false, moved = false;
@@ -2385,16 +2921,43 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
         }
         was = pressed;
     }
-    {  // s10d: L1 (kL 0x20) lowers, R1 (kR 0x10) raises the course while held; the game does not see them (only while the course is shown)
+    {  // s11n: L2 (kZL 0x80) toggles first person (rising edge); the game does not see it while a course is shown
+        static bool was = false;
+        if (g_fpAllowed && g_showingCourse.load()) {
+            const bool zl = (*buttons & 0x80u) != 0;
+            if (zl && !was) {
+                if (g_fpOn.load()) fp_leave("L2 pressed");
+                else fp_enter();
+            }
+            was = zl;
+            *buttons &= ~0x80u;
+        } else {
+            was = false;
+        }
+        fp_tick();
+    }
+    {  // s10d/s11n: R1 (kR 0x10) raises the viewpoint (the course goes down), L1 (kL 0x20) lowers it (the course goes up) while held; the game does not see them (only while the course is shown). The saved offset is the course's.
         static auto last = std::chrono::steady_clock::now();
-        static bool changing = false;
+        static bool changing = false, eyeChanging = false;
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::fmin(std::chrono::duration<double>(now - last).count(), 0.05);
         last = now;
-        int dir = 0;
+        int dir = 0, eyeDir = 0;
         if (g_padHeight && g_showingCourse) {
-            dir = ((*buttons & 0x10u) ? 1 : 0) - ((*buttons & 0x20u) ? 1 : 0);
+            dir = ((*buttons & 0x20u) ? 1 : 0) - ((*buttons & 0x10u) ? 1 : 0);
             *buttons &= ~0x30u;
+            if (g_fpOn.load()) {  // s11q: in first person L1/R1 set Toad's eye height instead (R1 up, L1 down); the course height is left alone
+                eyeDir = -dir;
+                dir = 0;
+            }
+        }
+        if (eyeDir) {
+            fp_eye_change(eyeDir * 40.0 * dt);
+            eyeChanging = true;
+        } else if (eyeChanging) {
+            eyeChanging = false;
+            LOG("[ct fp] Toad's eye height %.1f units", g_fpEye.load());
+            fp_eye_save();
         }
         if (dir) {
             g_heightOffset = std::fmin(std::fmax(g_heightOffset.load() + dir * 0.3 * dt, -1.5), 1.5);
@@ -2409,5 +2972,14 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
     g_stickPressed = pressed;
     *ry = 0;
     if (pressed) *rx = 0;
+}
+
+// hle/system_stubs.cpp VPADRead (game thread; every read, repeated ones too), after ct_xr_pad. s11o: in cursor mode the touch is the cursor's
+// (down while the touch button is held), in the same 0..1 top-left GamePad-picture space the mouse uses; otherwise the mouse's is left alone.
+void ct_xr_touch(bool* touch, float* tx, float* ty) {
+    if (!g.running || !g_touchCursor || !g_curOn.load()) return;
+    *touch = g_curDown.load();
+    *tx = g_curU.load();
+    *ty = g_curV.load();
 }
 #endif  // CT_OPENXR
