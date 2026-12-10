@@ -1,4 +1,5 @@
 #include "background_shaders.h"
+#include "ct_vr_trace.h"  // s11k
 #include "pass.h"
 #include "deferred_dispatch.h"
 #include "../../exception_report.h"
@@ -754,6 +755,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
     if (!s || !s->width || !s->height || !s->slices || !s->mips)
         exception_report::raise("Vulkan surface has empty dimensions");
     if (s->image) exception_report::raise("Vulkan surface image must be retired before replacement");
+    s->nonInvalidateArm = true;  // s11m: a new image holds no upload yet
     if (s->fmt.pixel == VK_FORMAT_UNDEFINED)
         exception_report::raise("Unsupported GX2 surface format " + std::to_string(s->format));
     auto dim=static_cast<Latte::E_DIM>(s->dim);
@@ -840,6 +842,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
 }
 void destroy_surface_image(Surface* s) {
     if (!s) return;
+    s->nonInvalidateArm = true;  // s11m
     if (s->mipChain) { destroy_surface_image(s->mipChain.get()); s->mipChain.reset(); }
     if (!s->spares.empty()) release_spares(s);
     if(!s->image)return;
@@ -1416,6 +1419,7 @@ static Surface* rescale(Surface* s) {
     s->layerViews=std::move(replacement.layerViews);s->sampledViews=std::move(replacement.sampledViews);
     s->mipChain=std::move(replacement.mipChain);s->mipChainLevels=0;
     s->extent=replacement.extent;s->layout=replacement.layout;s->use=replacement.use;s->usage=replacement.usage;s->createFlags=replacement.createFlags;s->scale=replacement.scale;s->dyn=replacement.dyn;s->ax=replacement.ax;s->ay=replacement.ay;s->sx=replacement.sx;s->sy=replacement.sy;
+    s->nonInvalidateArm=true;  // s11m: the image is a resampled copy now
     if(getenv("WWHD_LOG_RESCALE"))
         LOG("[gfx] rescaled %08X %ux%u to %ux%u (%s)",s->addr,s->width,s->height,s->extent.width,s->extent.height,reused?"kept image":"new image");
     forget_texture_views();return s;
@@ -1513,11 +1517,98 @@ static const CachedGuestLevel& level_in_guest(Surface* s,uint32_t level) {
     return cached;
 }
 static uint32_t mip_base(Surface* s,uint32_t level) { return level_in_guest(s,level).address; }
+// s11l: CT_VR_TRACE_UPLOADS (diagnostic, off by default). Names the surface behind slow upload_surface calls and why
+// it was armed (the last place that cleared lastCheckedFrame / set dirty). Render thread. Off: a bool branch.
+namespace {
+const bool g_traceUploads = getenv("CT_VR_TRACE_UPLOADS") != nullptr;
+// s11m: CT_VR_UPLOAD_SAME_SKIP (default on, "0" = off). Logged once on the first upload_surface call.
+uint64_t g_skipSameTotal = 0;
+bool upload_same_skip_enabled() {
+    const char* e = getenv("CT_VR_UPLOAD_SAME_SKIP");
+    const bool on = !e || strcmp(e, "0") != 0;
+    LOG("[ct uploads] CT_VR_UPLOAD_SAME_SKIP=%d (%s): %s", on ? 1 : 0, e ? "from the environment" : "default",
+        on ? "unchanged surfaces re-armed only by invalidates are not re-uploaded" : "off, every invalidated surface is re-uploaded (old behaviour)");
+    return on;
+}
+enum : uint8_t { kArmFirst = 0, kArmInvalidate = 1, kArmCopy = 2, kArmReset = 3, kArmWatch = 4, kArmUnwatched = 5, kArmStagger = 6, kArmSparse = 7 };
+const char* arm_name(uint8_t r) {
+    switch (r) {
+    case kArmFirst: return "first-use";
+    case kArmInvalidate: return "invalidate";
+    case kArmCopy: return "copy_surface";
+    case kArmReset: return "ss_reset";
+    case kArmWatch: return "write-watch";
+    case kArmUnwatched: return "unwatched-first-check";
+    case kArmStagger: return "staggered-full-check";
+    case kArmSparse: return "sparse-hash-changed";
+    default: return "?";
+    }
+}
+inline void ct_arm(Surface* s, uint8_t reason, uint32_t addr = 0, uint32_t size = 0) {
+    if (!g_traceUploads) return;
+    s->armReason = reason; s->armFrame = uint32_t(R.frame); s->armAddr = addr; s->armSize = size;
+}
+struct UploadStat { uint32_t addr = 0, fmt = 0, w = 0, h = 0, uploads = 0, checks = 0; double ms = 0; };
+struct UploadTrace {
+    bool on; Surface* s; double t0 = 0, last = 0;
+    double tCheck = 0, tHash = 0, tDecode = 0, tStage = 0, tCopy = 0;
+    bool dirty0 = false, uploaded = false, skipped = false; uint8_t why = kArmFirst; int hashChanged = -1; uint64_t bytes = 0;
+    uint64_t prevUp = ~0ull;
+    explicit UploadTrace(Surface* sf) : on(g_traceUploads), s(sf) {
+        if (on) { t0 = last = ctrace::now_ms(); dirty0 = s->dirty; prevUp = s->lastUploadFrame; }
+    }
+    double lap() { const double n = ctrace::now_ms(); const double d = n - last; last = n; return d; }
+    ~UploadTrace() { if (on) finish(); }
+    void finish() {
+        const double t1 = ctrace::now_ms(), total = t1 - t0;
+        static std::mutex mu; static std::unordered_map<Surface*, UploadStat> stats;
+        static double lastTop = 0; static long long sec = -1; static int inSec = 0; static long long secSkip = -1; static int inSecSkip = 0;
+        static uint64_t lastSkipTotal = 0;  // s11m
+        static char pool[1024][320]; static unsigned poolIdx = 0;
+        std::lock_guard<std::mutex> lk(mu);
+        if (lastTop == 0) lastTop = t1;
+        auto& e = stats[s];
+        e.addr = s->addr; e.fmt = s->format; e.w = s->width; e.h = s->height; ++e.checks; e.ms += total;
+        if (uploaded) ++e.uploads;
+        if (total >= 1.0 || skipped) {
+            const double other = total - (tCheck + tHash + tDecode + tStage + tCopy);
+            const char* hc = hashChanged < 0 ? "n/a" : hashChanged ? "yes" : "no";
+            char prev[24];
+            if (prevUp == ~0ull) std::snprintf(prev, sizeof prev, "never"); else std::snprintf(prev, sizeof prev, "%llu", (unsigned long long)(R.frame - prevUp));
+            char* buf = pool[poolIdx++ % 1024];
+            std::snprintf(buf, 320,
+                "addr=%08X %ux%ux%u pitch=%u fmt=0x%X tile=%u mips=%u layers=%u size=%u upbytes=%llu dirty0=%d why=%s armed=%uf-ago arm=%08X+%X hashchg=%s prevupframes=%s uploaded=%d total=%.2f chk=%.2f hash=%.2f dec=%.2f stg=%.2f cp=%.2f other=%.2f%s",
+                s->addr, s->width, s->height, s->slices, s->pitch, s->format, s->tileMode, s->mips, s->arrayLayers, s->dataSize,
+                (unsigned long long)bytes, dirty0 ? 1 : 0, arm_name(why), uint32_t(uint32_t(R.frame) - s->armFrame), s->armAddr, s->armSize,
+                hc, prev, uploaded ? 1 : 0, total, tCheck, tHash, tDecode, tStage, tCopy, other, skipped ? " skip=same" : "");
+            if (ctrace::on()) ctrace::rec(t0, t1, "upload_detail", buf, (long long)R.frame, (long long)s->addr);
+            const long long nowSec = (long long)(t1 / 1000.0);
+            if (nowSec != sec) { sec = nowSec; inSec = 0; }
+            if (skipped) {  // s11m: own rate cap, so skips do not crowd out the slow uploads
+                if (nowSec != secSkip) { secSkip = nowSec; inSecSkip = 0; }
+                if (inSecSkip < 20) { ++inSecSkip; LOG("[ct uploads] f=%llu %s", (unsigned long long)R.frame, buf); }
+            } else if (inSec < 40) { ++inSec; LOG("[ct uploads] f=%llu %s", (unsigned long long)R.frame, buf); }
+        }
+        if (t1 - lastTop >= 3000.0) {
+            std::vector<UploadStat> v; v.reserve(stats.size());
+            for (auto& kv : stats) v.push_back(kv.second);
+            std::sort(v.begin(), v.end(), [](const UploadStat& a, const UploadStat& b) { return a.ms > b.ms; });
+            LOG("[ct uploads] top3s: skipped_same=%llu", (unsigned long long)(g_skipSameTotal - lastSkipTotal)); lastSkipTotal = g_skipSameTotal;  // s11m
+            for (size_t i = 0; i < v.size() && i < 5; ++i)
+                LOG("[ct uploads] top: %08X fmt=0x%X %ux%u count=%u checks=%u total_ms=%.2f", v[i].addr, v[i].fmt, v[i].w, v[i].h, v[i].uploads, v[i].checks, v[i].ms);
+            stats.clear(); lastTop = t1;
+        }
+    }
+};
+}  // namespace
 void upload_surface(Surface* s) {
+    static const bool skipSame = upload_same_skip_enabled();  // s11m: logs once
     if(!s||!s->image||s->gpuWritten)return;
     // All callers, including render attachments, share the once-per-frame
     // check. Invalidation resets lastCheckedFrame for writes within a frame.
     if (s->lastCheckedFrame == R.frame) return;
+  ctrace::Span trSp("texture_upload", "upload_surface (guest data check/upload)", 0.05);  // s11k
+    UploadTrace ut(s);  // s11l
     s->lastCheckedFrame = R.frame;
     // Has the CPU changed it since the last check? Exact with write tracking (write_watch.h): the
     // pages of every level were write-protected at that check, so any write since (guest code, HLE
@@ -1534,8 +1625,11 @@ void upload_surface(Surface* s) {
     }
     s->dataSize=ranges[0].second;
     bool full = s->dirty || !s->watched;
+    const bool full0 = full;  // s11l
+    if (ut.on) ut.why = s->dirty ? s->armReason : kArmUnwatched;  // s11l
     if (wwatch::active()) {
         for(uint32_t level=0;level<levels&&!full;++level)full=wwatch::written_since(ranges[level].first,ranges[level].second,s->watchStamp);
+        if (ut.on && full && !full0) ut.why = kArmWatch;  // s11l: a write stamped the pages since the last check
         if (!full) return;
         // arm before reading: a write from now on faults and stamps the pages after this stamp
         uint64_t stamp=~0ull;
@@ -1543,16 +1637,28 @@ void upload_surface(Surface* s) {
         s->watchStamp=stamp;
     } else {
         full = full || ((R.frame + (s->addr >> 12)) & 63) == 0;
+        if (ut.on && full && !full0) ut.why = kArmStagger;  // s11l
         uint64_t sparse = sparse_hash(s);
         if (!full && sparse == s->sparseHash) return;
+        if (ut.on && !full) ut.why = kArmSparse;  // s11l
         s->sparseHash = sparse;
     }
     s->watched = true;
     ++g_stat_full_checks;
+    if (ut.on) ut.tCheck = ut.lap();  // s11l
     uint64_t hash=1469598103934665603ull;
     for(uint32_t level=0;level<levels;++level)
         hash=(hash^content_hash(mem::ptr(ranges[level].first),size_t(ranges[level].second)))*1099511628211ull;
+    if (ut.on) { ut.tHash = ut.lap(); ut.hashChanged = hash != s->contentHash ? 1 : 0; }  // s11l
     if(!s->dirty&&hash==s->contentHash)return;
+    // s11m: dirty only because of guest invalidates since the last successful upload, and the full hash (all levels, the same
+    // bytes the unchanged path above compares) is the one the image was built from: nothing to upload. writeSeq and the surface
+    // epoch stay as they are (the image is unchanged). lastCheckedFrame is already R.frame (set above).
+    if(skipSame&&s->dirty&&!s->nonInvalidateArm&&hash==s->contentHash) {
+        s->dirty=false;++g_skipSameTotal;
+        if (ut.on) ut.skipped=true;
+        return;
+    }
     // A render target at another size than the guest's (stereo renders each eye narrower, stereo.h):
     // upload at the guest size, then scale into it.
     Surface guestSized;
@@ -1571,7 +1677,9 @@ void upload_surface(Surface* s) {
     }
     end_encoder();transition_image(target,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
     for(uint32_t level=0;level<s->mips;++level) {
+        if (ut.on) ut.lap();  // s11l
         std::vector<uint8_t> data;uint32_t w,h,slices;decode_level(s,level,mip_base(s,level),data,w,h,slices);
+        if (ut.on) ut.tDecode += ut.lap();  // s11l
         if (s->bcDecoded) { bc_decode_upload(target,level,data,w,h,slices); continue; }
         std::vector<VkBufferImageCopy> copies;std::vector<uint8_t> packed;
         bool threeD=s->imageType==VK_IMAGE_TYPE_3D;
@@ -1587,19 +1695,23 @@ void upload_surface(Surface* s) {
             packed=std::move(data);
             VkBufferImageCopy copy{};copy.imageSubresource={s->aspect,level,0,layers};copy.imageExtent={w,h,threeD?slices:1};copies.push_back(copy);
         }
+        if (ut.on) { ut.lap(); ut.bytes += packed.size(); }  // s11l
         Buffer staging=create_buffer(packed.size(),VK_BUFFER_USAGE_TRANSFER_SRC_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if(!staging.mapped){defer_buffer(staging);exception_report::raise("Vulkan texture staging allocation is not mapped");}
         memcpy(staging.mapped,packed.data(),packed.size());
+        if (ut.on) ut.tStage += ut.lap();  // s11l
         rprof::add_upload(rprof::kUpTexture,packed.size());
         record::vkCmdCopyBufferToImage(command_buffer(),staging.buffer,target->image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,uint32_t(copies.size()),copies.data());
         defer_buffer(staging);
+        if (ut.on) ut.tCopy += ut.lap();  // s11l
     }
     if(target!=s) {
         resample(target,s,s->arrayLayers);
         destroy_surface_image(target);
     }
     transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;++g_stat_uploads;++g_surface_epoch;
+    s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;s->nonInvalidateArm=false;++g_stat_uploads;++g_surface_epoch;  // s11m
+    if (ut.on) { ut.uploaded = true; s->lastUploadFrame = R.frame; }  // s11l
 }
 void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {
     uint32_t first,num;auto* s=surface_from_color_buffer(cb,&first,&num);if(!s)return;
@@ -1812,7 +1924,7 @@ void copy_surface_impl(uint32_t srcAddr,uint32_t srcMip,uint32_t srcSlice,uint32
         uint32_t offset=element_offset(di,dtm,x,y,dstSlice,bpp,dswz,&dci,(df.depth||df.convert==Convert::D24_R32F));
         memcpy(mem::ptr(dbase+offset),rows.data()+(size_t(y)*bw+x)*sf.bytesPerBlock,sf.bytesPerBlock);
     }
-    for(auto& [address,image]:stereo_copy_cache(dbase,dw,dh,d->depth))if(address==dbase){image->gpuWritten=false;image->dirty=true;image->lastCheckedFrame=~0ull;}
+    for(auto& [address,image]:stereo_copy_cache(dbase,dw,dh,d->depth))if(address==dbase){image->gpuWritten=false;image->dirty=true;image->nonInvalidateArm=true;image->lastCheckedFrame=~0ull;ct_arm(image.get(),kArmCopy,dbase,0);}
     ++g_surface_epoch;
 }
 void copy_surface(uint32_t src,uint32_t srcMip,uint32_t srcSlice,uint32_t dst,uint32_t dstMip,uint32_t dstSlice) {
@@ -1887,7 +1999,7 @@ void invalidate_surface_cache(decltype(Renderer::surfaces)& surfaces,
                               uint32_t flags,uint32_t addr,uint32_t size) {
     if(!(flags&2)||size>=0x10000000)return;
     uint64_t end=uint64_t(addr)+size;
-    auto mark=[](Surface* s){s->dirty=true;s->lastCheckedFrame=~0ull;++g_stat_invalidated_surfaces;};
+    auto mark=[addr,size](Surface* s){s->dirty=true;s->lastCheckedFrame=~0ull;++g_stat_invalidated_surfaces;ct_arm(s,kArmInvalidate,addr,size);};
     // WWHD_VK_INVALIDATE_INDEX=0: walk every surface (the previous way)
     static const bool indexed=[]{const char* e=getenv("WWHD_VK_INVALIDATE_INDEX");return !e||strcmp(e,"0")!=0;}();
     if(!indexed) {
@@ -1937,6 +2049,6 @@ void ss_reset_surfaces() {
     bgshaders::tracker().forget();
     ++g_surface_epoch;
     reset_ao_private_cache();
-    for(auto& [addr,s]:R.surfaces){s->guestLayout.reset();s->dirty=true;s->lastCheckedFrame=~0ull;}
+    for(auto& [addr,s]:R.surfaces){s->guestLayout.reset();s->dirty=true;s->nonInvalidateArm=true;s->lastCheckedFrame=~0ull;ct_arm(s.get(),kArmReset);}
 }
 } // namespace gfxvk

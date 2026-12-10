@@ -1,4 +1,5 @@
 #include "vertex_cpu_policy.h"
+#include "ct_vr_trace.h"  // s11k
 #include <set>
 #include <tuple>
 #include "pass.h"
@@ -1425,11 +1426,13 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
         owner->recipe->state->set_stage_module(i,owner->modules[i]);
       }
     };
+    { ctrace::Span trSpBegin("pipeline_create", "begin_pipeline_async (queue a background compile)", 0.05);  // s11k
     pending->ticket = begin_pipeline_async(*pending->recipe->state, R.frame,
-        PipelineKeyHash{}(key), "guest_pipeline", prepare);
+        PipelineKeyHash{}(key), "guest_pipeline", prepare); }
     if (!pending->ticket) {
       // Capacity pressure always completes this draw exactly. No new snapshot
       // is retained and no silently omitted draw is introduced by admission.
+      ctrace::Span trSp("pipeline_create", "build_pipeline_async (blocking: no free ticket)");  // s11k
       deferred_commands().finish_exact();
       begin_pipeline_pending_frame();
       auto built = build_pipeline_async(*pending->recipe->state, R.frame,
@@ -1445,6 +1448,7 @@ Pipeline &pipeline(const uint32_t *r, vk::Shader *vs, vk::Shader *ps,
     } else p.pendingCompile = std::move(pending);
     return remember(pipelines.emplace(key, std::move(p)).first->second);
   } else {
+    ctrace::Span trSp("pipeline_create", "vkCreateGraphicsPipelines (synchronous, render thread)");  // s11k
     result = vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, pipelineState.get(), nullptr, &p.pipeline);
   }
   const bool recordRecipe = result == VK_SUCCESS;
@@ -3108,6 +3112,7 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
     fs = vk::get_fetch_shader(r, &fsKey, R.frame);
     if (!fs)
       exception_report::raise("missing Vulkan fetch shader");
+    ctrace::Span trSp("shader_translate", "vk::translate vs+ps (cache lookup or translation)", 0.05);  // s11k
     vs = vk::translate(r, true, fs, fsKey, R.frame, g_shader_state_gen);
     ps = vk::translate(r, false, fs, fsKey, R.frame, g_shader_state_gen,
                            vs && vs->ready() ? vs : nullptr);
@@ -3315,10 +3320,10 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   // Shader compile Fast (background_shaders.h): a draw that may be left out only waits the frame's
   // budget and is left out of this frame if its pipeline is not ready by then
   const bool trackTargets = bgshaders::enabled() && !aoPrivateReplay;
-  if (p.pendingCompile && trackTargets && !background_wait(r, p, colors, depth)) return;
+  if (p.pendingCompile && trackTargets) { ctrace::Span trSp("pipeline_wait", "background_wait (draw waits for its pipeline)", 0.05); if (!background_wait(r, p, colors, depth)) return; }  // s11k
   if (p.pendingCompile && !bgshaders::enabled()) bgshaders::exact(bgshaders::kOff);  // (the AO pass's private
                                                                                       // copy of a draw waits)
-  if (p.pendingCompile && !begin_exact_preparation()) resolve_pending_pipeline(p);
+  if (p.pendingCompile && !begin_exact_preparation()) { ctrace::Span trSp("pipeline_wait", "resolve_pending_pipeline (draw waits for its pipeline)", 0.05); resolve_pending_pipeline(p); }  // s11k
   if (trackTargets) track_drawn(r, colors, depth);
   if (!p.pipeline && !p.pendingCompile) return; // terminal driver failure, not pending
   if(feedback_stats_enabled()) report_feedback_stats();

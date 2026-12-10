@@ -3,6 +3,7 @@
 #pragma once
 #include <mutex>
 #include <chrono>
+#include "ct_vr_trace.h"  // s11k: CT_VR_TRACE_RENDER
 #ifndef CT_WD_WEAK
 #define CT_WD_WEAK __attribute__((weak))
 #endif
@@ -16,8 +17,14 @@ namespace gfxvk { std::mutex& graphics_queue_mutex(); }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Waddress"
 #endif
-inline bool ct_wd_enter(const char* call) { return ::ct_vr_wd_enter ? ::ct_vr_wd_enter(call) : false; }
-inline void ct_wd_leave(bool recorded) { if (recorded && ::ct_vr_wd_leave) ::ct_vr_wd_leave(recorded); }
+inline bool ct_wd_enter(const char* call) {
+    if (ctrace::on()) ctrace::scope_push(call);  // s11k: every scope is a trace record (start/end/name)
+    return ::ct_vr_wd_enter ? ::ct_vr_wd_enter(call) : false;
+}
+inline void ct_wd_leave(bool recorded) {
+    if (ctrace::on()) ctrace::scope_pop();
+    if (recorded && ::ct_vr_wd_leave) ::ct_vr_wd_leave(recorded);
+}
 inline void ct_wd_xr_queue_lock(bool lock) { if (::ct_vr_xr_queue_lock) ::ct_vr_xr_queue_lock(lock); }
 inline void ct_wd_lock_stat(const char* site, const char* hold, long long w, long long h) { if (::ct_vr_lock_stat) ::ct_vr_lock_stat(site, hold, w, h); }
 #if defined(__clang__)

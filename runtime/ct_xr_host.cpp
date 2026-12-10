@@ -184,6 +184,7 @@ void ct_vr_wd_leave(bool recorded) {
     if (d > 0) ctwd::mine->depth.store(d - 1, std::memory_order_release);
 }
 void ct_vr_wd_thread(const char* name) {
+    ctrace::name_thread(name);  // s11k: thread label in the CT_VR_TRACE_RENDER file (names are literals)
     if (name && std::strcmp(name, "render") == 0) xrt::tlRender = true;  // s11f
     if (!ctwd::on.load(std::memory_order_relaxed)) return;
     if (ctwd::Slot* s = ctwd::me(name)) s->name.store(name);

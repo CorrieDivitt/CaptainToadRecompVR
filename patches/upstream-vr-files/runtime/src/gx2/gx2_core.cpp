@@ -39,6 +39,7 @@
 #include "thread_identity.h"
 #ifdef WWHD_HAS_VULKAN
 #include "gfx/vulkan/api.h"
+#include "gfx/vulkan/ct_vr_trace.h"  // s11k: CT_VR_TRACE_RENDER
 #include "gfx/vulkan/background_checkpoint.h"
 #endif
 #include "runtime.h"
@@ -392,11 +393,29 @@ static std::vector<uint32> g_q_pending, g_q_work;
 static bool g_q_waiting = false;
 static uint64_t g_fence_issued = 0, g_fence_done = 0;
 
+// s11k: CT_VR_TRACE_RENDER: per-batch sums by op kind (render thread only) and slow single ops
+static thread_local double g_tr_ms[16];
+static thread_local unsigned g_tr_ops[16];
+static const char* tr_kind_name(int k) {
+    switch (k) {
+    case rprof::kOpRegs: return "regs";
+    case rprof::kOpDraw: return "draw";
+    case rprof::kOpClear: return "clear";
+    case rprof::kOpCopy: return "copy_surface";
+    case rprof::kOpScan: return "copy_to_scan";
+    case rprof::kOpInvalidate: return "invalidate";
+    case rprof::kOpFlush: return "flush";
+    case rprof::kOpDrawDone: return "draw_done";
+    case rprof::kOpSwap: return "swap";
+    default: return "other";
+    }
+}
 static int64_t steady_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 static void render_thread_main() {
     host::set_thread_name("GX2 render");
+    ctrace::name_thread("render");  // s11k
     // the game thread waits at its swap for depth-peek answers: wake this thread's command wait so it
     // retires the copies (gfx/depth_peek.h)
     gfx::depth_peek::set_render_wake([] { { std::lock_guard<std::mutex> lk(g_q_mutex); } g_q_cv.notify_all(); });
@@ -414,7 +433,7 @@ static void render_thread_main() {
                 for (int64_t due; g_q_pending.empty() && (due = render::present_due()) != 0;) {
                     const int64_t now = steady_ns();
                     if (now < due - 300'000) {
-                        g_q_cv.wait_until(lk, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(due - 300'000)));
+                        { ctrace::Span trIdle("idle", "wait_until present_due"); g_q_cv.wait_until(lk, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(due - 300'000))); }
                         continue;
                     }
                     if (now < due) {
@@ -426,6 +445,7 @@ static void render_thread_main() {
                     lk.unlock();
                     {
                         std::lock_guard<std::recursive_mutex> ex(g_exec_mutex);
+                        ctrace::Span trSp("service_present", "held frame presented while idle");  // s11k
                         render::with_autorelease_pool([] { render::service_present(); });
                     }
                     lk.lock();
@@ -435,12 +455,12 @@ static void render_thread_main() {
                     lk.unlock();
                     {
                         std::lock_guard<std::recursive_mutex> ex(g_exec_mutex);
-                        render::with_autorelease_pool([] { render::peek_retire(); });
+                        { ctrace::Span trSp("peek_retire", "depth peek copies retired while idle"); render::with_autorelease_pool([] { render::peek_retire(); }); }
                     }
                     lk.lock();
-                    if (gfx::depth_peek::wanted()) g_q_cv.wait_for(lk, std::chrono::microseconds(200));
+                    if (gfx::depth_peek::wanted()) { ctrace::Span trIdle("idle", "wait_for 200us (depth peek)"); g_q_cv.wait_for(lk, std::chrono::microseconds(200)); }
                 }
-                g_q_cv.wait(lk, [] { return !g_q_pending.empty() || gfx::depth_peek::wanted(); });
+                { ctrace::Span trIdle("idle", "wait for commands"); g_q_cv.wait(lk, [] { return !g_q_pending.empty() || gfx::depth_peek::wanted(); }); }
                 if (g_q_pending.empty()) { lk.unlock(); continue; }  // woken for depth-peek answers: retire them
                 if (idle) rprof::add_idle(rprof::now_ns() - idle);
             }
@@ -448,8 +468,22 @@ static void render_thread_main() {
             g_q_work.swap(g_q_pending);
         }
         {
+            const bool tr = ctrace::on();  // s11k: one record per batch the render thread takes (n = draws, m = words; per-kind sums follow)
+            const double trWait0 = tr ? ctrace::now_ms() : 0.0;
             std::lock_guard<std::recursive_mutex> lk(g_exec_mutex);
+            const double trT0 = tr ? ctrace::now_ms() : 0.0;
+            if (tr) {
+                if (trT0 - trWait0 >= 0.05) ctrace::rec(trWait0, trT0, "exec_mutex_wait", "g_exec_mutex (render thread)");
+                std::memset(g_tr_ms, 0, sizeof g_tr_ms); std::memset(g_tr_ops, 0, sizeof g_tr_ops);
+            }
+            const long long trWords = (long long)g_q_work.size();
             render::with_autorelease_pool([] { execute(g_q_work.data(), (uint32)g_q_work.size()); });
+            if (tr) {
+                const double trT1 = ctrace::now_ms();
+                ctrace::rec(trT0, trT1, "cmd_batch", "execute commands", g_tr_ops[rprof::kOpDraw], trWords);  // n = draws, m = words
+                for (int k = 0; k < 16; ++k)
+                    if (g_tr_ops[k]) ctrace::rec(trT0, trT0 + g_tr_ms[k], "batch_sum", tr_kind_name(k), g_tr_ops[k]);  // time spent in ops of this kind, n = ops
+            }
         }
         g_q_work.clear();
     }
@@ -503,18 +537,21 @@ static void sync_stat(int site, std::chrono::steady_clock::duration waited) {
 static void render_sync(int site = kSyncShutdown) {
     if (!g_render_thread) return;
     const auto started = std::chrono::steady_clock::now();
+    static const char* const trSiteNames[kSyncSites] = {"shutdown", "flip", "DrawDone", "vsync-uncapped", "vsync-flip", "savestate", "CopySurface"};  // s11k
     struct Done {
         int site;
         std::chrono::steady_clock::time_point t;
+        const char* const* trSiteNames;
         ~Done() {
             const auto waited = std::chrono::steady_clock::now() - t;
+            if (ctrace::on()) { ctrace::name_thread_once("game"); ctrace::rec(ctrace::to_ms(t), ctrace::now_ms(), "game_wait", trSiteNames[site]); }  // s11k: game wait = t_end - t_start
             sync_stat(site, waited);
             if (rprof::enabled())
                 rprof::add_sync(site == kSyncDrawDone ? rprof::kSyncDrawDone : site == kSyncCopySurface ? rprof::kSyncCopySurface
                                 : site == kSyncFlip || site == kSyncVsyncFlip ? rprof::kSyncFlip : rprof::kSyncOther,
                                 (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count());
         }
-    } done{site, started};
+    } done{site, started, trSiteNames};
     uint64_t id;
     {
         std::lock_guard<std::mutex> lk(g_q_mutex);
@@ -749,7 +786,15 @@ static void execute_one(Op op, const uint32* p, uint32 n) {
         if (due && steady_ns() >= due) render::service_present();
     }
     const uint64_t started = rprof::op_begin(kind);
+    const bool tr = ctrace::on();  // s11k
+    const double trT0 = tr ? ctrace::now_ms() : 0.0;
     execute_op(op, p, n);
+    if (tr) {
+        const double trT1 = ctrace::now_ms();
+        const int k = int(kind) & 15;
+        g_tr_ms[k] += trT1 - trT0; ++g_tr_ops[k];
+        if (trT1 - trT0 >= 0.1) ctrace::rec(trT0, trT1, "slow_op", tr_kind_name(int(kind)), int(op));  // n = op number
+    }
     rprof::op_end(kind, started);
     if (op == OP_SWAP) {
         rprof::frame_end(n >= 2 && p[1]);  // applies a change of the profiling setting
@@ -788,6 +833,7 @@ static void streamout_advance(uint32 count, uint32 instances) {
 }
 static void execute_op(Op op, const uint32* p, uint32 n) {
     if (op == OP_STREAMOUT_UPDATE && n >= 3 && p[1] >= 0x100) {  // Captain Toad plan B markers
+        if (ctrace::on()) ctrace::instant("planb_marker", p[1] == 0x101 ? "0x101" : p[1] == 0x102 ? "0x102" : p[1] == 0x103 ? "0x103 taken" : "0x10x", p[2]);  // s11k
         if (ct_planb_render) ct_planb_render(p[1], p[2]);
         return;
     }
@@ -904,6 +950,7 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
         g_shadow = g_contexts[p[0]].data();
         break;
     case OP_FENCE: {
+        if (ctrace::on()) ctrace::instant("fence_exec", "fence executed (game released)", p[0]);  // s11k
         std::lock_guard<std::mutex> lk(g_q_mutex);
         g_fence_done = std::max<uint64_t>(g_fence_done, p[0]);
         g_q_done_cv.notify_all();
@@ -1330,6 +1377,7 @@ HLE(gx2, GX2CopySurface) {
 static std::vector<uint32> g_ct_tv_color_words;  // the GX2ColorBuffer of the last TV scan copy, as packed (the game passes a temporary on its stack)
 extern "C" unsigned ct_gx2_tv_color_buffer() { return g_ct_tv_color_words.size() > 9 ? __builtin_bswap32(g_ct_tv_color_words[9]) : 0; }  // its image
 extern "C" void ct_gx2_planb(unsigned what, unsigned arg) {
+    if (ctrace::on()) { ctrace::name_thread_once("game"); ctrace::instant("planb_issue", what == 0x103 ? "0x103 issued" : what == 0x102 ? "0x102 issued" : what == 0x101 ? "0x101 issued" : "0x10x issued", arg); }  // s11k
     if (what == 0x103 && !g_ct_tv_color_words.empty()) {
         std::vector<uint32> p;
         p = g_ct_tv_color_words;
@@ -1364,6 +1412,7 @@ HLE(gx2, GX2DrawDone) {
 }
 namespace dtrace { void on_swap(uint64_t swap, uint64_t steps); }
 HLE(gx2, GX2SwapScanBuffers) {
+    if (ctrace::on()) { ctrace::name_thread_once("game"); ctrace::instant("game", "frame swap", ctrace::game_frames().fetch_add(1) + 1u); }  // s11k: n = game frame number
     // debug: WWHD_TRACE_SWAP=n logs the guest call chain of the first n swaps
     static int trace = getenv("WWHD_TRACE_SWAP") ? atoi(getenv("WWHD_TRACE_SWAP")) : 0;
     if (trace > 0) {
