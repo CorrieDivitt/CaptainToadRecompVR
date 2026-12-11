@@ -16,7 +16,13 @@
     "02297CCC",
     "023C9018",
     "023C90B0",
-    "0229D1CC"
+    "0229D1CC",
+    "020F2A7C",
+    "020F8394",
+    "020F7C20",
+    "02201328",
+    "021D01E0",
+    "024CC1EC"
   ],
   "status": "playable-android",
   "hook_notes": {
@@ -30,6 +36,12 @@
     "02297CCC": "the stage sequence's TV draw (r3 sequence): the scene's drawMain, then the sequence's own 2D lists and screen cover (wipes, the opening vignette); plan B: run once for each eye (runtime/ct_frame.cpp)",
     "023C9018": "al::GraphicsStressDirector getBufferSizeX (r3 director; result r3 in pixels, 8 * min([+0x154], cap)): view 0's scene buffer width; plan B: logged and forced to 1280 (runtime/ct_frame.cpp)",
     "023C90B0": "al::GraphicsStressDirector getBufferSizeY (r3 director; result r3 in pixels, from [+0x164]): view 0's scene buffer height; plan B: logged and forced to 720 (runtime/ct_frame.cpp)",
-    "0229D1CC": "StageWipeKeeper::setPlayerLayoutPos (r3 keeper, r4 the layout position of the player's point, from StageScene control 022916A8 while the start wipe runs): in VR the iris hole is put at the layout's centre, where the course holds Captain Toad (runtime/ct_frame.cpp, runtime/ct_xr_host.cpp)"
+    "0229D1CC": "StageWipeKeeper::setPlayerLayoutPos (r3 keeper, r4 the layout position of the player's point, from StageScene control 022916A8 while the start wipe runs): in VR the iris hole is put at the layout's centre, where the course holds Captain Toad (runtime/ct_frame.cpp, runtime/ct_xr_host.cpp)",
+    "020F2A7C": "GuideMessage::startAppear (r3 this, r4 icon type, r5 text, r6 duration in frames with -1 = no timer, f1 root pane Y): the in-course how-to-play tips; in VR given a timer (CT_VR_TIPS_FRAMES) and moved up (CT_VR_TIPS_Y); CT_VR_TIPS=0 off (runtime/ct_frame.cpp)",
+    "020F8394": "StageSceneLayout exeWait (r3 this; the course HUD layout, 1280x720, runs during play): after the original, in VR the Player/Coin/Item panes are put at y = CT_VR_HUD_Y (default 30) and the GuideMenu (menu + hint) pane is hidden; CT_VR_HUD_TWEAK=0 off (runtime/ct_frame.cpp)",
+    "020F7C20": "StageSceneLayout constructor (r3 this): same HUD tweak as 020F8394 applied right after construction (runtime/ct_frame.cpp)",
+    "02201328": "the mine-cart truck's shoot function (runs every frame of the ride): only marks the truck as active, then the original (runtime/ct_frame.cpp)",
+    "021D01E0": "bullet aim setter (r3 bullet, r4 &origin, r5 &dir; copies dir to bullet+0x90): when called from the truck shoot function (LR 0x022014A8) in first person the dir is replaced by the head forward (minus a drop, CT_VR_FP_AIM_DROP default 8); CT_VR_FP_HEAD_AIM=0 off; other callers untouched (runtime/ct_frame.cpp, runtime/ct_xr_host.cpp)",
+    "024CC1EC": "nw lyt Pane::CalculateMtx (r3 pane; runs for every drawn pane every frame): after the original, a pane named WinCircle00/01, WinCircle, WinCircleDemo, WinMiss or PicWipeFade (screen wipes) has its 4 corners in layout space (global matrix at +0x48, size +0x3C/+0x40), alpha and colour recorded; the render side fills the eye view outside the wipe's quad with that colour; CT_VR_WIPE_FILL=0 off (runtime/ct_frame.cpp, runtime/ct_xr_host.cpp)"
   }
 }

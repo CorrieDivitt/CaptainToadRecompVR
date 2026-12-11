@@ -20,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <vector>
@@ -234,6 +235,13 @@ extern "C" __attribute__((weak)) void ct_gx2_planb(unsigned what, unsigned arg);
 extern "C" __attribute__((weak)) unsigned ct_gx2_tv_color_buffer();  // the image of the buffer of the game's last TV scan copy
 __attribute__((weak)) bool ct_xr_eye_views(const float* head12, float* left12, float* right12);  // ct_xr_host.cpp
 extern "C" __attribute__((weak)) void f_0235AB0C(Cpu* c);  // al::getSceneCameraInfo(r3 camera user): r3 SceneCameraInfo
+extern "C" __attribute__((weak)) void f_023D1930(Cpu* c);  // s12c: the current player's controller port (no args): r3 port
+extern "C" __attribute__((weak)) void f_0226EC3C(Cpu* c);  // s12g: model holder hide (r3 holder): sets byte +0x1D = 1 and hides the parts
+extern "C" __attribute__((weak)) void f_0226EBC0(Cpu* c);  // s12g: model holder show (r3 holder): byte +0x1D = 0
+__attribute__((weak)) bool ct_vr_fp_on();                  // s12g: ct_xr_host.cpp
+extern "C" __attribute__((weak)) void f_02335610(Cpu* c);  // s12k: al::hideModel (r3 LiveActor / model holder entry M)
+extern "C" __attribute__((weak)) void f_0233552C(Cpu* c);  // s12k: al::showModel (r3 same)
+extern "C" __attribute__((weak)) void f_022B22D4(Cpu* c);  // s12c: PlayerHolder lookup (r3 holder, r4 port): r3 the player actor or 0
 #ifdef _WIN32
 extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int);
 #endif
@@ -703,6 +711,7 @@ extern "C" void hook_02290CD0(Cpu* c) {
 // target (not the headset's), so a short walk shows how well the camera target follows Toad.
 namespace {
 uint32_t g_toad_holder = 0, g_toad_kit = 0;
+uint32_t g_toad_pick_actor = 0;  // s12c: the actor the game's own code picks as the current player (0: none known: entry 0)
 unsigned long long g_toad_frame = ~0ull;
 int g_toad_lines = 0, g_toad_notes = 0;
 bool toad_holder_ok(uint32_t h) {
@@ -807,12 +816,24 @@ uint32_t toad_scan(uint32_t kit) {
     return pass;
 }
 }  // namespace
+namespace {
+// s12c: list index of the picked player (g_toad_pick_actor); 0 when it is not in the list (or the pick is off).
+uint32_t toad_pick_index(uint32_t entries, uint32_t count) {
+    if (!g_toad_pick_actor) return 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (ld32(entries + i * 0xC) == g_toad_pick_actor) return i;
+    return 0;
+}
+}  // namespace
 // The players' positions as the game holds them this frame: number found (0: none), up to `max`.
+// s12c: out[0] is the picked (current) player, the others follow in list order.
 int ct_toad_positions(float (*out)[3], int max) {
     if (!pb_guest(g_toad_holder) || !toad_holder_ok(g_toad_holder)) return 0;
     const uint32_t entries = ld32(g_toad_holder), count = ld32(g_toad_holder + 8);
+    const uint32_t pi = toad_pick_index(entries, count);
     int n = 0;
-    for (uint32_t i = 0; i < count && n < max; ++i, ++n) {
+    for (uint32_t j = 0; j < count && n < max; ++j, ++n) {
+        const uint32_t i = j == 0 ? pi : (j <= pi ? j - 1 : j);
         const uint32_t trans = ld32(ld32(entries + i * 0xC) + 0x28);
         for (int k = 0; k < 3; ++k) out[n][k] = u32_as_f32(ld32(trans + 4 * k));
     }
@@ -829,7 +850,7 @@ int toad_front_read(float* fx, float* fz, uint32_t* vtOut, const char** typeOut,
     if (!pb_guest(g_toad_holder) || !toad_holder_ok(g_toad_holder)) return 0;
     if (ld32(g_toad_holder + 8) < 1) return 0;
     const uint32_t entries = ld32(g_toad_holder);
-    const uint32_t actor = ld32(entries);
+    const uint32_t actor = ld32(entries + 0xC * toad_pick_index(entries, ld32(g_toad_holder + 8)));  // s12c: the picked player (entry 0 if none)
     if (!pb_guest(actor)) return 0;
     const uint32_t P = ld32(actor + 0x28);
     if (!pb_guest(P) || !pb_guest(P + 0x20)) return 0;
@@ -901,6 +922,64 @@ bool ct_toad_front(float* fx, float* fz) {
     float raw[4];
     return toad_front_read(fx, fz, nullptr, nullptr, raw) == 2;
 }
+// s12o: the player's visible facing is a front vector in its PlayerProperty: Prop = ld32(ld32(actor + 0xBC)) (getProperty f_02245504),
+// front = 3 big-endian f32 at Prop+0x0C..0x14 (default (0,0,1)), up = Prop+0x18..0x20 (default (0,1,0)). updatePosture (f_0224A6B4) rebuilds the
+// actor's and the model's rotation from them.
+namespace {
+uint32_t toad_prop(uint32_t actor) {
+    if (!pb_guest(actor) || !pb_guest(actor + 0xBC)) return 0;
+    const uint32_t h = ld32(actor + 0xBC);
+    if (!pb_guest(h)) return 0;
+    const uint32_t prop = ld32(h);
+    return pb_guest(prop) && pb_guest(prop + 0x20) ? prop : 0;
+}
+float g_turn_before[3], g_turn_wrote[3];
+}  // namespace
+// s12o: turn the picked player's facing by dLeftDeg degrees about its up vector (Rodrigues). Positive = left: for up (0,1,0) a right-handed rotation
+// about +Y takes front (0,0,1) to (sin t, 0, cos t), so yaw = atan2(fx, fz) increases with t, the same left-positive convention as ct_toad_front.
+// Returns true when written; *yawAfter = atan2(fx, fz) of the written front, in degrees.
+bool ct_toad_turn(double dLeftDeg, double* yawAfter) {
+    if (!pb_guest(g_toad_holder) || !toad_holder_ok(g_toad_holder)) return false;
+    if (ld32(g_toad_holder + 8) < 1) return false;
+    const uint32_t entries = ld32(g_toad_holder);
+    const uint32_t prop = toad_prop(ld32(entries + 0xC * toad_pick_index(entries, ld32(g_toad_holder + 8))));
+    if (!prop) return false;
+    double f[3], u[3];
+    for (int k = 0; k < 3; ++k) f[k] = u32_as_f32(ld32(prop + 0x0C + 4 * k)), u[k] = u32_as_f32(ld32(prop + 0x18 + 4 * k));
+    if (!std::isfinite(f[0] + f[1] + f[2] + u[0] + u[1] + u[2])) return false;
+    double un = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    if (!(un > 1e-3)) u[0] = 0.0, u[1] = 1.0, u[2] = 0.0, un = 1.0;
+    for (int k = 0; k < 3; ++k) u[k] /= un;
+    const double fn = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    if (!(fn > 1e-3)) return false;
+    for (int k = 0; k < 3; ++k) g_turn_before[k] = float(f[k]);
+    const double t = dLeftDeg * 3.14159265358979323846 / 180.0, c = std::cos(t), s = std::sin(t);
+    const double ud = u[0] * f[0] + u[1] * f[1] + u[2] * f[2];
+    const double cr[3] = {u[1] * f[2] - u[2] * f[1], u[2] * f[0] - u[0] * f[2], u[0] * f[1] - u[1] * f[0]};
+    double n[3], nn = 0.0;
+    for (int k = 0; k < 3; ++k) n[k] = f[k] * c + cr[k] * s + u[k] * ud * (1.0 - c), nn += n[k] * n[k];
+    nn = std::sqrt(nn);
+    if (!(nn > 1e-3)) return false;
+    for (int k = 0; k < 3; ++k) {
+        g_turn_wrote[k] = float(n[k] / nn);
+        st32(prop + 0x0C + 4 * k, f32_as_u32(g_turn_wrote[k]));
+    }
+    if (yawAfter) *yawAfter = std::atan2(double(g_turn_wrote[0]), double(g_turn_wrote[2])) * 180.0 / 3.14159265358979323846;
+    return true;
+}
+// s12o: the log line for the last ct_toad_turn write: front before, front written, front as it reads now (call from a later hook, before the next write).
+bool ct_toad_turn_report(char* buf, size_t cap) {
+    if (!pb_guest(g_toad_holder) || !toad_holder_ok(g_toad_holder) || ld32(g_toad_holder + 8) < 1) return false;
+    const uint32_t entries = ld32(g_toad_holder);
+    const uint32_t prop = toad_prop(ld32(entries + 0xC * toad_pick_index(entries, ld32(g_toad_holder + 8))));
+    if (!prop) return false;
+    float now[3];
+    for (int k = 0; k < 3; ++k) now[k] = u32_as_f32(ld32(prop + 0x0C + 4 * k));
+    std::snprintf(buf, cap, "front before (%.3f %.3f %.3f) -> wrote (%.3f %.3f %.3f); next frame (%.3f %.3f %.3f)%s", g_turn_before[0], g_turn_before[1],
+        g_turn_before[2], g_turn_wrote[0], g_turn_wrote[1], g_turn_wrote[2], now[0], now[1], now[2],
+        std::fabs(now[0] - g_turn_wrote[0]) + std::fabs(now[2] - g_turn_wrote[2]) < 0.01f ? " [kept]" : " [changed by the game]");
+    return true;
+}
 // s10d: true while the course scene is being drawn (ct_toad_probe runs from StageScene::drawMain, at most 2 game frames ago)
 bool ct_toad_scene_active() { return g_toad_frame != ~0ull && g_ct_lens_frame <= g_toad_frame + 2; }
 void ct_toad_probe(Cpu* c) {
@@ -957,8 +1036,164 @@ void ct_toad_probe(Cpu* c) {
                 at == 0x28 ? " (as the game's own code reads it)" : " (NOT the expected +0x28)", ld32(found + 8), ld32(found + 4));
         }
     }
-    {  // s11r: the facing, once a second (CT_TOAD_FRONT_LOG=0 off)
-        static const bool on = [] { const char* e = std::getenv("CT_TOAD_FRONT_LOG"); return !(e && *e == '0'); }();
+    {  // s12c: the player the game itself treats as current: 022B22D4(holder, 023D1930()); CT_VR_PLAYER_PICK=0 keeps entry 0
+        static const bool on = [] { const char* e = std::getenv("CT_VR_PLAYER_PICK"); return !(e && e[0] == '0'); }();
+        static uint32_t lastKit = 0, lastActor = ~0u;
+        static int lastIdx = -2;
+        if (on && f_023D1930 && f_022B22D4) {
+            const uint32_t holder = g_toad_holder;
+            const Cpu saved = *c;
+            f_023D1930(c);
+            const uint32_t port = c->r[3];
+            c->r[3] = holder;
+            c->r[4] = port;
+            f_022B22D4(c);
+            const uint32_t actor = c->r[3];
+            *c = saved;
+            const uint32_t entries = ld32(holder), count = ld32(holder + 8);
+            int idx = -1;
+            for (uint32_t i = 0; actor && i < count && i < 8; ++i)
+                if (ld32(entries + i * 0xC) == actor) idx = int(i);
+            g_toad_pick_actor = idx >= 0 ? actor : 0;  // not found in the list: fall back to entry 0
+            if (kit != lastKit || idx != lastIdx || actor != lastActor) {
+                lastKit = kit, lastIdx = idx, lastActor = actor;
+                const uint32_t pa = idx >= 0 ? actor : ld32(entries);
+                const uint32_t pk = pb_guest(pa) ? ld32(pa + 0x28) : 0;
+                LOG("[ct toad] player pick: index %d of %u, actor 0x%08X, vt 0x%08X (port %u)%s", idx, count, actor,
+                    pb_guest(pk) ? ld32(pk + 0xC) : 0, port, idx >= 0 ? "" : "; not in the list: entry 0");
+            }
+        } else {
+            g_toad_pick_actor = 0;
+        }
+    }
+    {  // s12g/s12k: hide the current player's model in first person (CT_VR_FP_HIDE_MODEL, default on; 0 off), show it again after.
+        // s12k/s12l: CT_VR_FP_HIDE_MODE = model (default: each frame al::hideModel on the holder's current model M if it is not
+        //       hidden or still draws; worked in the headset) | holder (holder hide f_0226EC3C; did not work) | actor (al::hideModel
+        //       on the player actor) | both (holder + actor).
+        // CT_VR_FP_HIDE_DIAG (default 0 = off; 1 on): "[ct hide]" lines, once a second and right after the hide.
+        static const bool on = [] { const char* e = std::getenv("CT_VR_FP_HIDE_MODEL"); return !(e && e[0] == '0'); }();
+        static const int mode = [] {  // 0 holder, 1 actor, 2 both, 3 model
+            const char* e = std::getenv("CT_VR_FP_HIDE_MODE");
+            if (e && !std::strcmp(e, "actor")) return 1;
+            if (e && !std::strcmp(e, "both")) return 2;
+            if (e && !std::strcmp(e, "holder")) return 0;
+            return 3;
+        }();
+        static const bool diag = [] { const char* e = std::getenv("CT_VR_FP_HIDE_DIAG"); return e && e[0] == '1'; }();
+        static bool modeLogged = false, arrLogged = false;
+        static uint32_t enteredH = 0;  // the holder first person is hidden for (any mode)
+        static uint32_t hiddenH = 0, hiddenKit = 0, hiddenActor = 0, hiddenA = 0, hiddenM = 0;
+        static uint8_t hiddenPrev = 0, hiddenAPrev = 1;
+        static auto lastDiag = PbClock::now();
+        if (!modeLogged) {
+            modeLogged = true;
+            LOG("[ct fp] CT_VR_FP_HIDE_MODEL %s, CT_VR_FP_HIDE_MODE %s, CT_VR_FP_HIDE_DIAG %s", on ? "on" : "off",
+                mode == 1 ? "actor" : mode == 2 ? "both" : mode == 3 ? "model" : "holder", diag ? "on" : "off");
+        }
+        auto holderOk = [](uint32_t h) { return pb_guest(h) && ld32(h) == 0x100794E4u && ld32(h + 4) == 0x10079554u; };
+        auto runH = [&](void (*fn)(Cpu*), uint32_t h) {
+            const Cpu saved = *c;
+            c->r[3] = h;
+            fn(c);
+            *c = saved;
+        };
+        // [[X+0x80]+off] as a number, -1 when a pointer is not valid
+        auto flag = [](uint32_t x, uint32_t off) -> int {
+            if (!pb_guest(x)) return -1;
+            const uint32_t q = ld32(x + 0x80);
+            return pb_guest(q) ? int(ld8(q + off)) : -1;
+        };
+        // the draw-visible byte: [[[X+0x44]]+8]+0x10
+        auto vis = [](uint32_t x) -> int {
+            if (!pb_guest(x)) return -1;
+            const uint32_t k = ld32(x + 0x44);
+            if (!pb_guest(k)) return -1;
+            const uint32_t k2 = ld32(k);
+            if (!pb_guest(k2)) return -1;
+            const uint32_t k3 = ld32(k2 + 8);
+            return pb_guest(k3) ? int(ld8(k3 + 0x10)) : -1;
+        };
+        auto cur = [](uint32_t h) -> uint32_t {  // the holder's current model M
+            const uint32_t arr = pb_guest(h) ? ld32(h + 0x14) : 0;
+            if (!pb_guest(arr)) return 0;
+            const uint32_t m = ld32(arr + 4 * ld32(h + 0x18));
+            return pb_guest(m) ? m : 0;
+        };
+        auto num = [](int v, char* buf) { if (v < 0) std::strcpy(buf, "-"); else std::snprintf(buf, 8, "%d", v); };
+        const bool fp = on && ct_vr_fp_on && ct_vr_fp_on();
+        if (enteredH && (hiddenKit != kit || !holderOk(enteredH))) {  // the course is gone: nothing to call
+            LOG("[ct fp] player model holder 0x%08X is gone (actor 0x%08X): forgotten", enteredH, hiddenActor);
+            enteredH = hiddenH = hiddenA = hiddenM = 0;
+        }
+        uint32_t H = 0;
+        const uint32_t actor = g_toad_pick_actor;
+        if (actor && pb_guest(actor)) {
+            const uint32_t h = ld32(actor + 0xF4);
+            if (holderOk(h)) H = h;
+        }
+        bool diagNow = false;
+        if (fp && H) {
+            if (enteredH != H) {
+                if (enteredH) {  // the earlier one comes back
+                    if (hiddenH && hiddenPrev == 0 && f_0226EBC0) runH(f_0226EBC0, hiddenH);
+                    if (hiddenA && hiddenAPrev == 0 && f_0233552C && pb_guest(hiddenA)) runH(f_0233552C, hiddenA);
+                    if (hiddenM && f_0233552C && pb_guest(hiddenM)) runH(f_0233552C, hiddenM);
+                }
+                hiddenH = hiddenA = hiddenM = 0;
+                if ((mode == 0 || mode == 2) && f_0226EC3C) {
+                    hiddenPrev = ld8(H + 0x1D);
+                    runH(f_0226EC3C, H);
+                    hiddenH = H;
+                }
+                if ((mode == 1 || mode == 2) && f_02335610) {
+                    const int f5 = flag(actor, 5);
+                    hiddenAPrev = f5 < 0 ? 1 : uint8_t(f5);  // unreadable: do not show it again
+                    runH(f_02335610, actor);
+                    hiddenA = actor;
+                }
+                enteredH = H, hiddenKit = kit, hiddenActor = actor;
+                diagNow = true;
+                LOG("[ct fp] hid player model (mode %d): actor 0x%08X, holder 0x%08X, prev 0x1D=%u, now 0x1D=%u, actor f5 %d -> %d", mode, actor, H,
+                    unsigned(hiddenPrev), unsigned(ld8(H + 0x1D)), flag(actor, 5) < 0 ? -1 : int(hiddenAPrev), flag(actor, 5));
+                if (diag && !arrLogged) {
+                    arrLogged = true;
+                    const uint32_t arr = ld32(H + 0x14);
+                    LOG("[ct hide] model array 0x%08X, index %u, field 1C %u:", arr, ld32(H + 0x18), ld32(H + 0x1C));
+                    for (uint32_t i = 0; i < 4 && pb_guest(arr); ++i) {
+                        const uint32_t m = ld32(arr + 4 * i);
+                        char f0[8], f1[8], f5[8], v[8];
+                        num(flag(m, 0), f0), num(flag(m, 1), f1), num(flag(m, 5), f5), num(vis(m), v);
+                        LOG("[ct hide]   [%u] 0x%08X f0=%s f1=%s f5=%s vis=%s", i, m, f0, f1, f5, v);
+                    }
+                }
+            }
+            if (mode == 3 && f_02335610) {  // every frame: a re-show is undone
+                const uint32_t M = cur(H);
+                if (M && (flag(M, 5) == 0 || vis(M) > 0)) {
+                    if (hiddenM && hiddenM != M && f_0233552C) runH(f_0233552C, hiddenM);
+                    runH(f_02335610, M);
+                    hiddenM = M;
+                }
+            }
+            if (diag && (diagNow || PbClock::now() - lastDiag >= std::chrono::seconds(1))) {
+                lastDiag = PbClock::now();
+                const uint32_t M = cur(H);
+                char mf0[8], mf1[8], mf5[8], mv[8], af5[8], av[8];
+                num(flag(M, 0), mf0), num(flag(M, 1), mf1), num(flag(M, 5), mf5), num(vis(M), mv);
+                num(flag(actor, 5), af5), num(vis(actor), av);
+                LOG("[ct hide] H: 14=0x%08X 18=%u 1C=%u 1D=%u | M=0x%08X f0=%s f1=%s f5=%s vis=%s | A=0x%08X A44=0x%08X Af5=%s Avis=%s", ld32(H + 0x14),
+                    ld32(H + 0x18), ld32(H + 0x1C), unsigned(ld8(H + 0x1D)), M, mf0, mf1, mf5, mv, actor, pb_guest(actor) ? ld32(actor + 0x44) : 0u, af5, av);
+            }
+        } else if (enteredH && !fp) {
+            if (hiddenH && hiddenPrev == 0 && f_0226EBC0) runH(f_0226EBC0, hiddenH);
+            if (hiddenA && hiddenAPrev == 0 && f_0233552C && pb_guest(hiddenA)) runH(f_0233552C, hiddenA);
+            if (hiddenM && f_0233552C && pb_guest(hiddenM)) runH(f_0233552C, hiddenM);
+            LOG("[ct fp] showed player model (mode %d): actor 0x%08X, holder 0x%08X, 0x1D=%u", mode, hiddenActor, enteredH, unsigned(ld8(enteredH + 0x1D)));
+            enteredH = hiddenH = hiddenA = hiddenM = 0;
+        }
+    }
+    {  // s11r: the facing, once a second (CT_TOAD_FRONT_LOG=1 on; default off since s12a)
+        static const bool on = [] { const char* e = std::getenv("CT_TOAD_FRONT_LOG"); return e && *e && *e != '0'; }();
         static auto lastFront = PbClock::now();
         static int frontLines = 0;
         if (on && frontLines < 3000 && PbClock::now() - lastFront >= std::chrono::seconds(1)) {
@@ -1061,6 +1296,306 @@ extern "C" void hook_0229D1CC(Cpu* c) {
         }
     }
     if (f_0229D1CC_orig) f_0229D1CC_orig(c);
+}
+
+// s12d: GuideMessage::startAppear (EUR v16 020F2A7C; r3 this, r4 icon type, r5 text, r6 duration in frames,
+// -1 = no timer, f1 the root pane's Y in layout units; the End state runs when [this+0x5C] >= 0 and the step
+// reaches it). The in-course how-to-play tips all pass -1 and f1 = 0 (the bottom of the screen). In VR (CT_VR=1):
+// a timer (CT_VR_TIPS_FRAMES, default 180 = 3 s; 0 keeps -1) and Y moved up (CT_VR_TIPS_Y, default +550; 0 keeps
+// the position). CT_VR_TIPS=0 leaves the tip untouched. Every call is logged (re-shows are visible).
+extern "C" __attribute__((weak)) void f_020F2A7C_orig(Cpu* c);
+extern "C" void hook_020F2A7C(Cpu* c) {
+    static const bool on = [] {
+        const char* vr = std::getenv("CT_VR");
+        const char* e = std::getenv("CT_VR_TIPS");
+        return vr && vr[0] == '1' && !(e && e[0] == '0');
+    }();
+    static const int frames = [] {
+        const char* e = std::getenv("CT_VR_TIPS_FRAMES");
+        return e && *e ? std::atoi(e) : 180;
+    }();
+    static const double dy = [] {
+        const char* e = std::getenv("CT_VR_TIPS_Y");
+        return e && *e ? std::atof(e) : 550.0;
+    }();
+    if (on) {
+        const int32_t oldFrames = int32_t(c->r[6]);
+        const double oldY = c->f[1].ps0;
+        int32_t newFrames = oldFrames;
+        if (oldFrames == -1 && frames > 0) newFrames = frames;
+        const double newY = oldY + dy;
+        c->r[6] = uint32_t(newFrames);
+        c->f[1].ps0 = newY;
+        LOG("[ct tips] show: caller LR 0x%08X, icon %u, text 0x%08X, frames %d->%d, y %.1f->%.1f", c->lr, c->r[4], c->r[5],
+            int(oldFrames), int(newFrames), oldY, newY);
+    }
+    if (f_020F2A7C_orig) f_020F2A7C_orig(c);
+}
+
+// s12e: the course HUD (StageSceneLayout, 1280x720; EUR v16 020F8394 = its exeWait, which runs during play,
+// 020F7C20 = its constructor; r3 this). After the original: find panes with 0238ECCC (r3 = this+4, the IUseLayout
+// interface; r4 = a pane name string in the game's rodata; r3 = the pane or 0). Pane: translation f32 x/y/z at
+// +0x1C/+0x20/+0x24, flags byte at +0x44 (0x01 visible, 0x10 matrix dirty). "GuideMenu" (the "menu +" hint) is hidden;
+// "Player", "Coin", "Item" get x = CT_VR_HUD_X (default -600.0) and y = CT_VR_HUD_Y (default 300.0), both absolute (owner's choice, s12 no-build run; layout axes: +x right, +y up; the HUD path does not clip at the canvas edge)
+// (their own x/y are 0; the first originals are logged). CT_VR_HUD_TWEAK=0 off.
+// s12h: pane pointers are cached for up to 4 layout instances (TV + GamePad alternate), LRU; looked up only when an entry is
+// new or incomplete (120 tries per entry), and again if a cached pane left MEM2 or its vtable changed. Logged once per instance.
+extern "C" __attribute__((weak)) void f_0238ECCC(Cpu* c);
+extern "C" __attribute__((weak)) void f_020F8394_orig(Cpu* c);
+extern "C" __attribute__((weak)) void f_020F7C20_orig(Cpu* c);
+namespace {
+void hud_tweak(Cpu* c, uint32_t self) {
+    static const bool on = [] {
+        const char* vr = std::getenv("CT_VR");
+        const char* e = std::getenv("CT_VR_HUD_TWEAK");
+        return vr && vr[0] == '1' && !(e && e[0] == '0');
+    }();
+    static const float y = [] {
+        const char* e = std::getenv("CT_VR_HUD_Y");
+        return e && *e ? float(std::atof(e)) : 300.0f;
+    }();
+    static const float x = [] {
+        const char* e = std::getenv("CT_VR_HUD_X");
+        return e && *e ? float(std::atof(e)) : -600.0f;
+    }();
+    if (!on || !f_0238ECCC || !pb_guest(self)) return;
+    static const struct { const char* name; uint32_t at; } kNames[4] = {
+        {"GuideMenu", 0x1002E3C8u}, {"Player", 0x10074424u}, {"Coin", 0x1000A568u}, {"Item", 0x10039824u}};
+    static bool nameOk[4];
+    static bool namesChecked = false;
+    if (!namesChecked) {
+        namesChecked = true;
+        for (int i = 0; i < 4; ++i) {
+            char got[16] = {};
+            for (int k = 0; k < 15; ++k) got[k] = char(ld8(kNames[i].at + k));
+            nameOk[i] = std::strcmp(got, kNames[i].name) == 0;
+            LOG("[ct hud] pane name at 0x%08X: \"%s\" (%s \"%s\")", kNames[i].at, got, nameOk[i] ? "matches" : "DOES NOT MATCH, pane skipped, wanted", kNames[i].name);
+        }
+    }
+    struct Ent {
+        uint32_t self = 0;
+        uint32_t pane[4] = {};
+        uint32_t vt[4] = {};
+        int tries = 0;
+        unsigned long long stamp = 0;
+        bool logged = false, doneLogged = false;
+    };
+    static Ent ents[4];
+    static unsigned long long clock = 0;
+    static bool origLogged[4] = {};
+    Ent* e = nullptr;
+    for (Ent& t : ents)
+        if (t.self == self) e = &t;
+    if (!e) {  // new instance: replace the least recently used entry
+        e = &ents[0];
+        for (Ent& t : ents)
+            if (t.stamp < e->stamp) e = &t;
+        *e = Ent();
+        e->self = self;
+    }
+    e->stamp = ++clock;
+    bool missing = false;
+    for (int i = 0; i < 4; ++i) {
+        if (!nameOk[i]) continue;
+        if (e->pane[i] && !(pb_guest(e->pane[i]) && ld32(e->pane[i] + 8) == e->vt[i])) {  // stale (course changed, `this` reused)
+            e->pane[i] = 0;
+            e->tries = 0;
+            e->doneLogged = false;
+        }
+        if (!e->pane[i]) missing = true;
+    }
+    if (missing && e->tries < 120) {
+        const Cpu saved = *c;
+        ++e->tries;
+        for (int i = 0; i < 4; ++i) {
+            if (!nameOk[i] || e->pane[i]) continue;
+            c->r[3] = self + 4;
+            c->r[4] = kNames[i].at;
+            f_0238ECCC(c);
+            const uint32_t p = c->r[3];
+            e->pane[i] = pb_guest(p) ? p : 0;
+            e->vt[i] = e->pane[i] ? ld32(p + 8) : 0;  // s12p: the pane vtable is at +8 (0238ECE4); word 0 is a list link
+        }
+        *c = saved;
+        bool all = true;
+        for (int i = 0; i < 4; ++i)
+            if (nameOk[i] && !e->pane[i]) all = false;
+        if ((!e->logged) || (all && !e->doneLogged)) {
+            e->logged = true;
+            e->doneLogged = all;
+            LOG("[ct hud] StageSceneLayout this=0x%08X panes GuideMenu=0x%08X Player=0x%08X Coin=0x%08X Item=0x%08X%s, x=%.1f y=%.1f", self,
+                e->pane[0], e->pane[1], e->pane[2], e->pane[3], all ? " (complete)" : " (incomplete)", double(x), double(y));
+        }
+    }
+    uint32_t* pane = e->pane;
+    if (pane[0]) st8(pane[0] + 0x44, uint8_t(ld8(pane[0] + 0x44) & ~0x01));
+    for (int i = 1; i < 4; ++i) {
+        if (!pane[i]) continue;
+        if (!origLogged[i]) {
+            origLogged[i] = true;
+            LOG("[ct hud] %s original x=%.1f y=%.1f (pane 0x%08X)", kNames[i].name, double(u32_as_f32(ld32(pane[i] + 0x1C))),
+                double(u32_as_f32(ld32(pane[i] + 0x20))), pane[i]);
+        }
+        st32(pane[i] + 0x1C, f32_as_u32(x));
+        st32(pane[i] + 0x20, f32_as_u32(y));
+        st8(pane[i] + 0x44, uint8_t(ld8(pane[i] + 0x44) | 0x10));
+    }
+}
+}  // namespace
+extern "C" void hook_020F8394(Cpu* c) {
+    const uint32_t self = c->r[3];
+    if (f_020F8394_orig) f_020F8394_orig(c);
+    hud_tweak(c, self);
+}
+extern "C" void hook_020F7C20(Cpu* c) {
+    const uint32_t self = c->r[3];
+    if (f_020F7C20_orig) f_020F7C20_orig(c);
+    hud_tweak(c, self);
+}
+
+// s12f: the mine-cart ride's turnip throw. 02201328 = the truck's shoot function (runs every frame of the ride);
+// 021D01E0 (r3 bullet, r4 &origin (3 f32), r5 &dir (3 f32)) copies dir to bullet+0x90 and is called from the shoot
+// function at 0x022014A4 (LR 0x022014A8). In first person (CT_VR_FP_HEAD_AIM, default on; 0 off) that dir is replaced by
+// normalize(headForward*100 - (0, CT_VR_FP_AIM_DROP, 0)) (the game's own: normalize(target - position - (0, 8, 0))),
+// headForward in game world space from ct_xr_host.cpp. Other callers of 021D01E0 are left alone. The first 10 throws
+// of a ride are logged with the game's dir, ours and the head forward.
+extern "C" __attribute__((weak)) void f_02201328_orig(Cpu* c);
+extern "C" __attribute__((weak)) void f_021D01E0_orig(Cpu* c);
+__attribute__((weak)) bool ct_vr_fp_on();                         // ct_xr_host.cpp
+__attribute__((weak)) bool ct_vr_fp_head_forward(double* fwd);    // ct_xr_host.cpp
+namespace {
+bool g_truck_seen = false;
+unsigned long long g_truck_frame = 0;
+int g_truck_logs = 0;
+}
+extern "C" void hook_02201328(Cpu* c) {
+    if (!g_truck_seen || g_ct_lens_frame > g_truck_frame + 300) g_truck_logs = 0;  // a new ride
+    g_truck_seen = true;
+    g_truck_frame = g_ct_lens_frame;
+    if (f_02201328_orig) f_02201328_orig(c);
+}
+// s12j: the mine-cart ride is running (the truck's shoot function ran in the last 2 game frames). Game thread.
+bool ct_truck_active() { return g_truck_seen && g_ct_lens_frame <= g_truck_frame + 2; }
+extern "C" void hook_021D01E0(Cpu* c) {
+    static const bool on = [] {
+        const char* e = std::getenv("CT_VR_FP_HEAD_AIM");
+        return !(e && e[0] == '0');
+    }();
+    static const double drop = [] {
+        const char* e = std::getenv("CT_VR_FP_AIM_DROP");
+        return e && *e ? std::atof(e) : 8.0;
+    }();
+    const uint32_t dir = c->r[5];
+    const bool stackOk = (dir >= mem::kRuntimeStart && dir < mem::kRuntimeEnd - 16) || (dir >= mem::kMem1 && dir < mem::kMem1 + mem::kMem1Size - 16);
+    if (on && c->lr == 0x022014A8u && !(dir & 3) && (pb_guest(dir) || stackOk) && ct_vr_fp_on && ct_vr_fp_on() && ct_vr_fp_head_forward) {
+        double h[3];
+        if (ct_vr_fp_head_forward(h)) {
+            double d[3] = {h[0] * 100.0, h[1] * 100.0 - drop, h[2] * 100.0};
+            const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (n > 1e-6 && std::isfinite(n)) {
+                for (double& v : d) v /= n;
+                if (g_truck_logs < 10) {
+                    ++g_truck_logs;
+                    LOG("[ct aim] truck throw: game dir (%.3f, %.3f, %.3f) -> head dir (%.3f, %.3f, %.3f); head forward (%.3f, %.3f, %.3f), drop %.1f, origin (%.1f, %.1f, %.1f)",
+                        double(u32_as_f32(ld32(dir))), double(u32_as_f32(ld32(dir + 4))), double(u32_as_f32(ld32(dir + 8))), d[0], d[1], d[2], h[0], h[1], h[2], drop,
+                        double(u32_as_f32(ld32(c->r[4]))), double(u32_as_f32(ld32(c->r[4] + 4))), double(u32_as_f32(ld32(c->r[4] + 8))));
+                }
+                for (int k = 0; k < 3; ++k) st32(dir + 4 * k, f32_as_u32(float(d[k])));
+            }
+        }
+    }
+    if (f_021D01E0_orig) f_021D01E0_orig(c);
+}
+
+// s12r: screen wipes (course start circle, clear, miss, fades). Pane::CalculateMtx (EUR v16 024CC1EC, r3 pane) runs for every
+// drawn pane every frame: after the original, a pane named WinCircle00/01, WinCircle, WinCircleDemo, WinMiss (window panes) or
+// PicWipeFade (the full-screen fade picture) has its 4 corners in layout space recorded (global matrix 3x4 row-major at +0x48 applied
+// to (+-w/2, +-h/2) with the size at +0x3C/+0x40; pane origin taken as the centre), the global alpha (+0x46) and the colour (a window:
+// the first frame's material, +0xD0 -> entry +4 -> material +4 RGB; the fade picture: CT_VR_WIPE_PIC_COLOR=RRGGBB, default 000000).
+// Of the wipe panes drawn in one game frame the one with the largest area is kept; the render side (ct_xr_host.cpp) fills each eye
+// outside its quad. CT_VR_WIPE_FILL=0 off (also off without CT_VR=1). The hook's cost: a range check, one 4-byte read and a compare
+// per pane; only the 3 first-letter patterns read on.
+extern "C" __attribute__((weak)) void f_024CC1EC_orig(Cpu* c);
+namespace {
+struct WipeRec {
+    bool valid = false;
+    char name[24] = {};
+    float cr[8] = {};
+    int alpha = 0, col[3] = {0, 0, 0};
+    unsigned long long frame = 0;
+    float area = 0;
+};
+std::mutex g_wipe_mu;
+WipeRec g_wipe_cur, g_wipe_pub;  // cur: the game frame being drawn; pub: the last complete game frame's
+}  // namespace
+extern "C" void hook_024CC1EC(Cpu* c) {
+    const uint32_t pane = c->r[3];
+    if (f_024CC1EC_orig) f_024CC1EC_orig(c);
+    static const bool on = [] {
+        const char* vr = std::getenv("CT_VR");
+        const char* e = std::getenv("CT_VR_WIPE_FILL");
+        return vr && vr[0] == '1' && !(e && e[0] == '0');
+    }();
+    if (!on || !pb_guest(pane)) return;
+    const uint32_t w0 = ld32(pane + 0x80);
+    if (w0 != 0x57696E43u && w0 != 0x57696E4Du && w0 != 0x50696357u) return;  // "WinC", "WinM", "PicW"
+    WipeRec r;
+    for (int i = 0; i < 23; ++i) r.name[i] = char(ld8(pane + 0x80 + i));
+    r.name[23] = 0;
+    static const char* const names[] = {"WinCircle00", "WinCircle01", "WinCircle", "WinCircleDemo", "WinMiss", "PicWipeFade"};
+    bool known = false;
+    for (const char* n : names) known = known || std::strcmp(n, r.name) == 0;
+    if (!known) return;
+    if (!(ld8(pane + 0x44) & 1)) return;
+    r.alpha = ld8(pane + 0x46);
+    if (r.alpha <= 0) return;
+    float m[12];
+    for (int i = 0; i < 12; ++i) m[i] = u32_as_f32(ld32(pane + 0x48 + 4 * i));
+    const float w = u32_as_f32(ld32(pane + 0x3C)), h = u32_as_f32(ld32(pane + 0x40));
+    if (!(w > 0 && h > 0) || !std::isfinite(w + h)) return;
+    for (float v : m) if (!std::isfinite(v)) return;
+    static const float sx[4] = {-0.5f, 0.5f, 0.5f, -0.5f}, sy[4] = {-0.5f, -0.5f, 0.5f, 0.5f};
+    for (int k = 0; k < 4; ++k) {
+        const float x = sx[k] * w, y = sy[k] * h;
+        r.cr[2 * k] = m[0] * x + m[1] * y + m[3];
+        r.cr[2 * k + 1] = m[4] * x + m[5] * y + m[7];
+    }
+    float a2 = 0;
+    for (int k = 0; k < 4; ++k) a2 += r.cr[2 * k] * r.cr[2 * ((k + 1) & 3) + 1] - r.cr[2 * ((k + 1) & 3)] * r.cr[2 * k + 1];
+    r.area = std::fabs(a2);
+    if (w0 == 0x50696357u) {  // the fade picture
+        static const unsigned rgb = [] {
+            const char* e = std::getenv("CT_VR_WIPE_PIC_COLOR");
+            return e && *e ? unsigned(std::strtoul(e, nullptr, 16)) : 0u;
+        }();
+        r.col[0] = int(rgb >> 16 & 255); r.col[1] = int(rgb >> 8 & 255); r.col[2] = int(rgb & 255);
+    } else {
+        const uint32_t fr = ld32(pane + 0xD0);
+        const uint32_t mat = pb_guest(fr) ? ld32(fr + 4) : 0;
+        if (pb_guest(mat))
+            for (int k = 0; k < 3; ++k) r.col[k] = ld8(mat + 4 + k);
+    }
+    r.frame = g_ct_lens_frame;
+    r.valid = true;
+    std::lock_guard<std::mutex> lock(g_wipe_mu);
+    if (g_wipe_cur.valid && g_wipe_cur.frame != r.frame) {
+        g_wipe_pub = g_wipe_cur;
+        g_wipe_cur.valid = false;
+    }
+    if (!g_wipe_cur.valid || r.area > g_wipe_cur.area) g_wipe_cur = r;
+}
+// Render thread: the wipe of the last complete game frame, if it is at most 2 game frames old. name 24 chars, cr 4 layout-space corners
+// (x, y), alpha 0..255, col RGB, frame the game frame.
+bool ct_wipe_get(char* name, float* cr, int* alpha, int* col, unsigned long long* frame) {
+    std::lock_guard<std::mutex> lock(g_wipe_mu);
+    const WipeRec& p = g_wipe_pub;
+    if (!p.valid || g_ct_lens_frame > p.frame + 2) return false;
+    std::memcpy(name, p.name, 24);
+    std::memcpy(cr, p.cr, sizeof p.cr);
+    *alpha = p.alpha;
+    for (int k = 0; k < 3; ++k) col[k] = p.col[k];
+    *frame = p.frame;
+    return true;
 }
 
 extern "C" void hook_02290ABC(Cpu* c) {
@@ -1383,8 +1918,23 @@ extern "C" void hook_022CBCAC(Cpu* c) {
 // everything counts as in view (ct_xr_no_culling).
 extern "C" __attribute__((weak)) void f_0235D76C_orig(Cpu* c);
 __attribute__((weak)) bool ct_xr_no_culling();
+__attribute__((weak)) bool ct_vr_fp_on();        // ct_xr_host.cpp
+__attribute__((weak)) bool ct_vr_cart_cam_on();  // s12m: ct_xr_host.cpp
 extern "C" void hook_0235D76C(Cpu* c) {
     if (ct_xr_no_culling && ct_xr_no_culling()) {
+        c->r[3] = 1;
+        return;
+    }
+    // s12m: the actor clipping judge uses this test and stops the hit sensors of actors "out of view", so in first
+    // person / the cart camera (where the game's own camera is not what we see) everything counts as in view.
+    // CT_VR_FP_CLIP (default 1; 0 = keep the game's test), read once.
+    static const bool clip = [] {
+        const char* e = std::getenv("CT_VR_FP_CLIP");
+        const bool on = !(e && e[0] == '0');
+        LOG("[ct fp] clipping bypass in first person / cart camera: %s (CT_VR_FP_CLIP)", on ? "on" : "off");
+        return on;
+    }();
+    if (clip && ((ct_vr_fp_on && ct_vr_fp_on()) || (ct_vr_cart_cam_on && ct_vr_cart_cam_on()))) {
         c->r[3] = 1;
         return;
     }

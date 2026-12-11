@@ -70,3 +70,7 @@ void ct_stereo_planb_eye(int eye);
 // Game thread: the View of each eye for the camera whose driven View is head12 (made by
 // ct_xr_drive_camera in this game frame). False: none (no headset, not driven, another frame).
 bool ct_xr_eye_views(const float* head12, float* left12, float* right12);
+// s12r, render thread: the HUD panel's matrix for each eye (row-major 4x4: layout point (x/640, y/360, 0, 1) -> clip). False: layouts are not on the panel.
+bool ct_stereo_hud_matrices(double out[2][16]);
+// s12t: the panel's matrix for one eye of the given frame (the frame whose draw made that eye's picture). False: no camera.
+bool ct_stereo_hud_matrix_for(const CtVrFrame& f, int eye, double out[16]);

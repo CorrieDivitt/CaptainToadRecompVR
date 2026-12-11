@@ -52,6 +52,7 @@
 #include <thread>
 #include <vector>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <string>
 #define CT_WD_WEAK  // s11b: the watchdog hooks are defined in this file
@@ -438,6 +439,18 @@ const double g_followTau = [] {
     const double v = e && *e ? std::atof(e) : 1.0;
     return v >= 0.05 && v <= 60.0 ? v : 1.0;
 }();
+// s12b: follow mode also follows Captain Toad's height (the anchor's y). g_followHeight can be set at run time (VR options menu).
+std::atomic<bool> g_followHeight{!env_off("CT_VR_FOLLOW_HEIGHT")};
+const double g_followHeightDead = [] {
+    const char* e = std::getenv("CT_VR_FOLLOW_HEIGHT_DEAD");
+    const double v = e && *e ? std::atof(e) : 40.0;
+    return v >= 0.0 && v <= 5000.0 ? v : 40.0;
+}();
+const double g_followHeightTau = [] {
+    const char* e = std::getenv("CT_VR_FOLLOW_HEIGHT_TAU");
+    const double v = e && *e ? std::atof(e) : 1.0;
+    return v >= 0.05 && v <= 60.0 ? v : 1.0;
+}();
 std::atomic<bool> g_showingCourse{false};  // frame loop: the head-tracked view is up (not the menu screen)
 
 // s11n: first person (L2 toggles, only while a course is shown). CT_VR_FP=0: L2 goes to the game as before.
@@ -479,6 +492,29 @@ const double g_fpFaceSmooth = fp_env("CT_VR_FP_FACE_SMOOTH", 0.7, 0.0, 0.95);
 // s11p: near plane while first person is on, metres (CT_VR_FP_NEAR; 0 = the game's own near). At ~37 units/m the game's near of
 // 100 units is 2.7 m and cut away everything close; 0.1 m is about 3.75 units.
 const double g_fpNear = fp_env("CT_VR_FP_NEAR", 0.1, 0.0, 5.0);
+// s12i: CT_VR_FP_ALIGN (default 1; 0 = old behaviour). At first-person entry the world yaw of the room's forward is fixed so that
+// the direction the player's head points in now becomes Toad's facing in the game world; it stays for the whole first-person
+// session (head turning stays free). g_fpYawWorld = world heading of the room's forward, atan2(x, z), increasing to the left.
+const bool g_fpAlign = !env_off("CT_VR_FP_ALIGN");
+std::atomic<double> g_fpYawWorld{0.0};
+std::atomic<bool> g_fpYawLocked{false};
+std::atomic<bool> g_fpYawNeed{false};  // set at entry; the camera hook does the lock on the game thread
+// s12o: CT_VR_FP_TURN: toad (default; unset/1/toad) = the right stick turns the game camera, the locked world yaw follows the game camera's
+// yaw change while the stick is held (|rx| > 0.2), and Toad's own facing (the PlayerProperty front vector) turns too (CT_VR_FP_TURN_SPEED deg/s,
+// default 90); cam = view only, Toad's facing is not touched; 0 = the old behaviour (the view stays locked). Game thread only, except g_fpTurnStick (pad) which is the same thread too.
+const int g_fpTurnMode = [] {
+    const char* e = std::getenv("CT_VR_FP_TURN");
+    if (e && e[0] == '0') return 0;
+    if (e && !std::strcmp(e, "cam")) return 1;
+    return 2;
+}();
+const double g_fpTurnSpeed = fp_env("CT_VR_FP_TURN_SPEED", 90.0, 1.0, 720.0);
+std::atomic<float> g_fpTurnStick{0.0f};     // the right stick's X as the game gets it in first person (raw), 0 when it does not
+std::atomic<bool> g_fpCamHave{false};       // g_fpCamPrev is valid
+std::atomic<double> g_fpCamPrev{0.0};       // the game camera's yaw at the last game frame while first person is locked
+unsigned long long g_fpCamFrame = ~0ull;
+std::atomic<bool> g_turnLogPending{false};  // 'toad' mode: a yaw was written, log it with the read-back after the game update
+std::atomic<double> g_turnWrote{0.0};
 struct FpState {
     double units = 0.0, playerEye = 0.0, table[3] = {0, 0, 0}, feet[3] = {0, 0, 0};
     bool feetSet = false;
@@ -491,6 +527,20 @@ struct FpState {
 FpState g_fp;
 std::mutex g_fpMutex;
 std::atomic<bool> g_fpOn{false};
+// s12j: mine-cart camera. CT_VR_CART_CAM: unset/1/path = the game camera's own path (default), 0 = off ("chase" is not written: = path).
+// CT_VR_CART_YAW_TAU seconds (default 0.6), CT_VR_CART_STICK_SPEED deg/s (default 90, right stick left/right, dead zone 0.2),
+// CT_VR_CART_CUT units (default 800: a game camera jump of more than that in one frame snaps the yaw instead of smoothing it).
+const int g_cartMode = [] {
+    const char* e = std::getenv("CT_VR_CART_CAM");
+    return e && e[0] == '0' && !e[1] ? 0 : 1;
+}();
+const bool g_cartChaseAsked = [] { const char* e = std::getenv("CT_VR_CART_CAM"); return e && !std::strcmp(e, "chase"); }();
+const double g_cartYawTau = fp_env("CT_VR_CART_YAW_TAU", 0.6, 0.0, 10.0);
+const double g_cartStickSpeed = fp_env("CT_VR_CART_STICK_SPEED", 90.0, 0.0, 720.0);
+const double g_cartCut = fp_env("CT_VR_CART_CUT", 800.0, 10.0, 1.0e6);
+std::atomic<bool> g_cartOn{false};
+std::atomic<float> g_cartStick{0.0f};  // the right stick's X after the dead zone, -1..1 (right positive); ct_xr_pad
+FpState g_cartFp;                       // g_fpMutex: units (per metre), playerEye, table as first person has them
 std::atomic<double> g_headFloorY{-1.0};  // frame loop: the eyes' height above the floor space's floor, -1 = unknown
 XrSpace g_floorSpace = XR_NULL_HANDLE;
 void fp_leave(const char* why);
@@ -555,6 +605,7 @@ const Layout g_layout;
 // render thread can find the eyes a View belongs to (ct_stereo.cpp asks through camera_lookup).
 struct Driven {
     unsigned serial = 0;
+    int eye = -1;  // s12t: -1 the head's entry, 0/1 a plan B eye's entry (the eye whose picture is drawn with it)
     float view[12]{};
     ViewSet views;
     CtVrFrame frame{};
@@ -736,6 +787,7 @@ void size_controls(double seconds) {
     if (key_down(0x21 /* VK_PRIOR */)) push = 1.0;
     if (key_down(0x22 /* VK_NEXT */)) push = -1.0;
     if (g_fpOn.load()) push = 0.0;  // s11n: the size is fixed in first person
+    if (g_cartOn.load()) push = 0.0;  // s12j: and in the cart camera
     const double step = std::exp(0.6 * push * std::fmin(seconds, 0.05));
     if (reset) {
         g_unitsPerMetre = g_defaultUnits;  // s10d: the same as each course starts at (was 3000)
@@ -1500,6 +1552,144 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
 }
 }  // namespace
 
+// s12r (render thread): screen wipes. The game thread records the wipe's quad in layout space (ct_frame.cpp hook_024CC1EC); here
+// everything in each eye outside that quad is filled with the wipe's colour, so only the wipe's hole shows. The quad's corners go
+// through the same matrix a layout draw gets: layout (x, y) -> (x/640, y/360, 0, 1) -> the HUD matrix of the eye (row-major, clip
+// out) -> ndc = xy/w -> pixel ((ndc.x + 1)/2 W, (1 - ndc.y)/2 H) of the eye image (the picture the game drew is blitted whole
+// onto it). A quad partly behind the eye is cut at w = 1 (mm units, 1000 to a metre) first. The game's own draw covers the quad.
+// CT_VR_WIPE_FILL=0 off; CT_VR_WIPE_MIN_ALPHA (default 250; copies cannot blend); CT_VR_WIPE_MARGIN pixels the fill goes into the
+// quad's edge (default 12 since s12t, was 4: covers the pose lag left over); CT_VR_WIPE_FLIPY=1 if the picture is upside down.
+// s12s: CT_VR_WIPE_BAND rows per band (default 8, at most 64); an sRGB eye image gets the colour sRGB-encoded (the buffer copy writes raw bytes).
+bool ct_wipe_get(char* name, float* cr, int* alpha, int* col, unsigned long long* frame);  // ct_frame.cpp
+namespace {
+const bool g_wipeFill = !env_off("CT_VR_WIPE_FILL");
+constexpr int kWipeBlockW = 4096, kWipeBlockH = 64;  // the staging block of one colour
+constexpr VkDeviceSize kWipeBlock = VkDeviceSize(kWipeBlockW) * kWipeBlockH * 4;
+// s12t: ef: the driven frame that drew each eye's picture (null: use the camera snapshot's matrix for both eyes); CT_VR_WIPE_PEREYE=0 ignores ef.
+bool wipe_plan(std::vector<VkBufferImageCopy>* regs, uint8_t* rgb, const CtVrFrame* ef) {
+    static const bool perEye = !env_off("CT_VR_WIPE_PEREYE");
+    static int minAlpha = [] { const char* e = std::getenv("CT_VR_WIPE_MIN_ALPHA"); return e && *e ? std::atoi(e) : 250; }();
+    static int margin = [] { const char* e = std::getenv("CT_VR_WIPE_MARGIN"); return e && *e ? std::max(0, std::atoi(e)) : 12; }();  // s12t: 4 -> 12
+    static bool flipY = [] { const char* e = std::getenv("CT_VR_WIPE_FLIPY"); return e && e[0] == '1'; }();
+    static int band = [] { const char* e = std::getenv("CT_VR_WIPE_BAND"); return e && *e ? std::min(kWipeBlockH, std::max(1, std::atoi(e))) : 8; }();  // s12s
+    static bool wasOn = false;
+    static char lastName[24] = {};
+    char name[24];
+    float cr[8];
+    int alpha = 0, col[3] = {0, 0, 0};
+    unsigned long long frame = 0;
+    double hm[2][16];
+    if (!ct_wipe_get(name, cr, &alpha, col, &frame) || alpha < minAlpha || !ct_stereo_hud_matrices(hm)) {
+        wasOn = false;
+        return false;
+    }
+    bool ownM = false;
+    if (perEye && ef) {
+        double t[2][16];
+        if (ct_stereo_hud_matrix_for(ef[0], 0, t[0]) && ct_stereo_hud_matrix_for(ef[1], 1, t[1])) {
+            std::memcpy(hm, t, sizeof hm);
+            ownM = true;
+        }
+    }
+    const double W = double(g.width), H = double(g.height);
+    const int iW = int(g.width), iH = int(g.height);
+    rgb[0] = uint8_t(col[0]); rgb[1] = uint8_t(col[1]); rgb[2] = uint8_t(col[2]);
+    double bbox[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};  // x0 y0 x1 y1, for the log
+    bool behind[2] = {false, false};
+    for (int e = 0; e < 2; ++e) {
+        regs[e].clear();
+        auto rect = [&](int x0, int y0, int x1, int y1) {
+            x0 = std::max(x0, 0); y0 = std::max(y0, 0); x1 = std::min(x1, iW); y1 = std::min(y1, iH);
+            for (int y = y0; y < y1; y += kWipeBlockH)
+                for (int x = x0; x < x1; x += kWipeBlockW) {
+                    VkBufferImageCopy c{};
+                    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    c.imageOffset = {x, y, 0};
+                    c.imageExtent = {uint32_t(std::min(kWipeBlockW, x1 - x)), uint32_t(std::min(kWipeBlockH, y1 - y)), 1};
+                    regs[e].push_back(c);
+                }
+        };
+        const double* m = hm[e];
+        struct P3 { double x, y, w; };
+        P3 in[4];
+        for (int k = 0; k < 4; ++k) {
+            const double X = cr[2 * k] / 640.0, Y = cr[2 * k + 1] / 360.0;
+            in[k] = {m[0] * X + m[1] * Y + m[3], m[4] * X + m[5] * Y + m[7], m[12] * X + m[13] * Y + m[15]};
+        }
+        std::vector<P3> cut;  // cut at w >= 1
+        for (int k = 0; k < 4; ++k) {
+            const P3 a = in[k], b = in[(k + 1) & 3];
+            const double da = a.w - 1.0, db = b.w - 1.0;
+            if (da >= 0) cut.push_back(a);
+            if ((da >= 0) != (db >= 0)) {
+                const double t = da / (da - db);
+                cut.push_back({a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.w + t * (b.w - a.w)});
+            }
+        }
+        if (cut.empty()) {  // all behind the eye: everything is outside
+            behind[e] = true;
+            rect(0, 0, iW, iH);
+            continue;
+        }
+        std::vector<std::array<double, 2>> p;
+        double pyMin = 1e300, pyMax = -1e300, pxMin = 1e300, pxMax = -1e300;
+        for (const P3& q : cut) {
+            double nx = q.x / q.w, ny = q.y / q.w;
+            double px = (nx * 0.5 + 0.5) * W, py = (flipY ? (ny * 0.5 + 0.5) : (0.5 - ny * 0.5)) * H;
+            px = std::min(1e7, std::max(-1e7, px)); py = std::min(1e7, std::max(-1e7, py));
+            p.push_back({px, py});
+            pxMin = std::min(pxMin, px); pxMax = std::max(pxMax, px);
+            pyMin = std::min(pyMin, py); pyMax = std::max(pyMax, py);
+        }
+        bbox[e][0] = pxMin; bbox[e][1] = pyMin; bbox[e][2] = pxMax; bbox[e][3] = pyMax;
+        if (pyMax < 0 || pyMin > H || pxMax < 0 || pxMin > W) {  // the quad is off the picture
+            rect(0, 0, iW, iH);
+            continue;
+        }
+        const int mg = (pyMax - pyMin > 8.0 * margin && pxMax - pxMin > 8.0 * margin) ? margin : 0;
+        const int top = int(std::floor(pyMin)) + mg, bot = int(std::ceil(pyMax)) - mg;
+        if (top > 0) rect(0, 0, iW, top);
+        if (bot < iH) rect(0, bot, iW, iH);
+        // s12s: bands of `band` rows from the first to the last filled row; each band fills outside the polygon's INNER edge
+        // (left: up to the larger of left(y0), left(y1); right: from the smaller of right(y0), right(y1)); exact for a convex polygon.
+        auto extent = [&](double y, double* lo, double* hi) {
+            y = std::min(std::max(y, pyMin), pyMax);
+            double mn = 1e300, mx = -1e300;
+            const size_t n = p.size();
+            for (size_t k = 0; k < n; ++k) {
+                const auto& a = p[k];
+                const auto& b = p[(k + 1) % n];
+                if (a[1] == y) { mn = std::min(mn, a[0]); mx = std::max(mx, a[0]); }
+                if ((a[1] - y) * (b[1] - y) < 0) {
+                    const double x = a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                    mn = std::min(mn, x); mx = std::max(mx, x);
+                }
+            }
+            *lo = mn; *hi = mx;
+            return mn <= mx;
+        };
+        const int rowA = std::max(top, 0), rowB = std::min(bot, iH);
+        for (int r0 = rowA; r0 < rowB; r0 += band) {
+            const int r1 = std::min(r0 + band, rowB);
+            double l0, h0, l1, h1;
+            if (!extent(double(r0), &l0, &h0) || !extent(double(r1), &l1, &h1)) { rect(0, r0, iW, r1); continue; }
+            const int xl = int(std::floor(std::max(l0, l1))) + mg, xr = int(std::ceil(std::min(h0, h1))) - mg;
+            if (xl > 0) rect(0, r0, xl, r1);
+            if (xr < iW) rect(xr, r0, iW, r1);
+        }
+    }
+    if (!wasOn || std::strncmp(lastName, name, 24) != 0) {
+        std::memcpy(lastName, name, 24);
+        vr_logf("[ct wipe] %s corners (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f) alpha %d colour #%02x%02x%02x game frame %llu; fill on (eye px rect L: %.0f,%.0f..%.0f,%.0f%s, R: %.0f,%.0f..%.0f,%.0f%s) of %dx%d, "
+                "margin %d%s, matrices %s", name, cr[0], cr[1], cr[2], cr[3], cr[4], cr[5], cr[6], cr[7], alpha, col[0], col[1], col[2], frame,
+                bbox[0][0], bbox[0][1], bbox[0][2], bbox[0][3], behind[0] ? " (behind: whole eye)" : "",
+                bbox[1][0], bbox[1][1], bbox[1][2], bbox[1][3], behind[1] ? " (behind: whole eye)" : "", iW, iH, margin, flipY ? ", flipped Y" : "", ownM ? "per eye (its own frame)" : "camera snapshot");
+    }
+    wasOn = true;
+    return true;
+}
+}  // namespace
+
 namespace {
 // s11o, render thread: where the cursor goes in each eye image (pixels). The GamePad picture is view 0: the head's place with the
 // left eye's turn and the game lens (the frustum both eye images were drawn with, recorded.eye[e].fov); the touch picks what is at
@@ -1633,6 +1823,8 @@ void ct_xr_record() {
     g.recorded = g.drawing;
     g.recordedTracked = g.drawing.valid && trackedDraws > 0;
     if (!drivenSerial) ++g_countFlat;
+    CtVrFrame wipeFrames[2]{};  // s12t: the frame each eye's picture was drawn with
+    bool haveWipeFrames = false;
     if (drivenSerial) {
         // the game drew this frame from the head: these are the eyes it used
         std::lock_guard<std::mutex> lock(g_drivenMutex);
@@ -1644,6 +1836,24 @@ void ct_xr_record() {
                 found = true;
             }
         if (found) g.recordedTracked = trackedDraws > 0;
+        // s12t: plan B eye entries of one game frame are serials head+1 (left, eye 0) and head+2 (right, eye 1); drivenSerial is one of them
+        {
+            const Driven* hit = nullptr;
+            for (const Driven& d : g_drivenRing) if (d.serial == drivenSerial) hit = &d;
+            if (hit && hit->eye >= 0) {
+                const unsigned ls = hit->eye == 0 ? drivenSerial : drivenSerial - 1;
+                const Driven* L = nullptr; const Driven* Rr = nullptr;
+                for (const Driven& d : g_drivenRing) {
+                    if (d.serial == ls && d.eye == 0) L = &d;
+                    if (d.serial == ls + 1 && d.eye == 1) Rr = &d;
+                }
+                if (L && Rr) {
+                    wipeFrames[0] = L->frame;
+                    wipeFrames[1] = Rr->frame;
+                    haveWipeFrames = true;
+                }
+            }
+        }
         ++(found ? g_countPictures : g_countLost);
         if (!found) {
             static int reported = 0;
@@ -1696,6 +1906,41 @@ void ct_xr_record() {
         }
         if (!cursorBuf.mapped) curOk[0] = curOk[1] = false;
     }
+    // s12r: a screen wipe's colour around its hole (staging block of one colour; regions per eye)
+    std::vector<VkBufferImageCopy> wipeRegs[2];
+    static gfxvk::Buffer wipeBuf;
+    static uint32_t wipeKey = 0xFFFFFFFFu;
+    if (g_wipeFill && !flatPicture) {
+        uint8_t rgb[3];
+        if (wipe_plan(wipeRegs, rgb, haveWipeFrames ? wipeFrames : nullptr)) {
+            if (!wipeBuf.buffer)
+                wipeBuf = gfxvk::create_buffer(kWipeBlock, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            if (!wipeBuf.mapped) {
+                wipeRegs[0].clear();
+                wipeRegs[1].clear();
+            } else {
+                const bool bgra = g.format == VK_FORMAT_B8G8R8A8_SRGB || g.format == VK_FORMAT_B8G8R8A8_UNORM;
+                const bool enc = srgb(g.format);  // s12s
+                const uint32_t key = uint32_t(rgb[0]) << 16 | uint32_t(rgb[1]) << 8 | rgb[2] | (bgra ? 0x1000000u : 0u) | (enc ? 0x2000000u : 0u);
+                if (key != wipeKey) {
+                    wipeKey = key;
+                    uint8_t c8[3];
+                    for (int k = 0; k < 3; ++k) {
+                        const double l = rgb[k] / 255.0;
+                        const double v = enc ? (l <= 0.0031308 ? 12.92 * l : 1.055 * std::pow(l, 1.0 / 2.4) - 0.055) : l;
+                        c8[k] = uint8_t(std::lround(255.0 * std::min(1.0, std::max(0.0, v))));
+                    }
+                    const uint8_t px[4] = {bgra ? c8[2] : c8[0], c8[1], bgra ? c8[0] : c8[2], 255};
+                    uint8_t* mem = static_cast<uint8_t*>(wipeBuf.mapped);
+                    for (VkDeviceSize i = 0; i < kWipeBlock; i += 4) std::memcpy(mem + i, px, 4);
+                }
+            }
+        } else {
+            wipeRegs[0].clear();
+            wipeRegs[1].clear();
+        }
+    }
     for (int eye = 0; eye < 2; ++eye) {
         transition_image(source[eye], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_ACCESS_TRANSFER_READ_BIT);
@@ -1716,6 +1961,15 @@ void ct_xr_record() {
         blit.dstOffsets[1] = {int32_t(g.width), int32_t(g.height), 1};
         record::vkCmdBlitImage(cmd, source[eye]->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+        if (!wipeRegs[eye].empty()) {  // s12r: the wipe's colour outside its quad
+            VkImageMemoryBarrier w = b;
+            w.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            w.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            w.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            w.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &w);
+            record::vkCmdCopyBufferToImage(cmd, wipeBuf.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(wipeRegs[eye].size()), wipeRegs[eye].data());
+        }
         if (curOk[eye]) {
             // s11o: black outline first, then the yellow reticle on it (a barrier between each write to the same pixels)
             const int W = int(g.width), Hh = int(g.height);
@@ -1925,6 +2179,13 @@ bool current_frame(ViewSet& v, CtVrFrame& frame) {
             for (int k = 0; k < 3; ++k) frame.table[k] = g_fp.table[k];
             if (g_fpNear > 0.0) frame.nearUnits = g_fpNear * g_fp.units;  // s11p
         }
+    } else if (g_cartOn.load(std::memory_order_relaxed)) {  // s12j: the cart camera is life-size too
+        std::lock_guard<std::mutex> fl(g_fpMutex);
+        if (g_cartFp.units > 0.0) {
+            frame.unitsPerMetre = g_cartFp.units;
+            for (int k = 0; k < 3; ++k) frame.table[k] = g_cartFp.table[k];
+            if (g_fpNear > 0.0) frame.nearUnits = g_fpNear * g_cartFp.units;
+        }
     }
     frame.hud = g_layout.hudOn;
     frame.hudCentre[0] = 0;
@@ -2010,6 +2271,9 @@ int ct_toad_positions(float (*out)[3], int max);
 bool ct_toad_scene_active();  // s10d (ct_frame.cpp)
 bool ct_iris_now(double* point);  // session 8l (ct_frame.cpp)
 bool ct_toad_front(float* fx, float* fz);  // s11r (ct_frame.cpp)
+bool ct_toad_turn(double dLeftDeg, double* yawAfter);  // s12n/s12o (ct_frame.cpp); yawAfter in degrees
+bool ct_toad_turn_report(char* buf, size_t cap);  // s12o (ct_frame.cpp)
+bool ct_truck_active();  // s12j (ct_frame.cpp)
 unsigned long long ct_iris_serial();  // session 8n (ct_frame.cpp)
 namespace {
 const bool g_startOnToad = [] { const char* e = std::getenv("CT_VR_START"); return !(e && !std::strcmp(e, "middle")); }();
@@ -2092,6 +2356,10 @@ void fp_eye_save() {
 }
 void fp_leave(const char* why) {
     if (!g_fpOn.exchange(false)) return;
+    g_fpYawLocked = false;  // s12i: the course view is back to the game camera's heading
+    g_fpYawNeed = false;
+    g_fpCamHave = false;  // s12n
+    g_fpTurnStick = 0.0f;
     vr_logf("[ct fp] first person OFF: %s; the course view is back as before (height offset %+.2f m kept)", why, g_heightOffset.load());
 }
 void fp_enter() {
@@ -2125,7 +2393,15 @@ void fp_enter() {
         g_fp.faceFrame = 0;
         g_fp.missing = 0;
     }
+    g_fpYawLocked = false;  // s12i: locked by the camera hook on its first view
+    g_fpYawNeed = g_fpAlign;
+    g_fpCamHave = false;  // s12n
     g_fpOn = true;
+    vr_logf("[ct turn] CT_VR_FP_TURN %s (%s; default toad, cam = view only, 0 = off)", g_fpTurnMode == 0 ? "0" : g_fpTurnMode == 1 ? "cam" : "toad",
+        g_fpTurnMode == 0 ? "the right stick turns the game camera only, the view stays locked"
+        : g_fpTurnMode == 1 ? "the view turns with the game camera while the right stick is held, Toad's facing untouched"
+        : "the view turns with the game camera and Toad's front vector turns too");
+    if (g_fpTurnMode == 2) vr_logf("[ct turn] Toad turns %.0f deg/s (CT_VR_FP_TURN_SPEED)", g_fpTurnSpeed);
     vr_logf("[ct fp] first person ON: %.1f game units to a metre (%s; player's eye %.2f m from %s; Toad's eye %.0f units), "
         "Toad's feet (%.0f, %.0f, %.0f) on the floor point (%.2f, %.2f, %.2f) m, smoothing %.2f, forward %.0f units; "
         "L1/R1 height ignored until it is off",
@@ -2201,12 +2477,47 @@ bool fp_face_smoothed(unsigned long long frame, double* fx, double* fz) {
     return true;
 }
 }  // namespace
+// s12f: the head's forward direction in game world space (centre of the eyes, from the driven View's row 2:
+// a View maps world -> view with the camera looking down -z, so forward = -(m[8], m[9], m[10])), first person only.
+// Written in ct_xr_drive_camera (game thread) for the frame's first driven camera; read from the game thread.
+static double g_fpHeadFwd[3];                          // g_drivenMutex
+static unsigned long long g_fpHeadFwdFrame = ~0ull;    // g_drivenMutex: g_gameFrames of the last write
+bool ct_vr_fp_on() { return g_fpOn.load(std::memory_order_relaxed); }
+bool ct_vr_cart_cam_on() { return g_cartOn.load(std::memory_order_relaxed); }  // s12m
+bool ct_vr_fp_head_forward(double* fwd) {
+    if (!fwd || !g_fpOn.load(std::memory_order_relaxed)) return false;
+    std::lock_guard<std::mutex> lock(g_drivenMutex);
+    if (g_fpHeadFwdFrame == ~0ull || g_gameFrames - g_fpHeadFwdFrame > 3) return false;
+    for (int k = 0; k < 3; ++k) fwd[k] = g_fpHeadFwd[k];
+    return true;
+}
 // s11p: the near plane wanted now, game units (0: none; the game's own). Game thread (ct_frame.cpp ct_write_lens).
 double ct_xr_fp_near_units(double* metres) {
-    if (!(g_fpNear > 0.0) || !g_fpOn.load(std::memory_order_relaxed)) return 0.0;
+    const bool fp = g_fpOn.load(std::memory_order_relaxed);
+    if (!(g_fpNear > 0.0) || !(fp || g_cartOn.load(std::memory_order_relaxed))) return 0.0;
     std::lock_guard<std::mutex> fl(g_fpMutex);
+    const double units = fp ? g_fp.units : g_cartFp.units;  // s12j: the cart camera has its own
     if (metres) *metres = g_fpNear;
-    return g_fp.units > 0.0 ? g_fpNear * g_fp.units : 0.0;
+    return units > 0.0 ? g_fpNear * units : 0.0;
+}
+// s12i: the head's yaw in the room frame (left positive, radians) from the eye's rotation (row-major, as CtVrEye::rot): the horizontal
+// part of -z of the eye; looking nearly straight up or down, the eye's up vector stands in. False: not usable.
+static bool ct_head_yaw_room(const double* rot, double* yaw) {
+    double fx = -rot[2], fz = -rot[8];
+    if (std::sqrt(fx * fx + fz * fz) < 0.3) {
+        const double s = rot[5] > 0.0 ? 1.0 : -1.0;  // the viewing direction's y is -rot[5]: looking down (rot[5] > 0), the up vector leans forward
+        fx = s * rot[1];
+        fz = s * rot[7];
+    }
+    if (!(std::sqrt(fx * fx + fz * fz) > 1e-3)) return false;
+    *yaw = std::atan2(-fx, -fz);
+    return std::isfinite(*yaw);
+}
+static double ct_wrap_pi(double a) {
+    const double pi = 3.14159265358979323846;
+    while (a > pi) a -= 2.0 * pi;
+    while (a < -pi) a += 2.0 * pi;
+    return a;
 }
 int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     static const int mode = [] {
@@ -2469,6 +2780,14 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                             an.p[0] += dx * k;
                             an.p[2] += dz * k;
                         }
+                        if (g_followHeight.load(std::memory_order_relaxed)) {  // s12b: the same, for height (its own dead zone and time constant)
+                            const double dy = toad[1] - an.p[1];
+                            const double ady = std::fabs(dy);
+                            if (ady > g_followHeightDead && std::isfinite(ady)) {
+                                const double alpha = 1.0 - std::exp(-double(n) / 60.0 / g_followHeightTau);
+                                an.p[1] += dy * alpha * (ady - g_followHeightDead) / ady;
+                            }
+                        }
                     }
                 }
             } else {
@@ -2478,14 +2797,138 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
         for (int r = 0; r < 3; ++r)
             held[r] = double(view[4 * r]) * an.p[0] + double(view[4 * r + 1]) * an.p[1] + double(view[4 * r + 2]) * an.p[2] + double(view[4 * r + 3]);
     }
+    // s12i: the world yaw of the room's forward, when it is not the game camera's heading (first person, locked at entry)
+    bool yawOn = false;
+    double yawWorld = 0.0;
+    if (g_fpOn.load(std::memory_order_relaxed)) {
+        if (g_fpYawNeed.exchange(false)) {
+            float tx, tz;
+            double psi;
+            const double deg = 180.0 / 3.14159265358979323846;
+            const double camYaw = std::atan2(-double(view[8]), -double(view[10]));
+            if (ct_toad_front(&tx, &tz) && ct_head_yaw_room(f.eye[0].rot, &psi)) {
+                const double toadYaw = std::atan2(double(tx), double(tz));
+                g_fpYawWorld = ct_wrap_pi(toadYaw - psi);
+                g_fpYawLocked = true;
+                if (std::isfinite(camYaw) && view[8] * view[8] + view[10] * view[10] > 0.0025f) {  // s12n: reference for the turn
+                    g_fpCamPrev = camYaw;
+                    g_fpCamHave = true;
+                    g_fpCamFrame = g_gameFrames;
+                }
+                vr_logf("[ct fp] align: head yaw %.1f deg (left positive), Toad facing %.1f deg, game camera yaw %.1f deg, world yaw set to %.1f deg "
+                    "(the room's forward; the head's direction now = Toad's facing; locked until first person is off)",
+                    psi * deg, toadYaw * deg, camYaw * deg, g_fpYawWorld.load() * deg);
+            } else {
+                vr_logf("[ct fp] align: Toad's facing or the head's yaw is not known at entry, the old behaviour stays (the game camera's heading)");
+            }
+        }
+        if (g_fpYawLocked.load()) {
+            if (g_fpTurnMode > 0 && g_fpCamFrame != g_gameFrames) {  // s12n: once per game frame (the hook may run twice a frame)
+                g_fpCamFrame = g_gameFrames;
+                if (view[8] * view[8] + view[10] * view[10] > 0.0025f) {
+                    const double camYaw = std::atan2(-double(view[8]), -double(view[10]));
+                    if (g_fpCamHave.load() && std::isfinite(camYaw)) {
+                        // the stick is held: the view follows the game camera's turn; idle: only the reference moves (the game's own automatic camera does not spin the view)
+                        if (std::fabs(g_fpTurnStick.load()) > 0.2f) g_fpYawWorld = ct_wrap_pi(g_fpYawWorld.load() + ct_wrap_pi(camYaw - g_fpCamPrev.load()));
+                    }
+                    g_fpCamPrev = camYaw;
+                    g_fpCamHave = std::isfinite(camYaw);
+                }
+                if (g_turnLogPending.exchange(false)) {  // 'toad' mode, 1/s: after the game update, what the facing reads back as
+                    char line[320];
+                    if (ct_toad_turn_report(line, sizeof line)) vr_logf("[ct turn] %s (wrote yaw %.1f deg)", line, g_turnWrote.load());
+                    else vr_logf("[ct turn] front vector not readable");
+                }
+            }
+            yawOn = true;
+            yawWorld = g_fpYawWorld.load();
+        }
+    }
+    // s12j: the mine-cart camera (CT_VR_CART_CAM), game thread, state once per game frame (g_drivenMutex is held). The first camera of
+    // a frame supplies the game camera's place and heading (cam, alpha); later cameras of the frame use the stored values.
+    struct CartState {
+        bool on = false;
+        unsigned long long frame = ~0ull;
+        double psi0 = 0.0, off = 0.0, alphaS = 0.0, cam[3] = {0, 0, 0}, eye = 1.6, units = 0.0, table[3] = {0, 0, 0};
+    };
+    static CartState cart;
+    if (g_cartMode && cart.frame != g_gameFrames) {
+        const unsigned long long prev = cart.frame;
+        cart.frame = g_gameFrames;
+        if (cart.on && !g_cartOn.load()) cart.on = false;  // switched off from outside (VR stopped)
+        const bool fp = g_fpOn.load(), showing = g_showingCourse.load(), truck = ct_truck_active();
+        double cam[3];
+        for (int k = 0; k < 3; ++k)
+            cam[k] = -(double(view[k]) * view[3] + double(view[4 + k]) * view[7] + double(view[8 + k]) * view[11]);
+        const bool camOk = std::isfinite(cam[0] + cam[1] + cam[2]) && view[8] * view[8] + view[10] * view[10] > 0.0025f;
+        const double alpha = camOk ? std::atan2(-double(view[8]), -double(view[10])) : 0.0;
+        if (cart.on && !(truck && !fp && showing)) {
+            cart.on = false;
+            g_cartOn = false;
+            g_cartStick = 0.0f;
+            vr_logf("[ct cart] camera off: %s", fp ? "first person is on" : !showing ? "the course is not on screen" : "the ride is over (the truck stopped)");
+        }
+        if (!cart.on && truck && !fp && showing && camOk) {
+            double eye = g_headFloorY.load();
+            if (!(eye > 0.3 && eye < 2.6)) eye = g_fpPlayerEye;
+            double psi;
+            if (ct_head_yaw_room(f.eye[0].rot, &psi)) {
+                cart.on = true;
+                cart.eye = eye;
+                cart.psi0 = psi;
+                cart.off = 0.0;
+                cart.alphaS = alpha;
+                std::memcpy(cart.cam, cam, sizeof cam);
+                for (int k = 0; k < 3; ++k) cart.table[k] = 0.5 * (f.eye[0].pos[k] + f.eye[1].pos[k]);
+                cart.table[1] -= eye;  // the floor under the head, as first person has it
+                cart.units = g_fpUnitsEnv > 0.0 ? g_fpUnitsEnv : g_fpEye.load() / eye;
+                g_cartOn = true;
+                const double deg = 180.0 / 3.14159265358979323846;
+                vr_logf("[ct cart] camera on (path): the player's eye at the game camera (%.0f, %.0f, %.0f), %.1f units/m (player's eye %.2f m, Toad's eye %.0f units), "
+                    "game camera heading %.1f deg, head yaw %.1f deg, yaw smoothing %.2f s, stick %.0f deg/s, cut %.0f units%s",
+                    cam[0], cam[1], cam[2], cart.units, eye, g_fpEye.load(), alpha * deg, psi * deg, g_cartYawTau, g_cartStickSpeed, g_cartCut,
+                    g_cartChaseAsked ? "; 'chase' is not written, this is path" : "");
+            }
+        } else if (cart.on && camOk) {
+            const bool gap = prev == ~0ull || g_gameFrames <= prev || g_gameFrames - prev > 30;
+            const unsigned long long n = gap ? 1 : std::min<unsigned long long>(g_gameFrames - prev, 6);
+            double moved = 0.0;
+            for (int k = 0; k < 3; ++k) moved += (cam[k] - cart.cam[k]) * (cam[k] - cart.cam[k]);
+            if (gap || std::sqrt(moved) > g_cartCut || !(g_cartYawTau > 0.0)) {
+                cart.alphaS = alpha;
+            } else {
+                const double w = 1.0 - std::exp(-double(n) / 60.0 / g_cartYawTau);
+                cart.alphaS = ct_wrap_pi(cart.alphaS + w * ct_wrap_pi(alpha - cart.alphaS));
+            }
+            // stick right turns the view right = the room's forward heading goes down (headings increase to the left)
+            cart.off = ct_wrap_pi(cart.off - double(g_cartStick.load()) * g_cartStickSpeed * 3.14159265358979323846 / 180.0 * double(n) / 60.0);
+            std::memcpy(cart.cam, cam, sizeof cam);
+        }
+        if (cart.on) {
+            cart.units = g_fpUnitsEnv > 0.0 ? g_fpUnitsEnv : g_fpEye.load() / cart.eye;  // L1/R1 live
+            std::lock_guard<std::mutex> fl(g_fpMutex);
+            g_cartFp.units = cart.units;
+            g_cartFp.playerEye = cart.eye;
+            for (int k = 0; k < 3; ++k) g_cartFp.table[k] = cart.table[k];
+        }
+    }
+    if (cart.on) {
+        yawOn = true;
+        yawWorld = cart.alphaS - cart.psi0 + cart.off;  // the head's direction at the start maps onto the camera's heading
+    }
     // levelling, as ct_stereo.cpp does it
     double level[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
     if (f.level) {
         const double up[3] = {view[1], view[5], view[9]};
         double ahead[3] = {up[2] * up[0], up[2] * up[1], up[2] * up[2] - 1.0};
         const double h = std::sqrt(ahead[0] * ahead[0] + ahead[1] * ahead[1] + ahead[2] * ahead[2]);
-        if (h > 0.05) {
-            for (double& a : ahead) a /= h;
+        if (yawOn) {  // s12i: the room's forward is a fixed world heading (D = (sin y, 0, cos y)), in the game View's axes
+            const double dx = std::sin(yawWorld), dz = std::cos(yawWorld);
+            for (int r = 0; r < 3; ++r) ahead[r] = double(view[4 * r]) * dx + double(view[4 * r + 2]) * dz;
+        }
+        if (yawOn || h > 0.05) {
+            if (!yawOn)
+                for (double& a : ahead) a /= h;
             const double right[3] = {ahead[1] * up[2] - ahead[2] * up[1], ahead[2] * up[0] - ahead[0] * up[2],
                                      ahead[0] * up[1] - ahead[1] * up[0]};
             for (int k = 0; k < 3; ++k) {
@@ -2517,6 +2960,13 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 held[r] = double(view[4 * r]) * feet[0] + double(view[4 * r + 1]) * feet[1] + double(view[4 * r + 2]) * feet[2] +
                           double(view[4 * r + 3]) - g_fpForward * level[6 + r];
         }
+    }
+    if (cart.on) {  // s12j: the held point is the game camera's place less the player's eye height (in game units): the eye lands on the camera
+        g_gameFrame.unitsPerMetre = cart.units;
+        for (int k = 0; k < 3; ++k) g_gameFrame.table[k] = cart.table[k];
+        const double pt[3] = {cart.cam[0], cart.cam[1] - cart.units * cart.eye, cart.cam[2]};
+        for (int r = 0; r < 3; ++r)
+            held[r] = double(view[4 * r]) * pt[0] + double(view[4 * r + 1]) * pt[1] + double(view[4 * r + 2]) * pt[2] + double(view[4 * r + 3]);
     }
     const double head[3] = {0.5 * (f.eye[0].pos[0] + f.eye[1].pos[0]), 0.5 * (f.eye[0].pos[1] + f.eye[1].pos[1]),
                             0.5 * (f.eye[0].pos[2] + f.eye[1].pos[2])};
@@ -2559,6 +3009,16 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     }
     for (float o : out)
         if (!std::isfinite(o)) return 0;
+    if (g_fpOn.load(std::memory_order_relaxed) && g_fpHeadFwdFrame != g_gameFrames) {  // s12f (g_drivenMutex is held)
+        const double fx = -double(out[8]), fy = -double(out[9]), fz = -double(out[10]);
+        const double n = std::sqrt(fx * fx + fy * fy + fz * fz);
+        if (n > 1e-6) {
+            g_fpHeadFwd[0] = fx / n;
+            g_fpHeadFwd[1] = fy / n;
+            g_fpHeadFwd[2] = fz / n;
+            g_fpHeadFwdFrame = g_gameFrames;
+        }
+    }
     // Plan B: the same View from each eye's own place and turn (the rule above with the eye for the head)
     float eyeOut[2][12];
     double eyeT[2][3];
@@ -2632,6 +3092,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     ++g_countViews;
     Driven& d = g_drivenRing[g_drivenSerial % 32];
     d.serial = ++g_drivenSerial;
+    d.eye = -1;
     std::memcpy(d.view, out, sizeof out);
     d.views = g_gameViews;
     d.frame = f;
@@ -2655,6 +3116,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
         for (int e = 0; e < 2; ++e) {
             Driven& de = g_drivenRing[g_drivenSerial % 32];
             de.serial = ++g_drivenSerial;
+            de.eye = e;  // s12t
             std::memcpy(de.view, eyeOut[e], sizeof de.view);
             de.views = g_gameViews;
             // Both eyes of this frame are this eye (as in the F6 own-eye pictures): whatever eye a draw is
@@ -2819,6 +3281,7 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
         g_curOn = false;  // s11o
         g_curDown = false;
         if (g_fpOn.load()) fp_leave("VR is not running");
+        if (g_cartOn.exchange(false)) LOG("[ct cart] camera off: VR is not running");
         return;
     }
     const bool pressed = (*buttons & 0x00040000u) != 0;  // input.h kStickL: the left stick pressed in
@@ -2829,9 +3292,14 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
             "[ct height] CT_VR_PAD_HEIGHT %s (R1 raise view / course down, L1 lower view / course up, 0.3 m/s; offset %+.2f m)",
             g_followAllowed ? "on" : "off", g_followOn.load() ? "on" : "off", g_followDead, g_followTau, g_padHeight ? "on" : "off",
             g_heightOffset.load());
+        LOG("[ct follow] height follow %s (CT_VR_FOLLOW_HEIGHT; time constant %.2f s, dead zone %.0f units)",
+            g_followHeight.load() ? "on" : "off", g_followHeightTau, g_followHeightDead);
         LOG("[ct fp] CT_VR_FP %s (L2 toggles first person in a course; L1/R1 there = eye down/up (30..200, kept in save/ct_vr_fp.txt); Toad's eye %.0f units, player's eye %.2f m if no floor space, "
             "units override %.1f, smoothing %.2f, forward %.0f units)",
             g_fpAllowed ? "on" : "off", g_fpEye.load(), g_fpPlayerEye, g_fpUnitsEnv, g_fpSmooth, g_fpForward);
+        LOG("[ct cart] CT_VR_CART_CAM %s%s (the mine-cart ride: the eye at the game camera, world yaw follows its heading, tau %.2f s; right stick left/right turns "
+            "%.0f deg/s, up/down size off; L1/R1 = eye height; FP (L2) overrides)", g_cartMode ? "path" : "off", g_cartChaseAsked ? " ('chase' asked: not written)" : "",
+            g_cartYawTau, g_cartStickSpeed);
         LOG("[ct touch] CT_VR_TOUCH_CURSOR %s (hold ZR: right stick moves the cursor, the pad's bottom button or L1 = touch; speed %.2f picture widths/s, "
             "cursor drawn %.1f m in front of the head; recentre at each ZR press %s; head follow %.2f)", g_touchCursor ? "on" : "off", g_touchSpeed,
             g_touchDepth, g_touchRecentre ? "on" : "off", g_touchFollow);
@@ -2946,7 +3414,7 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
         if (g_padHeight && g_showingCourse) {
             dir = ((*buttons & 0x20u) ? 1 : 0) - ((*buttons & 0x10u) ? 1 : 0);
             *buttons &= ~0x30u;
-            if (g_fpOn.load()) {  // s11q: in first person L1/R1 set Toad's eye height instead (R1 up, L1 down); the course height is left alone
+            if (g_fpOn.load() || g_cartOn.load()) {  // s12j: and in the cart camera; s11q: in first person L1/R1 set Toad's eye height instead (R1 up, L1 down); the course height is left alone
                 eyeDir = -dir;
                 dir = 0;
             }
@@ -2970,8 +3438,58 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
     }
     g_stickY = *ry;
     g_stickPressed = pressed;
+    if (g_cartOn.load(std::memory_order_relaxed)) {  // s12j: the cart camera takes the right stick's X (the game does not see it) and the size control is off
+        const float m = std::fabs(*rx);
+        g_cartStick = m < 0.2f ? 0.0f : std::copysign(std::fmin(1.0f, (m - 0.2f) / 0.8f), *rx);
+        *rx = 0.0f;
+        g_stickY = 0.0f;
+        g_stickPressed = false;
+    } else {
+        g_cartStick = 0.0f;
+    }
+    // s12p: first person in the mine cart: the game camera does not follow the stick there, so the stick turns the view directly (below)
+    const bool cartFp = g_fpOn.load() && !g_cartOn.load(std::memory_order_relaxed) && ct_truck_active();
+    float cartFpStick = 0.0f;
+    if (cartFp) {
+        const float m = std::fabs(*rx);
+        cartFpStick = m < 0.2f ? 0.0f : std::copysign(std::fmin(1.0f, (m - 0.2f) / 0.8f), *rx);
+        *rx = 0.0f;
+    }
     *ry = 0;
     if (pressed) *rx = 0;
+    {  // s12n: first person: the right stick's X reaches the game camera (above); the camera hook turns the view with it, 'toad' also turns Toad
+        static auto last = std::chrono::steady_clock::now();
+        static auto lastLog = last;
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::fmin(std::chrono::duration<double>(now - last).count(), 0.05);
+        last = now;
+        const bool active = g_fpTurnMode > 0 && g_fpOn.load() && !g_cartOn.load(std::memory_order_relaxed) && !cartFp;
+        static bool cartLogged = false;
+        if (!cartFp) {
+            cartLogged = false;
+        } else {
+            if (!cartLogged) {
+                cartLogged = true;
+                LOG("[ct turn] cart first person: right stick turns the view directly");
+            }
+            // same sign as the cart camera's stick offset: stick right = the yaw (left positive) goes down; Toad is not turned, the camera-delta add is skipped (g_fpTurnStick = 0)
+            if (g_fpTurnMode > 0 && cartFpStick != 0.0f)
+                g_fpYawWorld = ct_wrap_pi(g_fpYawWorld.load() - double(cartFpStick) * g_fpTurnSpeed * 3.14159265358979323846 / 180.0 * dt);
+        }
+        const float s = active ? *rx : 0.0f;
+        g_fpTurnStick = s;
+        if (active && g_fpTurnMode == 2 && std::fabs(s) > 0.2f) {
+            const double m = std::fmin(1.0, (std::fabs(double(s)) - 0.2) / 0.8);
+            // stick right = turn right = the facing yaw (atan2(x, z), left positive) goes down; ct_toad_turn rotates the front vector about up by +dLeft
+            const double dLeft = -std::copysign(m, double(s)) * g_fpTurnSpeed * dt;
+            double yawAfter;
+            if (ct_toad_turn(dLeft, &yawAfter) && std::chrono::duration<double>(now - lastLog).count() >= 1.0) {
+                lastLog = now;
+                g_turnWrote = yawAfter;
+                g_turnLogPending = true;
+            }
+        }
+    }
 }
 
 // hle/system_stubs.cpp VPADRead (game thread; every read, repeated ones too), after ct_xr_pad. s11o: in cursor mode the touch is the cursor's

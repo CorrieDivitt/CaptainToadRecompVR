@@ -483,6 +483,59 @@ bool layout_matrix(const float* x) {
     return std::fabs(x[12]) < 1e-5f && std::fabs(x[13]) < 1e-5f && std::fabs(x[14] + 1.0f) < 1e-4f && x[15] > 300.0f &&
            x[15] < 30000.0f && std::fabs(x[8]) < 1e-5f && std::fabs(x[9]) < 1e-5f && std::fabs(x[10] + 1.0f) < 0.01f;
 }
+// s12t: the layout panel's matrix for one eye of a frame (row-major; clip (x, y, ., w) of a layout draw -> room). camP: the game camera's
+// projection (only its row 3 is used). g_mutex held by the caller (pause state).
+void hud_matrix(const CtVrFrame& f, const CtVrEye& y, const double* camP, double* out) {
+    double lens[16]{}, le[16];
+    lens[0] = 2.0 / (y.tanRight - y.tanLeft);
+    lens[2] = (y.tanRight + y.tanLeft) / (y.tanRight - y.tanLeft);
+    lens[5] = 2.0 / (y.tanUp - y.tanDown);
+    lens[6] = (y.tanUp + y.tanDown) / (y.tanUp - y.tanDown);
+    for (int i = 12; i < 16; ++i) lens[i] = camP[i];
+    // the layout panel: clip (x, y, ., w) of a layout draw -> the point (x/w, y/w) of a 16:9 panel
+    // in the room, facing the recentre point; 1,000 units to a metre here. Clip z is 0: in front
+    // of everything, whatever the draw's depth test.
+    // session 7j: during a pause the panel is as wide as the menu screen's view (CT_VR_PAUSE_WIDTH, metres)
+    static const double pauseWidth = [] {
+        const char* e = std::getenv("CT_VR_PAUSE_WIDTH");
+        const double v = e && *e ? std::atof(e) : 2.6;
+        return v > 0.3 && v < 10.0 ? v : 2.6;
+    }();
+    const double k = 1000.0, hw = (g_pauseLatched ? 0.5 * pauseWidth : f.hudHalfWidth) * k, hh = hw * 9.0 / 16.0;
+    // session 7i: any direction; the panel faces the recentre point, or during a pause the place
+    // the player's head was when it began (the panel then sits in front of their gaze)
+    double c[3], nrm[3];
+    for (int q = 0; q < 3; ++q) {
+        c[q] = g_pauseLatched ? g_pauseCentre[q] : f.hudCentre[q];
+        nrm[q] = (g_pauseLatched ? g_pauseFacing[q] : 0.0) - c[q];
+    }
+    {
+        const double nl = std::sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
+        for (int q = 0; q < 3; ++q) nrm[q] = nl > 0 ? nrm[q] / nl : (q == 2 ? 1.0 : 0.0);
+    }
+    double rt[3] = {nrm[2], 0, -nrm[0]};  // (0, 1, 0) x normal
+    {
+        const double rl = std::sqrt(rt[0] * rt[0] + rt[2] * rt[2]);
+        if (rl > 1e-6) { rt[0] /= rl; rt[2] /= rl; } else { rt[0] = 1; rt[2] = 0; }
+    }
+    const double upv[3] = {nrm[1] * rt[2] - nrm[2] * rt[1], nrm[2] * rt[0] - nrm[0] * rt[2], nrm[0] * rt[1] - nrm[1] * rt[0]};
+    const double panel[16] = {hw * rt[0], hh * upv[0], 0, c[0] * k,
+                              hw * rt[1], hh * upv[1], 0, c[1] * k,
+                              hw * rt[2], hh * upv[2], 0, c[2] * k,
+                              0,          0,           0, 1};
+    double view[16]{};
+    for (int r = 0; r < 3; ++r) {
+        double t = 0;
+        for (int c = 0; c < 3; ++c) {
+            view[4 * r + c] = y.rot[3 * c + r];
+            t += y.rot[3 * c + r] * y.pos[c] * k;
+        }
+        view[4 * r + 3] = -t;
+    }
+    view[15] = 1;
+    mul4(lens, view, le);
+    mul4(le, panel, out);
+}
 Snapshot snapshot() {
     std::lock_guard<std::mutex> lock(g_mutex);
     Snapshot s;
@@ -623,50 +676,7 @@ Snapshot snapshot() {
                 for (int k = 0; k < 3; ++k) side += f.headRot[3 * k] * (y.pos[k] - mid[k]);
                 g_matrices.lensShift[e] = side * f.unitsPerMetre / f.focus;
             }
-            // the layout panel: clip (x, y, ., w) of a layout draw -> the point (x/w, y/w) of a 16:9 panel
-            // in the room, facing the recentre point; 1,000 units to a metre here. Clip z is 0: in front
-            // of everything, whatever the draw's depth test.
-            // session 7j: during a pause the panel is as wide as the menu screen's view (CT_VR_PAUSE_WIDTH, metres)
-            static const double pauseWidth = [] {
-                const char* e = std::getenv("CT_VR_PAUSE_WIDTH");
-                const double v = e && *e ? std::atof(e) : 2.6;
-                return v > 0.3 && v < 10.0 ? v : 2.6;
-            }();
-            const double k = 1000.0, hw = (g_pauseLatched ? 0.5 * pauseWidth : f.hudHalfWidth) * k, hh = hw * 9.0 / 16.0;
-            // session 7i: any direction; the panel faces the recentre point, or during a pause the place
-            // the player's head was when it began (the panel then sits in front of their gaze)
-            double c[3], nrm[3];
-            for (int q = 0; q < 3; ++q) {
-                c[q] = g_pauseLatched ? g_pauseCentre[q] : f.hudCentre[q];
-                nrm[q] = (g_pauseLatched ? g_pauseFacing[q] : 0.0) - c[q];
-            }
-            {
-                const double nl = std::sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]);
-                for (int q = 0; q < 3; ++q) nrm[q] = nl > 0 ? nrm[q] / nl : (q == 2 ? 1.0 : 0.0);
-            }
-            double rt[3] = {nrm[2], 0, -nrm[0]};  // (0, 1, 0) x normal
-            {
-                const double rl = std::sqrt(rt[0] * rt[0] + rt[2] * rt[2]);
-                if (rl > 1e-6) { rt[0] /= rl; rt[2] /= rl; } else { rt[0] = 1; rt[2] = 0; }
-            }
-            const double upv[3] = {nrm[1] * rt[2] - nrm[2] * rt[1], nrm[2] * rt[0] - nrm[0] * rt[2], nrm[0] * rt[1] - nrm[1] * rt[0]};
-            const double panel[16] = {hw * rt[0], hh * upv[0], 0, c[0] * k,
-                                      hw * rt[1], hh * upv[1], 0, c[1] * k,
-                                      hw * rt[2], hh * upv[2], 0, c[2] * k,
-                                      0,          0,           0, 1};
-            double view[16]{};
-            for (int r = 0; r < 3; ++r) {
-                double t = 0;
-                for (int c = 0; c < 3; ++c) {
-                    view[4 * r + c] = y.rot[3 * c + r];
-                    t += y.rot[3 * c + r] * y.pos[c] * k;
-                }
-                view[4 * r + 3] = -t;
-            }
-            view[15] = 1;
-            for (int i = 8; i < 12; ++i) lens[i] = 0;
-            mul4(lens, view, le);
-            mul4(le, panel, g_matrices.hud[e]);
+            hud_matrix(f, y, g_camera.p, g_matrices.hud[e]);  // s12t
         }
         g_matrices.camera = g_camera.id;
         g_matrices.eyes = eyesId;
@@ -691,6 +701,23 @@ Snapshot snapshot() {
     return s;
 }
 }  // namespace
+
+// s12r: the panel's matrix for each eye (what a layout draw's clip position is multiplied by).
+bool ct_stereo_hud_matrices(double out[2][16]) {
+    const Snapshot s = snapshot();
+    if (!s.tracked || !s.hud) return false;
+    std::memcpy(out, s.hud_m, sizeof s.hud_m);
+    return true;
+}
+
+// s12t: the same panel matrix for one eye of a given frame (the frame that drew that eye's picture). False: no camera yet.
+bool ct_stereo_hud_matrix_for(const CtVrFrame& f, int eye, double out[16]) {
+    if (eye < 0 || eye > 1) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_camera.valid) return false;
+    hud_matrix(f, f.eye[eye], g_camera.p, out);
+    return true;
+}
 
 bool ct_stereo_frame_box(double lo[3], double hi[3], unsigned* seq) {
     std::lock_guard<std::mutex> lock(g_boxMutex);
