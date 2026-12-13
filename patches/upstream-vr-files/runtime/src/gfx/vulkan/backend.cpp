@@ -56,6 +56,7 @@
 // Captain Toad VR host (CaptainToadRecomp runtime/ct_xr_host.cpp); weak: absent unless built
 __attribute__((weak)) bool ct_xr_create_vk_instance(const VkInstanceCreateInfo*, PFN_vkGetInstanceProcAddr, VkInstance*, VkResult*);
 __attribute__((weak)) VkPhysicalDevice ct_xr_vk_physical_device(VkInstance);
+__attribute__((weak)) void ct_xr_settings_init();  // s13c: the VR tab of the settings overlay
 __attribute__((weak)) bool ct_xr_create_vk_device(VkPhysicalDevice, const VkDeviceCreateInfo*, PFN_vkGetInstanceProcAddr, VkDevice*, VkResult*);
 __attribute__((weak)) void ct_xr_vk_ready(VkInstance, VkPhysicalDevice, VkDevice, uint32_t, uint32_t);
 __attribute__((weak)) void ct_xr_shutdown();
@@ -4801,6 +4802,7 @@ void init() {
   input::init();
   install_graphics_menu(R.tv.window);
   ::hostui::load_saved_options();  // graphics and GamePad screen options saved by the settings overlay (settings.ini)
+  if (::ct_xr_settings_init) ::ct_xr_settings_init();  // s13c: VR tab + its settings.ini values
 #ifdef __ANDROID__
   if (quest_theater::active()) stereo::set_mode(stereo::Off); // opt in using the theater's 3D button
 #endif

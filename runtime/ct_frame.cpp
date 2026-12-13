@@ -85,6 +85,7 @@ static void ct_background_pause() {
 
 // Captain Toad VR (runtime/ct_xr_host.cpp); weak: absent unless built
 __attribute__((weak)) void ct_xr_game_frame();
+__attribute__((weak)) bool ct_xr_menu_pause();  // s13a: parks the game while the VR menu is open; true if it did
 __attribute__((weak)) int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera);
 __attribute__((weak)) double ct_xr_fp_near_units(double* metres);  // s11p: first person's near plane, game units (0: none)
 
@@ -600,14 +601,30 @@ void pb_camera_update(const Cpu* c, uint32_t lr) {
 // Session 6: the camera shake (elevator stopping, ...) is the projection's offset at +0xB0 / +0xB4 when the first
 // scene draw of a frame starts; the second draw finds it reset to 0 (s6k log), so in plan B only the first-drawn
 // eye shook. Default in VR: no shake (cleared before the first draw); CT_VR_SHAKE=1: both eyes the same shake.
+std::atomic<bool> g_shakeBoth{false};  // s13c: run-time value (the VR menu); seeded from CT_VR_SHAKE
 bool pb_shake_both() {
-    static const bool on = [] {
+    static const bool seed = [] {
         const char* e = std::getenv("CT_VR_SHAKE");
         const bool v = e && e[0] == '1';
+        g_shakeBoth.store(v);
         LOG("[ct shake] camera shake in VR: %s", v ? "the same in both eyes (CT_VR_SHAKE=1)" : "off (CT_VR_SHAKE=1 shows it in both eyes)");
         return v;
     }();
-    return on;
+    (void)seed;
+    return g_shakeBoth.load(std::memory_order_relaxed);
+}
+void ct_frame_set_shake(bool on) {  // s13c: VR menu; any thread
+    (void)pb_shake_both();  // seed first, so the env value cannot overwrite this later
+    g_shakeBoth.store(on);
+}
+std::atomic<bool> g_fpHideModel{true};  // s13d: run-time value (the VR menu); seeded from CT_VR_FP_HIDE_MODEL
+bool pb_fp_hide_seed() {
+    static const bool v = [] { const char* e = std::getenv("CT_VR_FP_HIDE_MODEL"); const bool b = !(e && e[0] == '0'); g_fpHideModel.store(b); return b; }();
+    return v;
+}
+void ct_frame_set_fp_hide(bool on) {  // s13d: VR menu; any thread
+    (void)pb_fp_hide_seed();
+    g_fpHideModel.store(on);
 }
 uint32_t g_pb_shake[2] = {0, 0};  // the offset the first draw of this frame found (the game's shake)
 int g_pb_shake_logged = 0;
@@ -1071,7 +1088,8 @@ void ct_toad_probe(Cpu* c) {
         //       hidden or still draws; worked in the headset) | holder (holder hide f_0226EC3C; did not work) | actor (al::hideModel
         //       on the player actor) | both (holder + actor).
         // CT_VR_FP_HIDE_DIAG (default 0 = off; 1 on): "[ct hide]" lines, once a second and right after the hide.
-        static const bool on = [] { const char* e = std::getenv("CT_VR_FP_HIDE_MODEL"); return !(e && e[0] == '0'); }();
+        (void)pb_fp_hide_seed();
+        const bool on = g_fpHideModel.load(std::memory_order_relaxed);  // s13d: live
         static const int mode = [] {  // 0 holder, 1 actor, 2 both, 3 model
             const char* e = std::getenv("CT_VR_FP_HIDE_MODE");
             if (e && !std::strcmp(e, "actor")) return 1;
@@ -1303,13 +1321,36 @@ extern "C" void hook_0229D1CC(Cpu* c) {
 // reaches it). The in-course how-to-play tips all pass -1 and f1 = 0 (the bottom of the screen). In VR (CT_VR=1):
 // a timer (CT_VR_TIPS_FRAMES, default 180 = 3 s; 0 keeps -1) and Y moved up (CT_VR_TIPS_Y, default +550; 0 keeps
 // the position). CT_VR_TIPS=0 leaves the tip untouched. Every call is logged (re-shows are visible).
+// s13e: run-time values for the VR menu (any thread); seeded once from the env vars, then the menu may overwrite them
+std::atomic<bool> g_tipsOn{false}, g_wipeOn{false};
+std::atomic<float> g_hudX{-600.0f}, g_hudY{300.0f}, g_vrWide{0.0f};
+bool pb_menu_seed() {
+    static const bool v = [] {
+        const char* vr = std::getenv("CT_VR");
+        const bool on = vr && vr[0] == '1';
+        const char* e = std::getenv("CT_VR_TIPS");
+        g_tipsOn.store(on && !(e && e[0] == '0'));
+        e = std::getenv("CT_VR_WIPE_FILL");
+        g_wipeOn.store(on && !(e && e[0] == '0'));
+        e = std::getenv("CT_VR_HUD_X");
+        g_hudX.store(e && *e ? float(std::atof(e)) : -600.0f);
+        e = std::getenv("CT_VR_HUD_Y");
+        g_hudY.store(e && *e ? float(std::atof(e)) : 300.0f);
+        e = std::getenv("CT_VR_WIDE_ASPECT");
+        const float w = !on ? 0.0f : e && *e ? float(std::atof(e)) : 3.2f;
+        g_vrWide.store(w >= 1.2f && w <= 3.9f ? w : 0.0f);
+        return true;
+    }();
+    return v;
+}
+void ct_frame_set_tips(bool on) { (void)pb_menu_seed(); g_tipsOn.store(on); }
+void ct_frame_set_wipe(bool on) { (void)pb_menu_seed(); g_wipeOn.store(on); }
+void ct_frame_set_hud(float x, float y) { (void)pb_menu_seed(); g_hudX.store(x); g_hudY.store(y); }
+void ct_frame_set_wide(float a) { (void)pb_menu_seed(); g_vrWide.store(a); }
 extern "C" __attribute__((weak)) void f_020F2A7C_orig(Cpu* c);
 extern "C" void hook_020F2A7C(Cpu* c) {
-    static const bool on = [] {
-        const char* vr = std::getenv("CT_VR");
-        const char* e = std::getenv("CT_VR_TIPS");
-        return vr && vr[0] == '1' && !(e && e[0] == '0');
-    }();
+    (void)pb_menu_seed();
+    const bool on = g_tipsOn.load(std::memory_order_relaxed);  // s13e: live
     static const int frames = [] {
         const char* e = std::getenv("CT_VR_TIPS_FRAMES");
         return e && *e ? std::atoi(e) : 180;
@@ -1350,14 +1391,8 @@ void hud_tweak(Cpu* c, uint32_t self) {
         const char* e = std::getenv("CT_VR_HUD_TWEAK");
         return vr && vr[0] == '1' && !(e && e[0] == '0');
     }();
-    static const float y = [] {
-        const char* e = std::getenv("CT_VR_HUD_Y");
-        return e && *e ? float(std::atof(e)) : 300.0f;
-    }();
-    static const float x = [] {
-        const char* e = std::getenv("CT_VR_HUD_X");
-        return e && *e ? float(std::atof(e)) : -600.0f;
-    }();
+    (void)pb_menu_seed();
+    const float y = g_hudY.load(std::memory_order_relaxed), x = g_hudX.load(std::memory_order_relaxed);  // s13e: live
     if (!on || !f_0238ECCC || !pb_guest(self)) return;
     static const struct { const char* name; uint32_t at; } kNames[4] = {
         {"GuideMenu", 0x1002E3C8u}, {"Player", 0x10074424u}, {"Coin", 0x1000A568u}, {"Item", 0x10039824u}};
@@ -1463,13 +1498,18 @@ extern "C" __attribute__((weak)) void f_02201328_orig(Cpu* c);
 extern "C" __attribute__((weak)) void f_021D01E0_orig(Cpu* c);
 __attribute__((weak)) bool ct_vr_fp_on();                         // ct_xr_host.cpp
 __attribute__((weak)) bool ct_vr_fp_head_forward(double* fwd);    // ct_xr_host.cpp
+__attribute__((weak)) bool ct_vr_cart_cam_on();                    // s13n: ct_xr_host.cpp (also declared further down)
+__attribute__((weak)) int ct_vr_cart_aim_mode();                   // s13n: 0 game, 1 gaze, 2 pointer
+__attribute__((weak)) bool ct_vr_cart_aim_target(double* dirW, double* pointW);   // s13n: the controller's ray in game world space
 namespace {
 bool g_truck_seen = false;
 unsigned long long g_truck_frame = 0;
 int g_truck_logs = 0;
+bool g_cart_aim_logged = false;   // s13n: the first override of a ride was logged
+bool g_cart_org_logged = false;   // s13o: the first pointer throw (origin change) of a ride was logged
 }
 extern "C" void hook_02201328(Cpu* c) {
-    if (!g_truck_seen || g_ct_lens_frame > g_truck_frame + 300) g_truck_logs = 0;  // a new ride
+    if (!g_truck_seen || g_ct_lens_frame > g_truck_frame + 300) { g_truck_logs = 0; g_cart_aim_logged = false; g_cart_org_logged = false; }  // a new ride
     g_truck_seen = true;
     g_truck_frame = g_ct_lens_frame;
     if (f_02201328_orig) f_02201328_orig(c);
@@ -1486,22 +1526,58 @@ extern "C" void hook_021D01E0(Cpu* c) {
         return e && *e ? std::atof(e) : 8.0;
     }();
     const uint32_t dir = c->r[5];
-    const bool stackOk = (dir >= mem::kRuntimeStart && dir < mem::kRuntimeEnd - 16) || (dir >= mem::kMem1 && dir < mem::kMem1 + mem::kMem1Size - 16);
-    if (on && c->lr == 0x022014A8u && !(dir & 3) && (pb_guest(dir) || stackOk) && ct_vr_fp_on && ct_vr_fp_on() && ct_vr_fp_head_forward) {
-        double h[3];
-        if (ct_vr_fp_head_forward(h)) {
-            double d[3] = {h[0] * 100.0, h[1] * 100.0 - drop, h[2] * 100.0};
-            const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-            if (n > 1e-6 && std::isfinite(n)) {
-                for (double& v : d) v /= n;
-                if (g_truck_logs < 10) {
-                    ++g_truck_logs;
-                    LOG("[ct aim] truck throw: game dir (%.3f, %.3f, %.3f) -> head dir (%.3f, %.3f, %.3f); head forward (%.3f, %.3f, %.3f), drop %.1f, origin (%.1f, %.1f, %.1f)",
-                        double(u32_as_f32(ld32(dir))), double(u32_as_f32(ld32(dir + 4))), double(u32_as_f32(ld32(dir + 8))), d[0], d[1], d[2], h[0], h[1], h[2], drop,
-                        double(u32_as_f32(ld32(c->r[4]))), double(u32_as_f32(ld32(c->r[4] + 4))), double(u32_as_f32(ld32(c->r[4] + 8))));
+    static const double aimK = [] {
+        const char* e = std::getenv("CT_VR_CART_AIM_DIST");
+        const double v = e && *e ? std::atof(e) : 1500.0;
+        return v > 1.0 ? v : 1500.0;
+    }();
+    auto okAddr = [](uint32_t a) {
+        return !(a & 3) && ((a >= mem::kRuntimeStart && a < mem::kRuntimeEnd - 16) || (a >= mem::kMem1 && a < mem::kMem1 + mem::kMem1Size - 16) || pb_guest(a));
+    };
+    const int mode = ct_vr_cart_aim_mode ? ct_vr_cart_aim_mode() : 1;   // s13n: 0 game, 1 gaze, 2 pointer
+    const bool viewOn = ct_vr_fp_on && ct_vr_fp_on();   // s13o: first person only; the cart's third-person camera keeps the game's aim
+    static const bool orgController = [] {   // s13o: CT_VR_CART_AIM_ORIGIN = controller (default) | hand (s13n: origin kept, converge on pw + K * ray)
+        const char* e = std::getenv("CT_VR_CART_AIM_ORIGIN");
+        return !(e && !std::strcmp(e, "hand"));
+    }();
+    bool setOrg = false;
+    double pwv[3] = {0, 0, 0};
+    if (on && mode != 0 && c->lr == 0x022014A8u && okAddr(dir) && viewOn) {
+        double d[3], h[3] = {0, 0, 0}, pt[3] = {0, 0, 0};
+        bool have = false;
+        const uint32_t org = c->r[4];
+        if (mode == 2) {   // pointer: dir = normalize(P - origin), P = the controller's place + K * ray
+            double dw[3], pw[3];
+            if (okAddr(org) && ct_vr_cart_aim_target && ct_vr_cart_aim_target(dw, pw)) {
+                const double o[3] = {double(u32_as_f32(ld32(org))), double(u32_as_f32(ld32(org + 4))), double(u32_as_f32(ld32(org + 8)))};
+                for (int k = 0; k < 3; ++k) { h[k] = dw[k]; pt[k] = pw[k] + aimK * dw[k]; d[k] = orgController ? dw[k] : pt[k] - o[k]; pwv[k] = pw[k]; }
+                setOrg = orgController && std::isfinite(pw[0] + pw[1] + pw[2]);
+                if (setOrg && !g_cart_org_logged) {
+                    g_cart_org_logged = true;
+                    LOG("[ct cart aim] first pointer throw this ride: origin (%.1f, %.1f, %.1f) -> controller pw (%.1f, %.1f, %.1f), dir (%.3f, %.3f, %.3f)", o[0], o[1], o[2], pw[0], pw[1], pw[2], dw[0], dw[1], dw[2]);
                 }
-                for (int k = 0; k < 3; ++k) st32(dir + 4 * k, f32_as_u32(float(d[k])));
+                const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                if (n > 1e-6 && std::isfinite(n)) { for (double& v : d) v /= n; have = true; }
             }
+        } else if (ct_vr_fp_head_forward && ct_vr_fp_head_forward(h)) {   // gaze (s12f, now also in the cart camera)
+            d[0] = h[0] * 100.0; d[1] = h[1] * 100.0 - drop; d[2] = h[2] * 100.0;
+            const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (n > 1e-6 && std::isfinite(n)) { for (double& v : d) v /= n; have = true; }
+        }
+        if (have) {
+            if (g_truck_logs < 10) {
+                ++g_truck_logs;
+                LOG("[ct aim] truck throw (%s): game dir (%.3f, %.3f, %.3f) -> dir (%.3f, %.3f, %.3f); forward/ray (%.3f, %.3f, %.3f), drop %.1f, origin (%.1f, %.1f, %.1f)",
+                    mode == 2 ? "pointer" : "gaze", double(u32_as_f32(ld32(dir))), double(u32_as_f32(ld32(dir + 4))), double(u32_as_f32(ld32(dir + 8))), d[0], d[1], d[2],
+                    h[0], h[1], h[2], drop, double(u32_as_f32(ld32(org))), double(u32_as_f32(ld32(org + 4))), double(u32_as_f32(ld32(org + 8))));
+            }
+            if (!g_cart_aim_logged) {
+                g_cart_aim_logged = true;
+                LOG("[ct cart aim] first override this ride (%s): dir (%.3f, %.3f, %.3f)%s", mode == 2 ? "pointer" : "gaze", d[0], d[1], d[2],
+                    mode == 2 ? " toward the controller ray's far point" : "");
+            }
+            for (int k = 0; k < 3; ++k) st32(dir + 4 * k, f32_as_u32(float(d[k])));
+            if (setOrg) for (int k = 0; k < 3; ++k) st32(org + 4 * k, f32_as_u32(float(pwv[k])));   // s13o: r4 is a caller stack copy
         }
     }
     if (f_021D01E0_orig) f_021D01E0_orig(c);
@@ -1531,11 +1607,8 @@ WipeRec g_wipe_cur, g_wipe_pub;  // cur: the game frame being drawn; pub: the la
 extern "C" void hook_024CC1EC(Cpu* c) {
     const uint32_t pane = c->r[3];
     if (f_024CC1EC_orig) f_024CC1EC_orig(c);
-    static const bool on = [] {
-        const char* vr = std::getenv("CT_VR");
-        const char* e = std::getenv("CT_VR_WIPE_FILL");
-        return vr && vr[0] == '1' && !(e && e[0] == '0');
-    }();
+    (void)pb_menu_seed();
+    const bool on = g_wipeOn.load(std::memory_order_relaxed);  // s13e: live
     if (!on || !pb_guest(pane)) return;
     const uint32_t w0 = ld32(pane + 0x80);
     if (w0 != 0x57696E43u && w0 != 0x57696E4Du && w0 != 0x50696357u) return;  // "WinC", "WinM", "PicW"
@@ -1777,6 +1850,7 @@ extern "C" void hook_02420F10(Cpu* c) {
         ct_lens_restore("no camera driven by the headset for 30 frames", true);
     ct_write_lens("frame start");
     ct_background_pause();
+    if (ct_xr_menu_pause && ct_xr_menu_pause()) audio::flush();  // s13a: sound queued during the menu is dropped
     ss::ct_service(c);
     ct_aspect_constants();
     f_02420F10_orig(c);
@@ -1823,12 +1897,8 @@ extern "C" void hook_023734F8(Cpu* c) {
     // uses (ct_stereo.cpp), so a wider game lens only changes what the game decides to draw. Headset test
     // 2 (2026-12-05): with 3.2 objects no longer pop in at the sides, so the game culls with this lens.
     // CT_VR_WIDE_ASPECT=<number> changes it, 0 keeps 16:9. The tall direction still needs opening (P4.2).
-    static const float vrWide = [] {
-        const char* vr = std::getenv("CT_VR");
-        const char* e = std::getenv("CT_VR_WIDE_ASPECT");
-        const float v = !(vr && vr[0] == '1') ? 0.0f : e && *e ? float(std::atof(e)) : 3.2f;
-        return v >= 1.2f && v <= 3.9f ? v : 0.0f;
-    }();
+    (void)pb_menu_seed();
+    const float vrWide = g_vrWide.load(std::memory_order_relaxed);  // s13e: live
     if (vrWide > 0 && layer == 0) want = vrWide;
     if (h > 0 && std::fabs(w / h - kCtBaseAspect) < 0.01f && want != kCtBaseAspect) st32(c->r[3] + 0x130, f32_as_u32(want));
     static const bool log_cameras = std::getenv("CT_LOG_ASPECT") != nullptr;  // each camera's viewport and aspect

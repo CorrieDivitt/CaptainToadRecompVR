@@ -34,6 +34,21 @@
 #include "gfx/vulkan/stereo.h"
 #include "input_map.h"
 #include "gfx/stereo.h"
+#include "gfx/vulkan/pass.h"      // s13a: the VR menu
+#include "gfx/vulkan/present.h"   // s13a: overlay_draw
+#include "overlay/overlay.h"        // s13a
+#include "overlay/hostui.h"        // s13b
+#include "overlay/extensions.h"    // s13c
+#include "overlay/widgets.h"       // s13c
+#include <functional>
+#include <string>
+__attribute__((weak)) void ct_frame_set_shake(bool);  // s13c: ct_frame.cpp
+__attribute__((weak)) void ct_frame_set_fp_hide(bool);  // s13d: ct_frame.cpp
+__attribute__((weak)) void ct_frame_set_tips(bool);  // s13e: ct_frame.cpp
+__attribute__((weak)) void ct_frame_set_wipe(bool);
+__attribute__((weak)) void ct_frame_set_hud(float, float);
+__attribute__((weak)) void ct_frame_set_wide(float);
+#include "input.h"                  // s13b: host_controller_values
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
@@ -57,6 +72,27 @@
 #include <string>
 #define CT_WD_WEAK  // s11b: the watchdog hooks are defined in this file
 #include "gfx/vulkan/ct_vr_watch.h"
+#include "ct_glb.h"                 // s13i: the controller models' GLB reader
+// s13j: stb_image for the controller textures (PNG / JPEG; its functions static to this file)
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#endif
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_ONLY_JPEG
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#define STBI_MAX_DIMENSIONS 4096
+#include "ct_stb_image.h"
+#if defined(__clang__) || defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+namespace gfxvk::vk { std::vector<uint32_t> compile_glsl(const std::string& source, bool vertex, std::string* error); }  // s13i: shaders.h itself pulls in the Cemu headers
 
 // s11c: every "[ct vr ...]" line starts with the local wall-clock time (to match SteamVR's logs) and a short thread number:
 // "12:34:56.789 t3 [ct vr] ...". The other log lines (game, [ct follow], [ct height]) are untouched.
@@ -346,6 +382,14 @@ struct Host {
     uint32_t keptIndex[2]{0, 0};
     bool frameSkipped = false;             // this game frame's picture was not blitted (timed-out wait): nothing to hand back
     std::atomic<bool> hasPicture{false};   // a released picture can be shown
+    // s13a the VR menu: its own swapchain (1280x720 sRGB), made with the eye chains; menuShown: a drawn image can be shown as a quad
+    XrSwapchain menuChain = XR_NULL_HANDLE;
+    std::vector<XrSwapchainImageVulkan2KHR> menuImages;
+    std::vector<VkImageView> menuViews;
+    VkFormat menuFormat = VK_FORMAT_UNDEFINED;
+    bool menuFailed = false;
+    std::atomic<bool> menuShown{false};
+    std::atomic<unsigned long long> menuFrames{0}, xrFrames{0};
     // s11d CT_VR_FIRST_LAYER_DELAY_MS: steady-clock ns when the eye swapchains were made (0: none yet); 'ended': delay-over logged
     std::atomic<long long> swapMadeNs{0};
     std::atomic<bool> delayEnded{false};
@@ -384,6 +428,29 @@ bool env_off(const char* name) {
     return e && e[0] == '0';
 }
 const bool g_headTracking = !env_off("CT_VR_HEAD");
+const bool g_vrMenu = !env_off("CT_VR_MENU");            // s13a: 0: no Minus tap, no pause, no panel (all as before)
+const bool g_menuPanel = !env_off("CT_VR_MENU_PANEL");   // s13a: 0: Minus tap pauses and unpauses, but no panel is drawn or shown
+constexpr uint32_t kMenuW = 1280, kMenuH = 720;          // s13a
+// s13b: the menu panel's distance in metres (game thread writes, XR frame thread reads), 0.5..4.0
+const bool g_menuStick = !env_off("CT_VR_MENU_STICK");   // s13b: 0: the right stick does not move the panel
+std::atomic<float> g_menuDist{1.5f};
+void menu_dist_load() {  // s13b: once; CT_VR_MENU_DIST, else settings.ini ct_vr_menu_dist, else 1.5
+    static std::atomic<bool> done{false};
+    if (done.exchange(true)) return;
+    float d = 1.5f;
+    const char* src = "default";
+    std::string v;
+    if (const char* e = std::getenv("CT_VR_MENU_DIST"); e && *e) {
+        d = float(std::atof(e));
+        src = "CT_VR_MENU_DIST";
+    } else if (hostui::get("ct_vr_menu_dist", v) && !v.empty()) {
+        d = float(std::atof(v.c_str()));
+        src = "settings.ini";
+    }
+    if (!(d >= 0.5f && d <= 4.0f)) { d = 1.5f; src = "default (value out of range)"; }
+    g_menuDist.store(d);
+    vr_logf("[ct menu] distance %.2f m at start (%s; right stick %s)", d, src, g_menuStick ? "moves it" : "off, CT_VR_MENU_STICK=0");
+}
 const bool g_sharedFov = !env_off("CT_VR_SHARED_FOV");
 const bool g_level = !env_off("CT_VR_LEVEL");  // the game world's up is the room's up (ct_vr.h)
 // What the player sets while playing, kept in save/ct_vr_scale.txt (three numbers):
@@ -422,35 +489,38 @@ const bool g_followAllowed = !env_off("CT_VR_TOAD_FOLLOW");  // 0: no follow, L3
 const bool g_padHeight = !env_off("CT_VR_PAD_HEIGHT");       // 0: L1/R1 go to the game, no height offset
 std::atomic<bool> g_followOn{g_followAllowed};
 std::atomic<double> g_heightOffset{g_start.height};  // metres, added to the table height (-1.5 .. 1.5)
+std::atomic<double> g_panX{0.0}, g_panZ{0.0};   // s13l: the grab's sideways / forward offset of the table point (reference space, metres; not saved)
 double height_offset() { return g_padHeight ? g_heightOffset.load(std::memory_order_relaxed) : 0.0; }
 // session 8i: the size every course starts at (the player's own size applies after that); Home goes back to it
-const double g_defaultUnits = [] {
+std::atomic<double> g_defaultUnits{[] {
     const char* e = std::getenv("CT_VR_UNITS_PER_METRE");
     const double v = e && *e ? std::atof(e) : 0.0;
     return v >= 100.0 && v <= 100000.0 ? v : 1200.0;  // session 8j: 1200 (was 3000)
-}();
-const double g_followDead = [] {
+}()};  // s13c: atomic, the VR menu sets it
+std::atomic<double> g_followDead{[] {
     const char* e = std::getenv("CT_VR_FOLLOW_DEAD");
     const double v = e && *e ? std::atof(e) : 30.0;
     return v >= 0.0 && v <= 5000.0 ? v : 30.0;
-}();
-const double g_followTau = [] {
+}()};  // s13c
+std::atomic<double> g_followTau{[] {
     const char* e = std::getenv("CT_VR_FOLLOW_TAU");
     const double v = e && *e ? std::atof(e) : 1.0;
     return v >= 0.05 && v <= 60.0 ? v : 1.0;
-}();
+}()};  // s13c
 // s12b: follow mode also follows Captain Toad's height (the anchor's y). g_followHeight can be set at run time (VR options menu).
 std::atomic<bool> g_followHeight{!env_off("CT_VR_FOLLOW_HEIGHT")};
-const double g_followHeightDead = [] {
+std::atomic<double> g_followHeightDead{[] {
     const char* e = std::getenv("CT_VR_FOLLOW_HEIGHT_DEAD");
     const double v = e && *e ? std::atof(e) : 40.0;
     return v >= 0.0 && v <= 5000.0 ? v : 40.0;
-}();
-const double g_followHeightTau = [] {
+}()};  // s13c
+std::atomic<double> g_followHeightTau{[] {
     const char* e = std::getenv("CT_VR_FOLLOW_HEIGHT_TAU");
     const double v = e && *e ? std::atof(e) : 1.0;
     return v >= 0.05 && v <= 60.0 ? v : 1.0;
-}();
+}()};  // s13c
+// s13c: 1: a recentre (F8 / headset) glides the course onto Toad instead of jumping; CT_VR_RECENTRE_GLIDE, the VR menu
+std::atomic<int> g_recentreGlide{[] { const char* e = std::getenv("CT_VR_RECENTRE_GLIDE"); return e && e[0] == '1' ? 1 : 0; }()};
 std::atomic<bool> g_showingCourse{false};  // frame loop: the head-tracked view is up (not the menu screen)
 
 // s11n: first person (L2 toggles, only while a course is shown). CT_VR_FP=0: L2 goes to the game as before.
@@ -502,13 +572,13 @@ std::atomic<bool> g_fpYawNeed{false};  // set at entry; the camera hook does the
 // s12o: CT_VR_FP_TURN: toad (default; unset/1/toad) = the right stick turns the game camera, the locked world yaw follows the game camera's
 // yaw change while the stick is held (|rx| > 0.2), and Toad's own facing (the PlayerProperty front vector) turns too (CT_VR_FP_TURN_SPEED deg/s,
 // default 90); cam = view only, Toad's facing is not touched; 0 = the old behaviour (the view stays locked). Game thread only, except g_fpTurnStick (pad) which is the same thread too.
-const int g_fpTurnMode = [] {
+std::atomic<int> g_fpTurnMode{[] {  // s13d: atomic, the VR menu sets it
     const char* e = std::getenv("CT_VR_FP_TURN");
     if (e && e[0] == '0') return 0;
     if (e && !std::strcmp(e, "cam")) return 1;
     return 2;
-}();
-const double g_fpTurnSpeed = fp_env("CT_VR_FP_TURN_SPEED", 90.0, 1.0, 720.0);
+}()};
+std::atomic<double> g_fpTurnSpeed{fp_env("CT_VR_FP_TURN_SPEED", 90.0, 1.0, 720.0)};
 std::atomic<float> g_fpTurnStick{0.0f};     // the right stick's X as the game gets it in first person (raw), 0 when it does not
 std::atomic<bool> g_fpCamHave{false};       // g_fpCamPrev is valid
 std::atomic<double> g_fpCamPrev{0.0};       // the game camera's yaw at the last game frame while first person is locked
@@ -539,6 +609,16 @@ const double g_cartYawTau = fp_env("CT_VR_CART_YAW_TAU", 0.6, 0.0, 10.0);
 const double g_cartStickSpeed = fp_env("CT_VR_CART_STICK_SPEED", 90.0, 0.0, 720.0);
 const double g_cartCut = fp_env("CT_VR_CART_CUT", 800.0, 10.0, 1.0e6);
 std::atomic<bool> g_cartOn{false};
+// s13n: CT_VR_CART_AIM = game (0) | gaze (1, default) | pointer (2); env first, then the ini / VR menu (live). CT_VR_CART_AIM_DIST: the pointer's target distance, game units (default 1500).
+std::atomic<int> g_cartAimMode{[] {
+    const char* e = std::getenv("CT_VR_CART_AIM");
+    if (!e || !*e) return 1;
+    if (!std::strcmp(e, "game") || e[0] == '0') return 0;
+    if (!std::strcmp(e, "pointer") || e[0] == '2') return 2;
+    return 1;
+}()};
+std::atomic<bool> g_cartPtrRide{false};   // s13n: game thread (ct_xr_pad): the ride is on, in FP or the cart camera, and the mode is pointer
+std::atomic<float> g_frameRt{0.0f};       // s13n: the Frame's right trigger before the laser takes it (XR thread)
 std::atomic<float> g_cartStick{0.0f};  // the right stick's X after the dead zone, -1..1 (right positive); ct_xr_pad
 FpState g_cartFp;                       // g_fpMutex: units (per metre), playerEye, table as first person has them
 std::atomic<double> g_headFloorY{-1.0};  // frame loop: the eyes' height above the floor space's floor, -1 = unknown
@@ -549,8 +629,8 @@ void fp_leave(const char* why);
 // CT_VR_TOUCH_CURSOR=0: off. CT_VR_TOUCH_SPEED: picture widths per second at full stick (default 1/1.2). CT_VR_TOUCH_DEPTH: metres in front
 // of the head at which the cursor is drawn (default 1.5). CT_VR_TOUCH_BUTTON=<hex VPAD bit>: the touch button (default: the one the
 // controls mapping gives the pad's bottom button, by default VPAD B 0x4000).
-const bool g_touchCursor = !env_off("CT_VR_TOUCH_CURSOR");
-const double g_touchSpeed = fp_env("CT_VR_TOUCH_SPEED", 1.0 / 1.2, 0.05, 10.0);
+std::atomic<bool> g_touchCursor{!env_off("CT_VR_TOUCH_CURSOR")};  // s13e: atomic, the VR menu sets it
+std::atomic<double> g_touchSpeed{fp_env("CT_VR_TOUCH_SPEED", 1.0 / 1.2, 0.05, 10.0)};
 const double g_touchDepth = fp_env("CT_VR_TOUCH_DEPTH", 1.5, 0.3, 10.0);
 // s11q: CT_VR_TOUCH_RECENTRE=0: the cursor stays where it was between uses (default: back to the middle at each ZR press).
 // CT_VR_TOUCH_HEADFOLLOW 0..1 (default 0.5): how much of a head turn the cursor goes with (1 = fixed in the picture as before, 0 = fixed in the world).
@@ -790,7 +870,7 @@ void size_controls(double seconds) {
     if (g_cartOn.load()) push = 0.0;  // s12j: and in the cart camera
     const double step = std::exp(0.6 * push * std::fmin(seconds, 0.05));
     if (reset) {
-        g_unitsPerMetre = g_defaultUnits;  // s10d: the same as each course starts at (was 3000)
+        g_unitsPerMetre = g_defaultUnits.load();  // s10d: the same as each course starts at (was 3000)
         g_reach = 1.0;
         g_screenScale = 1.0;
         g_heightOffset = 0.0;
@@ -888,6 +968,897 @@ template <class F> bool proc(const char* name, F& out) {
     return ok(xrGetInstanceProcAddr(g.instance, name, reinterpret_cast<PFN_xrVoidFunction*>(&out)), name) && out;
 }
 
+// ---- s13f: the Steam Frame controllers as a pad (OpenXR actions -> one virtual device in input_sdl.cpp update(), ct_xr_virtual_pad)
+bool g_xrpadOn = false;         // CT_VR_XRPAD (default 1)
+bool g_xrpadLog = true;         // CT_VR_XRPAD_LOG (default 1)
+bool g_xrpadCursor = false;      // s13k: CT_VR_XRPAD_CURSOR (default 0): 1 = the Frame trigger may start the R2 cursor
+std::atomic<float> g_sdlRt{0.0f};  // s13k: the SDL pads' RT (input_sdl.cpp, present thread)
+bool g_xrpadExt = false;        // XR_VALVE_frame_controller_interaction was offered and enabled
+std::atomic<bool> g_xrFocused{false};
+struct XrPadAct { const char* id; XrActionType type; int pad; XrAction h; };  // pad: input_map index, -1: log only
+enum { kLS = 100, kRS = 101 };  // vec2 actions (pad = -1, handled apart)
+XrPadAct g_pa[] = {
+    {"a", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadA, XR_NULL_HANDLE},
+    {"b", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadB, XR_NULL_HANDLE},
+    {"x", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadX, XR_NULL_HANDLE},
+    {"y", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadY, XR_NULL_HANDLE},
+    {"lb", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadLB, XR_NULL_HANDLE},
+    {"rb", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadRB, XR_NULL_HANDLE},
+    {"l3", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadL3, XR_NULL_HANDLE},
+    {"r3", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadR3, XR_NULL_HANDLE},
+    {"menu", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadMenu, XR_NULL_HANDLE},
+    {"view", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadOptions, XR_NULL_HANDLE},
+    {"dup", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadDUp, XR_NULL_HANDLE},
+    {"ddown", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadDDown, XR_NULL_HANDLE},
+    {"dleft", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadDLeft, XR_NULL_HANDLE},
+    {"dright", XR_ACTION_TYPE_BOOLEAN_INPUT, input_map::kPadDRight, XR_NULL_HANDLE},
+    {"lt", XR_ACTION_TYPE_FLOAT_INPUT, input_map::kPadLT, XR_NULL_HANDLE},
+    {"rt", XR_ACTION_TYPE_FLOAT_INPUT, input_map::kPadRT, XR_NULL_HANDLE},
+    {"lgrip", XR_ACTION_TYPE_FLOAT_INPUT, -1, XR_NULL_HANDLE},
+    {"rgrip", XR_ACTION_TYPE_FLOAT_INPUT, -1, XR_NULL_HANDLE},
+    {"lstick", XR_ACTION_TYPE_VECTOR2F_INPUT, kLS, XR_NULL_HANDLE},
+    {"rstick", XR_ACTION_TYPE_VECTOR2F_INPUT, kRS, XR_NULL_HANDLE},
+};
+constexpr int kPadActs = int(sizeof(g_pa) / sizeof(g_pa[0]));
+XrActionSet g_padSet = XR_NULL_HANDLE;
+bool g_padReady = false;
+XrPath g_handPath[2]{XR_NULL_PATH, XR_NULL_PATH};
+// the snapshot the XR thread writes and input::update (present loop thread) reads
+struct PadShared {
+    std::mutex m;
+    float cur[input_map::kPadCount] = {};
+    bool pend[input_map::kPadCount] = {};   // pressed (>0.5) at some sync since the last read: a tap shorter than one read is not lost
+    std::chrono::steady_clock::time_point stamp{};
+    bool live = false;
+} g_padShared;
+float g_padGrip[2] = {0, 0};   // XR thread only (log)
+bool g_padDown[input_map::kPadCount + 2] = {};  // XR thread only (log): the last logged state per pad index, +2 for the grips
+
+// ---- s13g: the laser pointer (right grip shows it, right trigger touches). CT_VR_LASER (default 1; 0: no aim action).
+std::atomic<bool> g_laserOn{true};   // s13h: live (VR tab); CT_VR_LASER=0 also keeps the aim actions away
+std::atomic<bool> g_laserBeam{[] { const char* e = std::getenv("CT_VR_LASER_BEAM"); return !(e && e[0] == '0'); }()};   // s13h
+std::atomic<int> g_laserHand{1};      // s13h: 1 right, 0 left
+XrAction g_aimAct = XR_NULL_HANDLE, g_aimActL = XR_NULL_HANDLE;
+XrSpace g_aimSpace = XR_NULL_HANDLE, g_aimSpaceL = XR_NULL_HANDLE;
+struct LaserPose { bool valid = false; XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}}; } g_laserPose;   // under g.poseMutex (XR thread writes)
+struct LaserOut { bool vis = false; double X[3]{}; bool beam = false; double S[3]{}, buv[4]{}; } g_laserOut;   // s13h: beam start S, its view-0 picture ends buv
+//                             // under g.poseMutex: the dot point X, g.local metres
+std::atomic<bool> g_lasVis{false};    // pointer shows and X projects into view 0's picture (render + game thread read)
+std::atomic<bool> g_lasDown{false};   // the trigger touches (inside the picture)
+std::atomic<float> g_lasU{0.5f}, g_lasV{0.5f};
+bool g_lasShow = false, g_lasRtHold = false, g_lasTrig = false, g_lasArmed = false;   // XR thread only
+int g_lasPoseState = -1;
+bool laser_compute(const XrPosef& aim, double* X, double* uv, double* dist, bool* hitPlane, double* S, bool* beamOk, double* buv, double fixedS = -1.0);   // defined after current_frame; s13n: fixedS > 0 = the dot at that distance (no plane)
+struct CartAimPose { bool valid = false; XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}}; std::chrono::steady_clock::time_point stamp{}; } g_cartAimPose;   // s13n: under g.poseMutex (XR thread writes), the right aim pose in g.local
+
+// ---- s13l: "hold the level": both grips grab the course. CT_VR_GRAB (default 1; 0: grips as in s13k).
+// Maths: a course point d game units from the anchor shows at  table + M d / upm  (reference space, M the view rotation). The point under the start
+// midpoint m0 (table0, upm0) must stay under the current midpoint m1:  m1 = table1 + (upm0/upm1) (m0 - table0)  =>  table1 = m1 - s (m0 - table0),
+// s = upm0/upm1 = curDist/startDist (upm1 = upm0 startDist/curDist). table = (pan x, -reach*layout.y + height, -reach*layout.x + pan z).
+// Twist: the left->right hand vector's turn about the vertical (counter-clockwise from above positive) -> right stick X.
+const bool g_grabAllowed = !env_off("CT_VR_GRAB");
+double grab_env(const char* n, double d) { const char* e = std::getenv(n); return e && *e ? std::atof(e) : d; }
+struct GrabS {
+    bool on = false, refused = false, logged = false;
+    double hand0[2][3]{}, mid0[3]{}, d0 = 0, upm0 = 0, hgt0 = 0, panx0 = 0, panz0 = 0, psi0 = 0, ref0[4]{};
+    std::chrono::steady_clock::time_point t0{}, lastLog{};
+} g_gr;
+void grab_end(const char* why) {   // XR thread
+    if (!g_gr.on) return;
+    g_gr.on = false;
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_gr.t0).count();
+    vr_logf("[ct grab] end (%s): upm %.0f, height %+.2f m, pan %+.2f, %+.2f m, %.1f s", why, g_unitsPerMetre.load(), g_heightOffset.load(), g_panX.load(), g_panZ.load(), secs);
+    save_scale();
+}
+// returns true while grabbing (the caller hides the pointer); v: the virtual pad (right stick X is added)
+bool grab_step(const float* grip, float* v, XrTime t) {
+    if (!g_grabAllowed) return false;
+    const bool both = g_gr.on ? (grip[0] > 0.4f && grip[1] > 0.4f) : (grip[0] > 0.5f && grip[1] > 0.5f);
+    if (!both) { grab_end("grip released"); g_gr.refused = false; return false; }
+    const bool fp = g_fpOn.load() || g_cartOn.load(), menu = overlay::is_open();
+    if (fp || menu || !g_padHeight || !g_aimSpace || !g_aimSpaceL) {
+        if (g_gr.on) { grab_end(fp ? "first person / cart" : menu ? "VR menu opened" : "unavailable"); g_gr.refused = true; }
+        else if (!g_gr.refused) { g_gr.refused = true; vr_logf("[ct grab] refused: %s", fp ? "not in first person / the mine cart" : menu ? "the VR menu is open" : !g_padHeight ? "CT_VR_PAD_HEIGHT=0" : "no aim spaces (CT_VR_LASER=0)"); }
+        return false;
+    }
+    if (g_gr.refused && !g_gr.on) g_gr.refused = false;
+    double sn, cs, rp[3];
+    { std::lock_guard<std::mutex> l(g.poseMutex); sn = g.refSin; cs = g.refCos; for (int i = 0; i < 3; ++i) rp[i] = g.refPos[i]; }
+    double h[2][3];
+    for (int i = 0; i < 2; ++i) {
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        const XrResult r = xrLocateSpace(i ? g_aimSpace : g_aimSpaceL, g.local, t, &loc);
+        const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT;
+        if (XR_FAILED(r) || (loc.locationFlags & need) != need) { grab_end("hand pose lost"); return g_gr.on; }
+        const double d[3] = {loc.pose.position.x - rp[0], loc.pose.position.y - rp[1], loc.pose.position.z - rp[2]};
+        h[i][0] = cs * d[0] - sn * d[2]; h[i][1] = d[1]; h[i][2] = sn * d[0] + cs * d[2];
+    }
+    const double mid[3] = {0.5 * (h[0][0] + h[1][0]), 0.5 * (h[0][1] + h[1][1]), 0.5 * (h[0][2] + h[1][2])};
+    const double w[3] = {h[1][0] - h[0][0], h[1][1] - h[0][1], h[1][2] - h[0][2]};
+    const double dist = std::sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    const double psi = std::atan2(-w[2], w[0]);
+    const auto now = std::chrono::steady_clock::now();
+    if (!g_gr.on) {
+        g_gr.on = true; g_gr.t0 = g_gr.lastLog = now;
+        for (int i = 0; i < 2; ++i) for (int k = 0; k < 3; ++k) g_gr.hand0[i][k] = h[i][k];
+        for (int k = 0; k < 3; ++k) g_gr.mid0[k] = mid[k];
+        g_gr.d0 = dist; g_gr.upm0 = g_unitsPerMetre.load(); g_gr.hgt0 = g_heightOffset.load();
+        g_gr.panx0 = g_panX.load(); g_gr.panz0 = g_panZ.load(); g_gr.psi0 = psi;
+        g_gr.ref0[0] = sn; g_gr.ref0[1] = cs; g_gr.ref0[2] = rp[0]; g_gr.ref0[3] = rp[2];
+        vr_logf("[ct grab] start: left (%.2f %.2f %.2f) right (%.2f %.2f %.2f) m, distance %.3f m, upm %.0f, height %+.2f m, pan %+.2f, %+.2f m",
+            h[0][0], h[0][1], h[0][2], h[1][0], h[1][1], h[1][2], dist, g_gr.upm0, g_gr.hgt0, g_gr.panx0, g_gr.panz0);
+        return true;
+    }
+    if (std::fabs(sn - g_gr.ref0[0]) > 1e-9 || std::fabs(cs - g_gr.ref0[1]) > 1e-9 || std::fabs(rp[0] - g_gr.ref0[2]) > 1e-9 || std::fabs(rp[2] - g_gr.ref0[3]) > 1e-9) {
+        grab_end("view recentred"); g_gr.refused = true; return false;
+    }
+    // resize about the midpoint, 2 cm dead zone (the distance change counts from the edge of it: no jump)
+    double deff = dist;
+    const double dd = dist - g_gr.d0;
+    if (std::fabs(dd) < 0.02) deff = g_gr.d0; else deff = g_gr.d0 + (dd > 0 ? dd - 0.02 : dd + 0.02);
+    double upm1 = g_gr.upm0;
+    if (g_gr.d0 > 0.05 && deff > 0.02) upm1 = g_gr.upm0 * g_gr.d0 / deff;
+    upm1 = std::fmin(std::fmax(upm1, 100.0), 100000.0);
+    const double s = g_gr.upm0 / upm1;
+    const double reach = g_reach.load();
+    const double by = -g_layout.table[1] * reach, bz = -g_layout.table[0] * reach;
+    const double hgt = std::fmin(std::fmax(mid[1] - s * (g_gr.mid0[1] - by - g_gr.hgt0) - by, -1.5), 1.5);
+    const double px = std::fmin(std::fmax(mid[0] - s * (g_gr.mid0[0] - g_gr.panx0), -3.0), 3.0);
+    const double pz = std::fmin(std::fmax(mid[2] - s * (g_gr.mid0[2] - bz - g_gr.panz0) - bz, -3.0), 3.0);
+    g_unitsPerMetre = upm1; g_heightOffset = hgt; g_panX = px; g_panZ = pz;
+    // twist -> right stick X
+    double dpsi = std::atan2(std::sin(psi - g_gr.psi0), std::cos(psi - g_gr.psi0));
+    const double deg = dpsi * 180.0 / 3.14159265358979;
+    static const double dead = grab_env("CT_VR_GRAB_TWIST_DEAD", 10.0), full = std::fmax(grab_env("CT_VR_GRAB_TWIST_FULL", 30.0), 1.0);
+    static const double sgn = grab_env("CT_VR_GRAB_TWIST_SIGN", -1.0) < 0 ? -1.0 : 1.0;   // s13m: default -1
+    const double defl = std::fmin(std::fmax((std::fabs(deg) - dead) / full, 0.0), 1.0);
+    const double sx = deg > 0 ? -defl * sgn : defl * sgn;   // hands turn counter-clockwise (from above) -> stick left (assumed: the course turns with the hands)
+    if (sx > 0.0) v[input_map::kPadRSRight] = std::fmax(v[input_map::kPadRSRight], float(sx));
+    else if (sx < 0.0) v[input_map::kPadRSLeft] = std::fmax(v[input_map::kPadRSLeft], float(-sx));
+    if (!g_gr.logged) { g_gr.logged = true; vr_logf("[ct grab] twist: hands counter-clockwise from above = right stick %s (CT_VR_GRAB_TWIST_SIGN=%.0f; -1 flips), dead %.0f deg, full %.0f deg", sgn > 0 ? "LEFT" : "RIGHT", sgn, dead, full); }
+    if (now - g_gr.lastLog >= std::chrono::milliseconds(500)) {
+        g_gr.lastLog = now;
+        vr_logf("[ct grab] holding: distance ratio %.3f, upm %.0f, height %+.2f m, pan %+.2f, %+.2f m, twist %+.1f deg, stick X %+.2f", dist / std::fmax(g_gr.d0, 1e-3), upm1, hgt, px, pz, deg, sx);
+    }
+    return true;
+}
+
+void laser_clear(const char* why) {   // XR thread
+    if (g_lasDown.load()) vr_logf("[ct laser] trigger touch up (%s)", why);
+    if (g_lasShow) vr_logf("[ct laser] grip hide (%s)", why);
+    g_lasShow = g_lasRtHold = g_lasTrig = g_lasArmed = false;
+    g_lasDown = false;
+    g_lasVis = false;
+    std::lock_guard<std::mutex> l(g.poseMutex);
+    g_laserPose.valid = false;
+    g_laserOut.vis = false;
+}
+
+void xrpad_clear() {
+    std::lock_guard<std::mutex> l(g_padShared.m);
+    std::fill(std::begin(g_padShared.cur), std::end(g_padShared.cur), 0.0f);
+    std::fill(std::begin(g_padShared.pend), std::end(g_padShared.pend), false);
+    g_padShared.live = false;
+    laser_clear("input lost");  // s13g
+    grab_end("input lost");  // s13l
+}
+const char* xrpad_pad_name(int p) {
+    for (const auto& a : g_pa) if (a.pad == p) return a.id;
+    switch (p) {
+        case input_map::kPadLSUp: return "lstick up"; case input_map::kPadLSDown: return "lstick down";
+        case input_map::kPadLSLeft: return "lstick left"; case input_map::kPadLSRight: return "lstick right";
+        case input_map::kPadRSUp: return "rstick up"; case input_map::kPadRSDown: return "rstick down";
+        case input_map::kPadRSLeft: return "rstick left"; case input_map::kPadRSRight: return "rstick right";
+    }
+    return "?";
+}
+std::vector<std::pair<std::string, std::string>> xrpad_bindings(int kind) {  // 0 Frame, 1 Touch, 2 Index: (action id, path)
+    std::vector<std::pair<std::string, std::string>> v;
+    const std::string L = "/user/hand/left/input/", R = "/user/hand/right/input/";
+    auto add = [&](const char* id, const std::string& p) { v.emplace_back(id, p); };
+    add("lstick", L + "thumbstick"); add("rstick", R + "thumbstick");
+    add("l3", L + "thumbstick/click"); add("r3", R + "thumbstick/click");
+    add("lt", L + "trigger/value"); add("rt", R + "trigger/value");
+    add("lgrip", L + "squeeze/value"); add("rgrip", R + "squeeze/value");
+    if (kind == 0) {  // Frame: the Xbox layout split in two (NOT bumper/value, NOT left x/click: SteamVR rejected them)
+        add("a", R + "a/click"); add("b", R + "b/click"); add("x", R + "x/click"); add("y", R + "y/click");
+        add("menu", R + "menu/click"); add("view", L + "view/click");
+        add("lb", L + "bumper/click"); add("rb", R + "bumper/click");
+        add("dup", L + "dpad_up/click"); add("ddown", L + "dpad_down/click");
+        add("dleft", L + "dpad_left/click"); add("dright", L + "dpad_right/click");
+    } else if (kind == 1) {  // Touch (degraded: no bumpers, no d-pad): right a/b = A/B, left x/y = X/Y, left menu = Start
+        add("a", R + "a/click"); add("b", R + "b/click"); add("x", L + "x/click"); add("y", L + "y/click");
+        add("menu", L + "menu/click");
+    } else {  // Index (degraded): right a/b = A/B, left a/b = X/Y
+        add("a", R + "a/click"); add("b", R + "b/click"); add("x", L + "a/click"); add("y", L + "b/click");
+    }
+    return v;
+}
+XrResult xrpad_suggest1(const char* profile, int kind, bool withAim) {   // s13g: withAim adds right aim/pose
+    XrPath pp = XR_NULL_PATH;
+    XrResult r = xrStringToPath(g.instance, profile, &pp);
+    if (XR_FAILED(r)) return r;
+    const auto list = xrpad_bindings(kind);
+    std::vector<XrActionSuggestedBinding> sb;
+    for (const auto& b : list) {
+        XrAction act = XR_NULL_HANDLE;
+        for (const auto& a : g_pa) if (b.first == a.id) act = a.h;
+        XrPath path = XR_NULL_PATH;
+        if (!act || XR_FAILED(xrStringToPath(g.instance, b.second.c_str(), &path))) continue;
+        sb.push_back({act, path});
+    }
+    if (withAim && g_aimAct) {
+        XrPath ap = XR_NULL_PATH;
+        if (XR_SUCCEEDED(xrStringToPath(g.instance, "/user/hand/right/input/aim/pose", &ap))) sb.push_back({g_aimAct, ap});
+    }
+    if (withAim && g_aimActL) {  // s13h
+        XrPath ap = XR_NULL_PATH;
+        if (XR_SUCCEEDED(xrStringToPath(g.instance, "/user/hand/left/input/aim/pose", &ap))) sb.push_back({g_aimActL, ap});
+    }
+    XrInteractionProfileSuggestedBinding s{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+    s.interactionProfile = pp;
+    s.countSuggestedBindings = uint32_t(sb.size());
+    s.suggestedBindings = sb.data();
+    return xrSuggestInteractionProfileBindings(g.instance, &s);
+}
+XrResult xrpad_suggest(const char* profile, int kind) {   // s13g
+    XrResult r = xrpad_suggest1(profile, kind, g_aimAct != XR_NULL_HANDLE);
+    if (XR_FAILED(r) && g_aimAct) {
+        vr_logf("[ct laser] %s rejected with the aim pose (%s): retrying without it (no laser on this profile)", profile, result_text(r));
+        r = xrpad_suggest1(profile, kind, false);
+    }
+    return r;
+}
+// ct_xr_vk_ready, after the session and the reference space, before the frame thread starts. Any failure: logged, no controller input.
+void xrpad_setup() {
+    if (!g_xrpadOn) return;
+    if (XR_FAILED(xrStringToPath(g.instance, "/user/hand/left", &g_handPath[0])) || XR_FAILED(xrStringToPath(g.instance, "/user/hand/right", &g_handPath[1]))) return;
+    XrActionSetCreateInfo si{XR_TYPE_ACTION_SET_CREATE_INFO};
+    std::strncpy(si.actionSetName, "pad", XR_MAX_ACTION_SET_NAME_SIZE - 1);
+    std::strncpy(si.localizedActionSetName, "Gamepad", XR_MAX_LOCALIZED_ACTION_SET_NAME_SIZE - 1);
+    XrResult r = xrCreateActionSet(g.instance, &si, &g_padSet);
+    if (XR_FAILED(r)) { vr_logf("[ct xrpad] xrCreateActionSet failed: %s", result_text(r)); return; }
+    for (auto& a : g_pa) {
+        XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = a.type;
+        std::strncpy(ai.actionName, a.id, XR_MAX_ACTION_NAME_SIZE - 1);
+        std::strncpy(ai.localizedActionName, a.id, XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+        r = xrCreateAction(g_padSet, &ai, &a.h);
+        if (XR_FAILED(r)) { vr_logf("[ct xrpad] xrCreateAction(%s) failed: %s", a.id, result_text(r)); return; }
+    }
+    if (env_off("CT_VR_LASER")) g_laserOn = false;   // s13g/s13h
+    if (!env_off("CT_VR_LASER")) {
+        XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+        ai.actionType = XR_ACTION_TYPE_POSE_INPUT;
+        std::strncpy(ai.actionName, "aim", XR_MAX_ACTION_NAME_SIZE - 1);
+        std::strncpy(ai.localizedActionName, "Aim", XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+        r = xrCreateAction(g_padSet, &ai, &g_aimAct);
+        if (XR_FAILED(r)) { vr_logf("[ct laser] xrCreateAction(aim) failed: %s (no laser)", result_text(r)); g_aimAct = XR_NULL_HANDLE; }
+        std::strncpy(ai.actionName, "aim_l", XR_MAX_ACTION_NAME_SIZE - 1);   // s13h: the left hand
+        std::strncpy(ai.localizedActionName, "Aim left", XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+        r = xrCreateAction(g_padSet, &ai, &g_aimActL);
+        if (XR_FAILED(r)) { vr_logf("[ct laser] xrCreateAction(aim_l) failed: %s (no left-hand laser)", result_text(r)); g_aimActL = XR_NULL_HANDLE; }
+    }
+    vr_logf("[ct laser] CT_VR_LASER=%d: right grip shows the pointer, right trigger touches (and is not RT then)%s", g_laserOn ? 1 : 0, g_laserOn && !g_aimAct ? " [aim action not created]" : "");
+    int accepted = 0;
+    if (g_xrpadExt) {
+        for (const char* name : {"/interaction_profiles/valve/frame_controller_valve", "/interaction_profiles/valve/frame_controller"}) {
+            r = xrpad_suggest(name, 0);
+            vr_logf("[ct xrpad] suggest bindings %s: %s", name, r == XR_SUCCESS ? "ok" : result_text(r));
+            if (XR_SUCCEEDED(r)) { ++accepted; break; }
+        }
+    }
+    for (int k = 1; k <= 2; ++k) {
+        const char* name = k == 1 ? "/interaction_profiles/oculus/touch_controller" : "/interaction_profiles/valve/index_controller";
+        r = xrpad_suggest(name, k);
+        vr_logf("[ct xrpad] suggest bindings %s (degraded fallback): %s", name, r == XR_SUCCESS ? "ok" : result_text(r));
+        if (XR_SUCCEEDED(r)) ++accepted;
+    }
+    XrSessionActionSetsAttachInfo ai{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+    ai.countActionSets = 1;
+    ai.actionSets = &g_padSet;
+    r = xrAttachSessionActionSets(g.session, &ai);
+    if (XR_FAILED(r)) { vr_logf("[ct xrpad] xrAttachSessionActionSets failed: %s", result_text(r)); return; }
+    g_padReady = true;
+    if (g_aimAct) {   // s13g: the action space, after attach
+        XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        sci.action = g_aimAct;
+        sci.subactionPath = XR_NULL_PATH;
+        sci.poseInActionSpace = XrPosef{{0, 0, 0, 1}, {0, 0, 0}};
+        r = xrCreateActionSpace(g.session, &sci, &g_aimSpace);
+        if (XR_FAILED(r)) { vr_logf("[ct laser] xrCreateActionSpace(aim) failed: %s (no laser)", result_text(r)); g_aimSpace = XR_NULL_HANDLE; }
+        else vr_logf("[ct laser] aim action space created");
+    }
+    if (g_aimActL) {  // s13h
+        XrActionSpaceCreateInfo sci{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+        sci.action = g_aimActL;
+        sci.subactionPath = XR_NULL_PATH;
+        sci.poseInActionSpace = XrPosef{{0, 0, 0, 1}, {0, 0, 0}};
+        r = xrCreateActionSpace(g.session, &sci, &g_aimSpaceL);
+        if (XR_FAILED(r)) { vr_logf("[ct laser] xrCreateActionSpace(aim_l) failed: %s (no left-hand laser)", result_text(r)); g_aimSpaceL = XR_NULL_HANDLE; }
+        else vr_logf("[ct laser] left aim action space created");
+    }
+    vr_logf("[ct xrpad] action set \"pad\" attached (%d profile(s) accepted); input only while the session is FOCUSED", accepted);
+}
+void xrpad_state(XrSessionState st) {   // frame loop, every session state change
+    const bool f = st == XR_SESSION_STATE_FOCUSED;
+    if (g_xrFocused.exchange(f) != f && g_xrpadOn) vr_logf("[ct xrpad] session %s: Frame input %s", f ? "FOCUSED" : "not focused", f ? "on" : "off (cleared)");
+    if (!f) { xrpad_clear(); std::fill(std::begin(g_padDown), std::end(g_padDown), false); }
+}
+void xrpad_profile_event() {   // XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED
+    if (!g_xrpadOn || !g_padReady) return;
+    for (int h = 0; h < 2; ++h) {
+        XrInteractionProfileState ps{XR_TYPE_INTERACTION_PROFILE_STATE};
+        XrResult r = xrGetCurrentInteractionProfile(g.session, g_handPath[h], &ps);
+        char buf[XR_MAX_PATH_LENGTH] = "none";
+        uint32_t n = 0;
+        if (XR_SUCCEEDED(r) && ps.interactionProfile != XR_NULL_PATH) xrPathToString(g.instance, ps.interactionProfile, sizeof buf, &n, buf);
+        vr_logf("[ct xrpad] %s hand profile: %s%s%s", h ? "right" : "left", XR_SUCCEEDED(r) ? buf : "error ", XR_SUCCEEDED(r) ? "" : result_text(r), "");
+    }
+}
+// s13n, XR thread: the mine-cart ride in pointer mode. The aim pose is located every frame (no grip needed) and published for the game thread;
+// the beam / dot show along the ray at 3 m; the laser's touch stays quiet (no touch, RT is left alone: ct_xr_pad turns it into A).
+void cart_ptr_step(XrTime t) {
+    if (g_lasShow || g_lasRtHold || g_lasDown.load()) laser_clear("mine cart ride (pointer aim)");
+    g_lasTrig = g_lasArmed = false;
+    g_lasDown = false;
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    bool ok = false;
+    if (g_aimSpace) {
+        const XrResult r = xrLocateSpace(g_aimSpace, g.local, t, &loc);
+        const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        ok = XR_SUCCEEDED(r) && (loc.locationFlags & need) == need;
+    }
+    double X[3]{}, uv[2]{0.5, 0.5}, dist = 0.0;
+    bool hit = false;
+    double bS[3]{}, buv[4]{};
+    bool bok = false;
+    const bool have = ok && laser_compute(loc.pose, X, uv, &dist, &hit, bS, &bok, buv, 3.0);
+    {
+        std::lock_guard<std::mutex> l(g.poseMutex);
+        g_cartAimPose.valid = ok;
+        if (ok) { g_cartAimPose.pose = loc.pose; g_cartAimPose.stamp = std::chrono::steady_clock::now(); }
+        g_laserPose.valid = ok;
+        if (ok) g_laserPose.pose = loc.pose;
+        g_laserOut.vis = have;
+        for (int k = 0; k < 3; ++k) g_laserOut.X[k] = X[k];
+        g_laserOut.beam = have && bok;
+        for (int k = 0; k < 3; ++k) g_laserOut.S[k] = bS[k];
+        for (int k = 0; k < 4; ++k) g_laserOut.buv[k] = buv[k];
+    }
+    g_lasVis = have;
+}
+void cart_ptr_end() {   // the ride (or the pointer mode) ended: the normal laser takes over again
+    g_lasVis = false;
+    std::lock_guard<std::mutex> l(g.poseMutex);
+    g_cartAimPose.valid = false;
+    g_laserPose.valid = false;
+    g_laserOut.vis = false;
+}
+// s13g, XR thread, in xrpad_sync after the inputs are read and before they are published: v is the virtual pad (RT is zeroed while the pointer shows)
+void laser_step(const float* grips, float* v, XrTime t) {   // s13h: grips[0] left, [1] right; the pointer hand picks grip, trigger and aim pose
+    const int hand = g_laserHand.load();
+    static int lastHand = -1;
+    if (lastHand != hand) { if (lastHand >= 0) laser_clear("pointer hand changed"); lastHand = hand; }
+    {   // s13n
+        static bool wasRide = false;
+        if (g_cartPtrRide.load(std::memory_order_relaxed)) { wasRide = true; cart_ptr_step(t); return; }
+        if (wasRide) { wasRide = false; cart_ptr_end(); }
+    }
+    XrSpace space = hand ? g_aimSpace : g_aimSpaceL;
+    if (!g_laserOn || !space) {
+        if (g_lasShow || g_lasRtHold || g_lasVis.load() || g_lasDown.load()) laser_clear("laser off");
+        return;
+    }
+    const float grip = grips[hand];
+    const int trigPad = hand ? input_map::kPadRT : input_map::kPadLT;
+    const float rt = v[trigPad];
+    const bool menu = overlay::is_open();
+    bool show = g_lasShow;
+    if (menu) show = false;
+    else if (!show && grip > 0.5f) show = true;
+    else if (show && grip < 0.4f) show = false;
+    if (show != g_lasShow) {
+        g_lasShow = show;
+        vr_logf("[ct laser] grip %s%s", show ? "show" : "hide", menu ? " (VR menu open)" : "");
+    }
+    if (show) g_lasRtHold = true;
+    if (g_lasRtHold) {
+        if (!show && rt < 0.3f) g_lasRtHold = false;
+        else v[trigPad] = 0.0f;   // the trigger belongs to the pointer: no RT/ZR for the game, no R2 cursor
+    }
+    if (!show) {
+        if (g_lasDown.load()) vr_logf("[ct laser] trigger touch up (pointer hidden)");
+        g_lasDown = false; g_lasVis = false; g_lasTrig = false; g_lasArmed = false;
+        std::lock_guard<std::mutex> l(g.poseMutex);
+        g_laserPose.valid = false;
+        g_laserOut.vis = false;
+        return;
+    }
+    if (rt < 0.4f) g_lasArmed = true;   // a trigger already held when the grip came down does not touch
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    const XrResult r = xrLocateSpace(space, g.local, t, &loc);
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    const bool ok = XR_SUCCEEDED(r) && (loc.locationFlags & need) == need;
+    if (int(ok) != g_lasPoseState) {
+        g_lasPoseState = int(ok);
+        if (ok) vr_logf("[ct laser] aim pose valid");
+        else vr_logf("[ct laser] aim pose not valid (%s, flags 0x%x)", XR_FAILED(r) ? result_text(r) : "xrLocateSpace ok", unsigned(loc.locationFlags));
+    }
+    double X[3]{}, uv[2]{0.5, 0.5}, dist = 0.0;
+    bool hit = false;
+    double bS[3]{}, buv[4]{};   // s13h
+    bool bok = false;
+    const bool have = ok && laser_compute(loc.pose, X, uv, &dist, &hit, bS, &bok, buv);
+    {
+        std::lock_guard<std::mutex> l(g.poseMutex);
+        g_laserPose.valid = ok;
+        if (ok) g_laserPose.pose = loc.pose;
+        g_laserOut.vis = have;
+        for (int k = 0; k < 3; ++k) g_laserOut.X[k] = X[k];
+        g_laserOut.beam = have && bok;  // s13h
+        for (int k = 0; k < 3; ++k) g_laserOut.S[k] = bS[k];
+        for (int k = 0; k < 4; ++k) g_laserOut.buv[k] = buv[k];
+    }
+    g_lasVis = have;
+    if (have) { g_lasU = float(uv[0]); g_lasV = float(uv[1]); }
+    const bool inside = have && uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
+    bool trig = g_lasTrig;
+    if (!trig && rt > 0.5f && g_lasArmed) trig = true;
+    else if (trig && rt < 0.4f) trig = false;
+    g_lasTrig = trig;
+    const bool down = trig && inside;
+    if (down != g_lasDown.load())
+        vr_logf("[ct laser] trigger touch %s at u,v %.3f, %.3f (X %.2f m from the hand, %s)", down ? "down" : "up", uv[0], uv[1], dist,
+                hit ? "course plane" : "fallback depth");
+    g_lasDown = down;
+    static auto lastLog = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastLog >= std::chrono::seconds(1)) {
+        lastLog = now;
+        vr_logf("[ct laser] showing: %s u,v %.3f, %.3f%s trigger %.2f", have ? "pointing at" : "no view for", uv[0], uv[1], inside ? "" : " (outside the picture)", double(rt));
+    }
+}
+// frame loop, right after xrLocateViews, only while FOCUSED (t: the predicted display time of this frame, s13g)
+void xrpad_sync(XrTime t) {
+    if (!g_xrpadOn || !g_padReady || !g_xrFocused.load()) return;
+    static int errs = 0;
+    XrActiveActionSet active{g_padSet, XR_NULL_PATH};
+    XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+    sync.countActiveActionSets = 1;
+    sync.activeActionSets = &active;
+    const XrResult r = xrSyncActions(g.session, &sync);
+    if (r == XR_SESSION_NOT_FOCUSED) { xrpad_clear(); return; }
+    if (XR_FAILED(r)) {
+        if (errs++ < 5) vr_logf("[ct xrpad] xrSyncActions failed: %s", result_text(r));
+        xrpad_clear();
+        return;
+    }
+    float v[input_map::kPadCount] = {};
+    float grip[2] = {0, 0};
+    for (const auto& a : g_pa) {
+        if (a.type == XR_ACTION_TYPE_VECTOR2F_INPUT) {
+            XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+            gi.action = a.h;
+            XrActionStateVector2f s{XR_TYPE_ACTION_STATE_VECTOR2F};
+            if (XR_FAILED(xrGetActionStateVector2f(g.session, &gi, &s)) || !s.isActive) continue;
+            const float x = s.currentState.x, y = s.currentState.y;
+            using namespace input_map;
+            if (a.pad == kLS) { v[kPadLSRight] = std::fmax(x, 0.f); v[kPadLSLeft] = std::fmax(-x, 0.f); v[kPadLSUp] = std::fmax(y, 0.f); v[kPadLSDown] = std::fmax(-y, 0.f); }
+            else { v[kPadRSRight] = std::fmax(x, 0.f); v[kPadRSLeft] = std::fmax(-x, 0.f); v[kPadRSUp] = std::fmax(y, 0.f); v[kPadRSDown] = std::fmax(-y, 0.f); }
+            continue;
+        }
+        float val = 0.f;
+        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+        gi.action = a.h;
+        if (a.type == XR_ACTION_TYPE_BOOLEAN_INPUT) {
+            XrActionStateBoolean s{XR_TYPE_ACTION_STATE_BOOLEAN};
+            if (XR_SUCCEEDED(xrGetActionStateBoolean(g.session, &gi, &s)) && s.isActive && s.currentState) val = 1.f;
+        } else {
+            XrActionStateFloat s{XR_TYPE_ACTION_STATE_FLOAT};
+            if (XR_SUCCEEDED(xrGetActionStateFloat(g.session, &gi, &s)) && s.isActive) val = std::fmin(std::fmax(s.currentState, 0.f), 1.f);
+        }
+        if (a.pad >= 0) v[a.pad] = std::fmax(v[a.pad], val);
+        else grip[a.id[0] == 'r' ? 1 : 0] = val;   // grips: bound, mapped to nothing yet (chunk 2: right grip = laser touch)
+    }
+    float lg[2] = {grip[0], grip[1]};
+    if (grab_step(grip, v, t)) lg[0] = lg[1] = 0.0f;  // s13l: both grips = grabbing: no pointer, no touch
+    g_frameRt.store(v[input_map::kPadRT], std::memory_order_relaxed);  // s13n: before the laser may zero it
+    laser_step(lg, v, t);  // s13g: the pointer (may zero the virtual pad's RT)
+    bool btn[input_map::kPadCount] = {};
+    for (const auto& a : g_pa) if (a.type == XR_ACTION_TYPE_BOOLEAN_INPUT) btn[a.pad] = true;
+    {
+        std::lock_guard<std::mutex> l(g_padShared.m);
+        for (int p = 0; p < input_map::kPadCount; ++p) {
+            g_padShared.cur[p] = v[p];
+            if (v[p] > 0.5f && btn[p]) g_padShared.pend[p] = true;  // buttons only: an analog value must not turn into a full press
+        }
+        g_padShared.stamp = std::chrono::steady_clock::now();
+        g_padShared.live = true;
+    }
+    if (g_xrpadLog) {
+        for (int p = 1; p < input_map::kPadCount; ++p) {
+            const bool d = v[p] > 0.5f;
+            if (d != g_padDown[p]) { g_padDown[p] = d; vr_logf("[ct xrpad] %s %s (%.2f)", xrpad_pad_name(p), d ? "down" : "up", double(v[p])); }
+        }
+        for (int h = 0; h < 2; ++h) {
+            const bool d = grip[h] > 0.5f;
+            if (d != g_padDown[input_map::kPadCount + h]) { g_padDown[input_map::kPadCount + h] = d; vr_logf("[ct xrpad] %s grip %s (%.2f)", h ? "right" : "left", d ? "down" : "up", double(grip[h])); }
+        }
+    }
+}
+
+// ---- s13i/s13j: the controller models (chunks 1 and 2 of tools\s13\controller_model_plan.md) ----
+// XR_EXT_render_model + XR_EXT_interaction_render_model (+ XR_EXT_uuid): the runtime names the models of the controllers in use, we fetch
+// their GLB, draw it Lambert-lit at the model's own space. CT_VR_HANDS=0: nothing at all.
+// s13j: base colour textures (decoded here with stb_image, box-filter mips, at most 1024 px; CT_VR_HANDS_TEX=0: grey as s13i) and the button / stick
+// animation: xrGetRenderModelStateEXT gives the pose (relative to its parent) and visibility of the animatable nodes, fetched with the poses in
+// hands_step and handed to the render thread in g_handPose (CT_VR_HANDS_ANIM=0: static).
+bool g_handsWanted = false;   // CT_VR_HANDS (default 1)
+bool g_handsOn = false;       // the three extensions were offered, enabled, and their functions found
+bool g_handsTex = true;       // s13j: CT_VR_HANDS_TEX (default 1)
+bool g_handsAnim = true;      // s13j: CT_VR_HANDS_ANIM (default 1)
+constexpr uint32_t kMaxAnim = 64;
+PFN_xrGetRenderModelAssetPropertiesEXT g_xrAssetProps = nullptr;
+PFN_xrGetRenderModelStateEXT g_xrGetState = nullptr;
+PFN_xrEnumerateInteractionRenderModelIdsEXT g_xrEnumIds = nullptr;
+PFN_xrEnumerateRenderModelSubactionPathsEXT g_xrEnumSub = nullptr;
+PFN_xrGetRenderModelPoseTopLevelUserPathEXT g_xrTopPath = nullptr;
+PFN_xrCreateRenderModelEXT g_xrCreateModel = nullptr;
+PFN_xrDestroyRenderModelEXT g_xrDestroyModel = nullptr;
+PFN_xrGetRenderModelPropertiesEXT g_xrGetProps = nullptr;
+PFN_xrCreateRenderModelSpaceEXT g_xrCreateSpace = nullptr;
+PFN_xrCreateRenderModelAssetEXT g_xrCreateAsset = nullptr;
+PFN_xrDestroyRenderModelAssetEXT g_xrDestroyAsset = nullptr;
+PFN_xrGetRenderModelAssetDataEXT g_xrGetAssetData = nullptr;
+struct HandModel {   // frame thread only
+    XrRenderModelIdEXT id = 0;
+    XrRenderModelEXT model = XR_NULL_HANDLE;
+    XrRenderModelAssetEXT asset = XR_NULL_HANDLE;
+    XrSpace space = XR_NULL_HANDLE;
+    bool propsDone = false, loaded = false, failed = false;
+    XrUuidEXT cache{};
+    std::chrono::steady_clock::time_point nextTry{};
+    unsigned attempts = 0;
+    int poseState = -1;
+    uint32_t animCount = 0;                           // s13j: animatable nodes the runtime reports
+    bool animOn = false, stateLogged = false;
+    unsigned stateErrs = 0;
+    std::vector<XrRenderModelNodeStateEXT> animBuf;   // reused every frame
+};
+HandModel g_hm[2];   // 0 left, 1 right
+std::atomic<bool> g_handsDirty{true};   // enumerate (first time, and on XrEventDataInteractionRenderModelsChangedEXT)
+struct HandMesh { ctglb::Scene sc; bool fresh = false, clear = false; };
+std::mutex g_handMeshMu;
+HandMesh g_handMesh[2];                 // frame thread -> render thread
+std::atomic<bool> g_handMeshChanged{false};
+struct HandPoseS {
+    bool valid = false;
+    XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}};
+    uint32_t nAnim = 0;                                // s13j: animatable node states of this frame (0: draw the rest pose)
+    XrRenderModelNodeStateEXT st[kMaxAnim]{};
+};
+HandPoseS g_handPose[2];                // under g.poseMutex (frame thread writes, render thread reads)
+std::atomic<unsigned> g_handsDrawn[2];  // render thread counts, frame thread logs
+
+template <class F> bool hproc(const char* n, F& f) {
+    return XR_SUCCEEDED(xrGetInstanceProcAddr(g.instance, n, reinterpret_cast<PFN_xrVoidFunction*>(&f))) && f;
+}
+void hands_load_procs() {   // start_instance, right after xrCreateInstance
+    if (!g_handsOn) return;
+    const bool all = hproc("xrEnumerateInteractionRenderModelIdsEXT", g_xrEnumIds) && hproc("xrEnumerateRenderModelSubactionPathsEXT", g_xrEnumSub) &&
+                     hproc("xrGetRenderModelPoseTopLevelUserPathEXT", g_xrTopPath) && hproc("xrCreateRenderModelEXT", g_xrCreateModel) &&
+                     hproc("xrDestroyRenderModelEXT", g_xrDestroyModel) && hproc("xrGetRenderModelPropertiesEXT", g_xrGetProps) &&
+                     hproc("xrCreateRenderModelSpaceEXT", g_xrCreateSpace) && hproc("xrCreateRenderModelAssetEXT", g_xrCreateAsset) &&
+                     hproc("xrDestroyRenderModelAssetEXT", g_xrDestroyAsset) && hproc("xrGetRenderModelAssetDataEXT", g_xrGetAssetData);
+    {   // s13j
+        const char* t = std::getenv("CT_VR_HANDS_TEX");
+        const char* a = std::getenv("CT_VR_HANDS_ANIM");
+        g_handsTex = !(t && t[0] == '0');
+        g_handsAnim = !(a && a[0] == '0');
+        const bool pa = hproc("xrGetRenderModelAssetPropertiesEXT", g_xrAssetProps), ps = hproc("xrGetRenderModelStateEXT", g_xrGetState);
+        if (!pa || !ps) g_handsAnim = false;
+        vr_logf("[ct hands] CT_VR_HANDS_TEX=%d (base colour textures), CT_VR_HANDS_ANIM=%d (button/stick animation)%s", int(g_handsTex), int(g_handsAnim),
+                (!pa || !ps) ? "; the runtime lacks xrGetRenderModelAssetPropertiesEXT/xrGetRenderModelStateEXT: static" : "");
+    }
+    if (!all) { vr_logf("[ct hands] the runtime enabled the render model extensions but not all their functions were found: hands off"); g_handsOn = false; }
+    else vr_logf("[ct hands] render model functions found");
+}
+std::string hands_path_text(XrPath p) {
+    if (p == XR_NULL_PATH) return "none";
+    char b[XR_MAX_PATH_LENGTH];
+    uint32_t n = 0;
+    if (XR_SUCCEEDED(xrPathToString(g.instance, p, sizeof b, &n, b))) return b;
+    return "?";
+}
+void hands_free(int h) {
+    HandModel& m = g_hm[h];
+    if (m.space) xrDestroySpace(m.space);
+    if (m.asset) g_xrDestroyAsset(m.asset);
+    if (m.model) g_xrDestroyModel(m.model);
+    m = HandModel();
+    {
+        std::lock_guard<std::mutex> l(g_handMeshMu);
+        g_handMesh[h].sc = ctglb::Scene();
+        g_handMesh[h].fresh = false;
+        g_handMesh[h].clear = true;
+    }
+    g_handMeshChanged = true;
+    std::lock_guard<std::mutex> l(g.poseMutex);
+    g_handPose[h].valid = false;
+    g_handPose[h].nAnim = 0;
+}
+// which hand a model belongs to: the top level user path its pose comes from, else its subaction paths; -1 if the runtime does not say (yet)
+int hands_which(XrRenderModelEXT model, XrPath left, XrPath right, const char** how) {
+    XrPath cand[2] = {left, right};
+    XrInteractionRenderModelTopLevelUserPathGetInfoEXT ti{XR_TYPE_INTERACTION_RENDER_MODEL_TOP_LEVEL_USER_PATH_GET_INFO_EXT};
+    ti.topLevelUserPathCount = 2;
+    ti.topLevelUserPaths = cand;
+    XrPath top = XR_NULL_PATH;
+    const XrResult r = g_xrTopPath(model, &ti, &top);
+    static unsigned logs = 0;
+    if (logs < 12) { ++logs; vr_logf("[ct hands] xrGetRenderModelPoseTopLevelUserPathEXT: %s, path %s", result_text(r), hands_path_text(top).c_str()); }
+    *how = "pose top level user path";
+    if (XR_SUCCEEDED(r) && top == left) return 0;
+    if (XR_SUCCEEDED(r) && top == right) return 1;
+    XrInteractionRenderModelSubactionPathInfoEXT si{XR_TYPE_INTERACTION_RENDER_MODEL_SUBACTION_PATH_INFO_EXT};
+    uint32_t n = 0;
+    XrResult r2 = g_xrEnumSub(model, &si, 0, &n, nullptr);
+    std::vector<XrPath> paths(n);
+    if (XR_SUCCEEDED(r2) && n) r2 = g_xrEnumSub(model, &si, n, &n, paths.data());
+    if (logs < 12) {
+        std::string s;
+        for (uint32_t i = 0; i < n && i < paths.size(); ++i) s += (s.empty() ? "" : ", ") + hands_path_text(paths[i]);
+        vr_logf("[ct hands] xrEnumerateRenderModelSubactionPathsEXT: %s, %u path(s): %s", result_text(r2), n, s.c_str());
+    }
+    *how = "subaction path";
+    bool l = false, rr = false;
+    if (XR_SUCCEEDED(r2)) for (uint32_t i = 0; i < n && i < paths.size(); ++i) { l |= paths[i] == left; rr |= paths[i] == right; }
+    if (l && !rr) return 0;
+    if (rr && !l) return 1;
+    return -1;
+}
+void hands_enumerate() {
+    static unsigned calls = 0, errLogs = 0, unresolved = 0;
+    static std::vector<XrRenderModelIdEXT> lastIds;
+    static bool lastValid = false;
+    ++calls;
+    XrInteractionRenderModelIdsEnumerateInfoEXT info{XR_TYPE_INTERACTION_RENDER_MODEL_IDS_ENUMERATE_INFO_EXT};
+    uint32_t n = 0;
+    XrResult r = g_xrEnumIds(g.session, &info, 0, &n, nullptr);
+    std::vector<XrRenderModelIdEXT> ids(n);
+    if (XR_SUCCEEDED(r) && n) { r = g_xrEnumIds(g.session, &info, n, &n, ids.data()); ids.resize(n); }
+    if (XR_FAILED(r)) {
+        if (errLogs++ < 6) vr_logf("[ct hands] xrEnumerateInteractionRenderModelIdsEXT failed: %s (call %u; tried again later)", result_text(r), calls);
+        return;
+    }
+    if (!lastValid || ids != lastIds) {
+        lastValid = true;
+        lastIds = ids;
+        std::string s;
+        for (auto id : ids) s += (s.empty() ? "" : ", ") + std::to_string((unsigned long long)id);
+        vr_logf("[ct hands] interaction render model ids (call %u): %u: %s", calls, unsigned(ids.size()), s.c_str());
+    }
+    for (int h = 0; h < 2; ++h)
+        if (g_hm[h].id && std::find(ids.begin(), ids.end(), g_hm[h].id) == ids.end()) {
+            vr_logf("[ct hands] %s model id %llu is gone: removed", h ? "right" : "left", (unsigned long long)g_hm[h].id);
+            hands_free(h);
+        }
+    XrPath left = XR_NULL_PATH, right = XR_NULL_PATH;
+    xrStringToPath(g.instance, "/user/hand/left", &left);
+    xrStringToPath(g.instance, "/user/hand/right", &right);
+    for (auto id : ids) {
+        if (id == XR_NULL_RENDER_MODEL_ID_EXT || g_hm[0].id == id || g_hm[1].id == id) continue;
+        XrRenderModelCreateInfoEXT ci{XR_TYPE_RENDER_MODEL_CREATE_INFO_EXT};
+        ci.renderModelId = id;
+        XrRenderModelEXT model = XR_NULL_HANDLE;
+        r = g_xrCreateModel(g.session, &ci, &model);
+        if (XR_FAILED(r)) { vr_logf("[ct hands] xrCreateRenderModelEXT(id %llu) failed: %s", (unsigned long long)id, result_text(r)); continue; }
+        const char* how = "";
+        int h = hands_which(model, left, right, &how);
+        if (h < 0) {
+            if (++unresolved < 8) {   // not told yet (the pose may need xrSyncActions): drop it, ask again at the next enumeration
+                g_xrDestroyModel(model);
+                if (unresolved == 1) vr_logf("[ct hands] model id %llu: the runtime does not say which hand it belongs to yet; asking again", (unsigned long long)id);
+                continue;
+            }
+            h = g_hm[0].id == 0 ? 0 : 1;
+            how = "order (the runtime never said)";
+        }
+        if (g_hm[h].id != 0) { vr_logf("[ct hands] model id %llu would be the %s hand's, which has a model already: ignored", (unsigned long long)id, h ? "right" : "left"); g_xrDestroyModel(model); continue; }
+        g_hm[h].id = id;
+        g_hm[h].model = model;
+        vr_logf("[ct hands] model id %llu = %s hand (by %s)", (unsigned long long)id, h ? "right" : "left", how);
+    }
+}
+// s13j: decode the base colour images the materials use (PNG/JPEG, stb_image) into RGBA8 + mips, at most 1024 px on a side
+void hands_decode_textures(ctglb::Loader& L, const char* side) {
+    L.tex.assign(L.images.size(), ctglb::Tex());
+    if (!g_handsTex) { vr_logf("[ct hands] %s: CT_VR_HANDS_TEX=0: no textures (grey)", side); return; }
+    std::vector<char> used(L.images.size(), 0);
+    for (const auto& mt : L.mats) if (mt.image >= 0 && size_t(mt.image) < used.size()) used[size_t(mt.image)] = 1;
+    size_t total = 0;
+    unsigned n = 0;
+    for (size_t i = 0; i < L.images.size(); ++i) {
+        if (!used[i]) continue;
+        const ctglb::ImageRef& im = L.images[i];
+        if (!im.data || im.size == 0 || im.size > 0x7fffffffu) { vr_logf("[ct hands] %s: image %zu has no embedded data (bufferView): untextured", side, i); continue; }
+        const auto t0 = std::chrono::steady_clock::now();
+        int w = 0, h = 0, c = 0;
+        stbi_uc* px = stbi_load_from_memory(im.data, int(im.size), &w, &h, &c, 4);
+        if (!px || w <= 0 || h <= 0) {
+            vr_logf("[ct hands] %s: image %zu (%s, %zu bytes) cannot be decoded (%s): untextured", side, i, im.mime.c_str(), im.size, stbi_failure_reason());
+            if (px) stbi_image_free(px);
+            continue;
+        }
+        ctglb::build_mips(px, uint32_t(w), uint32_t(h), 1024, L.tex[i]);
+        stbi_image_free(px);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        total += L.tex[i].bytes();
+        ++n;
+        vr_logf("[ct hands] %s: image %zu (%s, %zu bytes): decoded %dx%d -> %ux%u, %u mip level(s), %.2f MB (RGBA8 with mips), %.0f ms", side, i, im.mime.c_str(), im.size,
+                w, h, L.tex[i].w, L.tex[i].h, L.tex[i].levels, double(L.tex[i].bytes()) / 1048576.0, ms);
+    }
+    unsigned bl = 0, mk = 0;
+    for (const auto& mt : L.mats) { bl += !std::strcmp(mt.alphaMode, "BLEND"); mk += !std::strcmp(mt.alphaMode, "MASK"); }
+    vr_logf("[ct hands] %s: %u texture(s) decoded, %.2f MB, %zu material(s) (alpha: %u blend, %u mask; drawn opaque)", side, n, double(total) / 1048576.0, L.mats.size(), bl, mk);
+}
+// s13j: the animatable nodes (xrGetRenderModelAssetPropertiesEXT: their names, in the order of the state array) matched to the glTF nodes by name
+void hands_animation_nodes(HandModel& m, ctglb::Loader& L, const char* side) {
+    L.animNode.clear();
+    if (!g_handsAnim) { vr_logf("[ct hands] %s: animation off (CT_VR_HANDS_ANIM=0 or the runtime lacks the functions): static", side); return; }
+    if (m.animCount == 0) { vr_logf("[ct hands] %s: the runtime reports no animatable nodes: static", side); return; }
+    uint32_t cnt = m.animCount;
+    if (cnt > kMaxAnim) { vr_logf("[ct hands] %s: %u animatable nodes, only the first %u are used", side, cnt, kMaxAnim); cnt = kMaxAnim; }
+    std::vector<XrRenderModelAssetNodePropertiesEXT> np(m.animCount);
+    XrRenderModelAssetPropertiesGetInfoEXT gi{XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_GET_INFO_EXT};
+    XrRenderModelAssetPropertiesEXT ap{XR_TYPE_RENDER_MODEL_ASSET_PROPERTIES_EXT};
+    ap.nodePropertyCount = m.animCount;
+    ap.nodeProperties = np.data();
+    const XrResult r = g_xrAssetProps(m.asset, &gi, &ap);
+    if (XR_FAILED(r)) { vr_logf("[ct hands] %s: xrGetRenderModelAssetPropertiesEXT failed: %s: static", side, result_text(r)); return; }
+    std::string names;
+    unsigned matched = 0;
+    L.animNode.assign(cnt, -1);
+    for (uint32_t k = 0; k < cnt && k < ap.nodePropertyCount; ++k) {
+        np[k].uniqueName[XR_MAX_RENDER_MODEL_ASSET_NODE_NAME_SIZE_EXT - 1] = 0;
+        const std::string nm = np[k].uniqueName;
+        for (size_t i = 0; i < L.nodes.size(); ++i)
+            if (L.nodes[i].name == nm) { L.animNode[k] = int(i); ++matched; break; }
+        names += (names.empty() ? "" : ", ") + nm + (L.animNode[k] < 0 ? "(no glTF node)" : "");
+    }
+    vr_logf("[ct hands] %s: %u animatable node(s), %u matched to glTF nodes: %s", side, cnt, matched, names.c_str());
+    if (matched == 0) { L.animNode.clear(); vr_logf("[ct hands] %s: no animatable node name matches a glTF node: static", side); return; }
+    m.animBuf.assign(cnt, XrRenderModelNodeStateEXT{});
+    m.animOn = true;
+}
+// one step of getting a hand's mesh: properties -> asset -> GLB -> parsed -> space. Retried by hands_step once a second on failure.
+void hands_advance(int h) {
+    HandModel& m = g_hm[h];
+    const char* side = h ? "right" : "left";
+    ++m.attempts;
+    XrResult r;
+    if (!m.propsDone) {
+        XrRenderModelPropertiesGetInfoEXT gi{XR_TYPE_RENDER_MODEL_PROPERTIES_GET_INFO_EXT};
+        XrRenderModelPropertiesEXT pr{XR_TYPE_RENDER_MODEL_PROPERTIES_EXT};
+        r = g_xrGetProps(m.model, &gi, &pr);
+        if (XR_FAILED(r)) { if (m.attempts <= 5) vr_logf("[ct hands] %s: xrGetRenderModelPropertiesEXT failed: %s", side, result_text(r)); return; }
+        m.cache = pr.cacheId;
+        m.propsDone = true;
+        m.animCount = pr.animatableNodeCount;
+        vr_logf("[ct hands] %s: model properties ok (%u animatable node(s), result %s)", side, pr.animatableNodeCount, result_text(r));
+    }
+    if (!m.asset) {
+        XrRenderModelAssetCreateInfoEXT ci{XR_TYPE_RENDER_MODEL_ASSET_CREATE_INFO_EXT};
+        ci.cacheId = m.cache;
+        r = g_xrCreateAsset(g.session, &ci, &m.asset);
+        if (XR_FAILED(r)) { m.asset = XR_NULL_HANDLE; if (m.attempts <= 5) vr_logf("[ct hands] %s: xrCreateRenderModelAssetEXT failed: %s", side, result_text(r)); return; }
+    }
+    XrRenderModelAssetDataGetInfoEXT di{XR_TYPE_RENDER_MODEL_ASSET_DATA_GET_INFO_EXT};
+    XrRenderModelAssetDataEXT dd{XR_TYPE_RENDER_MODEL_ASSET_DATA_EXT};
+    r = g_xrGetAssetData(m.asset, &di, &dd);
+    if (XR_FAILED(r)) { if (m.attempts <= 5) vr_logf("[ct hands] %s: xrGetRenderModelAssetDataEXT (size) failed: %s", side, result_text(r)); return; }
+    std::vector<uint8_t> buf(dd.bufferCountOutput);
+    dd.bufferCapacityInput = uint32_t(buf.size());
+    dd.buffer = buf.data();
+    r = g_xrGetAssetData(m.asset, &di, &dd);
+    if (XR_FAILED(r) || dd.bufferCountOutput == 0) { if (m.attempts <= 5) vr_logf("[ct hands] %s: xrGetRenderModelAssetDataEXT failed: %s (%u bytes)", side, result_text(r), dd.bufferCountOutput); return; }
+    buf.resize(dd.bufferCountOutput);
+    if (const char* dump = std::getenv("CT_VR_HANDS_DUMP"); dump && dump[0] == '1') {   // debugging: keep the runtime's GLB
+        char name[64];
+        std::snprintf(name, sizeof name, "ct_hand_%s.glb", side);
+        if (FILE* f = std::fopen(name, "wb")) { std::fwrite(buf.data(), 1, buf.size(), f); std::fclose(f); vr_logf("[ct hands] %s: GLB written to %s (CT_VR_HANDS_DUMP=1)", side, name); }
+    }
+    ctglb::Loader L;
+    if (!L.load(buf.data(), buf.size())) {
+        m.failed = true;
+        vr_logf("[ct hands] %s: the GLB (%zu bytes) cannot be used: %s; no model for this hand", side, buf.size(), L.err.c_str());
+        return;
+    }
+    vr_logf("[ct hands] %s: GLB %zu bytes -> %zu vertices, %zu indices (%zu triangles), %u primitive(s); bounds x %.3f..%.3f y %.3f..%.3f z %.3f..%.3f m",
+            side, buf.size(), L.verts.size(), L.idx.size(), L.idx.size() / 3, L.primitives, double(L.bmin[0]), double(L.bmax[0]), double(L.bmin[1]),
+            double(L.bmax[1]), double(L.bmin[2]), double(L.bmax[2]));
+    hands_decode_textures(L, side);
+    hands_animation_nodes(m, L, side);
+    XrRenderModelSpaceCreateInfoEXT sci{XR_TYPE_RENDER_MODEL_SPACE_CREATE_INFO_EXT};
+    sci.renderModel = m.model;
+    r = g_xrCreateSpace(g.session, &sci, &m.space);
+    if (XR_FAILED(r)) { m.space = XR_NULL_HANDLE; if (m.attempts <= 5) vr_logf("[ct hands] %s: xrCreateRenderModelSpaceEXT failed: %s", side, result_text(r)); return; }
+    vr_logf("[ct hands] %s: render model space created", side);
+    {
+        std::lock_guard<std::mutex> l(g_handMeshMu);
+        L.images.clear();   // pointed into the GLB buffer, which ends here
+        g_handMesh[h].sc = std::move(static_cast<ctglb::Scene&>(L));
+        g_handMesh[h].fresh = true;
+        g_handMesh[h].clear = false;
+    }
+    g_handMeshChanged = true;
+    m.loaded = true;
+}
+// frame loop, after xrLocateViews / xrpad_sync (t: the predicted display time of this frame)
+void hands_step(XrTime t) {
+    if (!g_handsOn || g.session == XR_NULL_HANDLE) return;
+    const auto now = std::chrono::steady_clock::now();
+    static auto nextEnum = now;
+    static unsigned enums = 0;
+    const bool missing = !g_hm[0].id || !g_hm[1].id;
+    if (g_handsDirty.exchange(false) || (missing && now >= nextEnum)) {
+        ++enums;
+        nextEnum = now + (enums < 30 ? std::chrono::seconds(2) : std::chrono::seconds(10));
+        hands_enumerate();
+    }
+    for (int h = 0; h < 2; ++h) {
+        HandModel& m = g_hm[h];
+        if (m.id && !m.loaded && !m.failed && now >= m.nextTry) {
+            m.nextTry = now + std::chrono::seconds(1);
+            hands_advance(h);
+        }
+        if (!m.space) continue;
+        uint32_t nAnim = 0;   // s13j: the animation state of this frame
+        if (m.animOn && m.loaded) {
+            XrRenderModelStateGetInfoEXT gi{XR_TYPE_RENDER_MODEL_STATE_GET_INFO_EXT};
+            gi.displayTime = t;
+            XrRenderModelStateEXT st{XR_TYPE_RENDER_MODEL_STATE_EXT};
+            st.nodeStateCount = uint32_t(m.animBuf.size());
+            st.nodeStates = m.animBuf.data();
+            const XrResult sr = g_xrGetState(m.model, &gi, &st);
+            if (XR_SUCCEEDED(sr)) {
+                nAnim = std::min<uint32_t>(st.nodeStateCount, uint32_t(m.animBuf.size()));
+                if (!m.stateLogged) {
+                    m.stateLogged = true;
+                    unsigned vis = 0;
+                    for (uint32_t k = 0; k < nAnim; ++k) vis += m.animBuf[k].isVisible ? 1 : 0;
+                    vr_logf("[ct hands] %s: first model state ok (%s): %u node state(s), %u visible", h ? "right" : "left", result_text(sr), nAnim, vis);
+                }
+            } else if (m.stateErrs++ < 5 || m.stateErrs % 600 == 0) {
+                vr_logf("[ct hands] %s: xrGetRenderModelStateEXT failed: %s (error %u; the rest pose is drawn)", h ? "right" : "left", result_text(sr), m.stateErrs);
+            }
+        }
+        XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+        const XrResult r = xrLocateSpace(m.space, g.local, t, &loc);
+        const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+        const bool good = XR_SUCCEEDED(r) && (loc.locationFlags & need) == need;
+        if (int(good) != m.poseState) {
+            m.poseState = int(good);
+            vr_logf("[ct hands] %s model pose %s (%s, flags 0x%x)", h ? "right" : "left", good ? "valid" : "not valid", result_text(r), unsigned(loc.locationFlags));
+        }
+        std::lock_guard<std::mutex> l(g.poseMutex);
+        g_handPose[h].valid = good;
+        if (good) g_handPose[h].pose = loc.pose;
+        g_handPose[h].nAnim = nAnim;
+        for (uint32_t k = 0; k < nAnim; ++k) g_handPose[h].st[k] = m.animBuf[k];
+    }
+    static auto lastStat = now;
+    if (now - lastStat >= std::chrono::seconds(5)) {
+        lastStat = now;
+        bool pv[2];
+        { std::lock_guard<std::mutex> l(g.poseMutex); pv[0] = g_handPose[0].valid; pv[1] = g_handPose[1].valid; }
+        vr_logf("[ct hands] 5 s: drawn left %u right %u (frames since the last line); model left %s right %s; pose valid left %d right %d",
+                g_handsDrawn[0].exchange(0), g_handsDrawn[1].exchange(0), g_hm[0].loaded ? "loaded" : (g_hm[0].id ? "loading" : "none"),
+                g_hm[1].loaded ? "loaded" : (g_hm[1].id ? "loading" : "none"), int(pv[0]), int(pv[1]));
+    }
+}
+
 // The OpenXR instance and the headset (once, at the renderer's first Vulkan call). False: run flat.
 bool start_instance() {
     if (g_tried) return g.instance != XR_NULL_HANDLE;
@@ -898,22 +1869,64 @@ bool start_instance() {
         return false;
     std::vector<XrExtensionProperties> extensions(count, {XR_TYPE_EXTENSION_PROPERTIES});
     xrEnumerateInstanceExtensionProperties(nullptr, count, &count, extensions.data());
+    {   // s13i: the whole list, once
+        std::string line;
+        unsigned perLine = 0;
+        vr_logf("[ct hands] the runtime offers %u OpenXR extension(s):", count);
+        for (const auto& e : extensions) {
+            line += (line.empty() ? "" : ", ") + std::string(e.extensionName);
+            if (++perLine == 6) { vr_logf("[ct hands]   %s", line.c_str()); line.clear(); perLine = 0; }
+        }
+        if (!line.empty()) vr_logf("[ct hands]   %s", line.c_str());
+    }
     bool vulkan2 = false;
     for (const auto& e : extensions) vulkan2 |= !std::strcmp(e.extensionName, XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
     if (!vulkan2) {
         vr_logf("[ct vr] the active VR runtime has no %s; running flat", XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME);
         return false;
     }
-    const char* enabled[] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    // s13f: the Steam Frame controller profile, only if the runtime offers it (CT_VR_XRPAD=0: nothing is requested)
+    g_xrpadOn = !env_off("CT_VR_XRPAD");
+    g_xrpadLog = !env_off("CT_VR_XRPAD_LOG");
+    { const char* e = std::getenv("CT_VR_XRPAD_CURSOR"); g_xrpadCursor = e && e[0] && e[0] != '0'; }
+    vr_logf("[ct xrpad] CT_VR_XRPAD_CURSOR=%d (%s)", g_xrpadCursor ? 1 : 0, g_xrpadCursor ? "the Frame trigger can start the R2 cursor" : "the R2 cursor starts only from a gamepad's RT");
+    bool frameExt = false;
+    for (const auto& e : extensions) frameExt |= !std::strcmp(e.extensionName, "XR_VALVE_frame_controller_interaction");
+    if (g_xrpadOn) vr_logf("[ct xrpad] CT_VR_XRPAD=1: runtime offers XR_VALVE_frame_controller_interaction: %s", frameExt ? "yes" : "no");
+    else vr_logf("[ct xrpad] CT_VR_XRPAD=0: no Frame controller input");
+    g_xrpadExt = g_xrpadOn && frameExt;
+    // s13i: the controller models: all three extensions or none (CT_VR_HANDS=0: none)
+    g_handsWanted = !env_off("CT_VR_HANDS");
+    {
+        bool eu = false, em = false, ei = false;
+        for (const auto& e : extensions) {
+            eu |= !std::strcmp(e.extensionName, "XR_EXT_uuid");
+            em |= !std::strcmp(e.extensionName, "XR_EXT_render_model");
+            ei |= !std::strcmp(e.extensionName, "XR_EXT_interaction_render_model");
+        }
+        if (!g_handsWanted) vr_logf("[ct hands] CT_VR_HANDS=0: no controller models (no render model extension requested)");
+        else vr_logf("[ct hands] CT_VR_HANDS=1: runtime offers XR_EXT_uuid: %s, XR_EXT_render_model: %s, XR_EXT_interaction_render_model: %s",
+                     eu ? "yes" : "no", em ? "yes" : "no", ei ? "yes" : "no");
+        g_handsOn = g_handsWanted && eu && em && ei;
+        if (g_handsWanted && !g_handsOn) vr_logf("[ct hands] not all three offered: no controller models will be drawn");
+    }
+    std::vector<const char*> enabled = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    if (g_xrpadExt) enabled.push_back("XR_VALVE_frame_controller_interaction");
+    if (g_handsOn) {
+        enabled.push_back("XR_EXT_uuid");
+        enabled.push_back("XR_EXT_render_model");
+        enabled.push_back("XR_EXT_interaction_render_model");
+    }
     XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(ci.applicationInfo.applicationName, "Captain Toad Treasure Tracker VR", XR_MAX_APPLICATION_NAME_SIZE - 1);
     ci.applicationInfo.applicationVersion = 1;
     std::strncpy(ci.applicationInfo.engineName, "CaptainToadRecompVR", XR_MAX_ENGINE_NAME_SIZE - 1);
     ci.applicationInfo.engineVersion = 1;
     ci.applicationInfo.apiVersion = XR_API_VERSION_1_0;  // every current PC runtime accepts 1.0
-    ci.enabledExtensionCount = 1;
-    ci.enabledExtensionNames = enabled;
+    ci.enabledExtensionCount = uint32_t(enabled.size());
+    ci.enabledExtensionNames = enabled.data();
     if (!ok(xrCreateInstance(&ci, &g.instance), "creating the OpenXR instance")) return false;
+    hands_load_procs();   // s13i
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     if (XR_SUCCEEDED(xrGetInstanceProperties(g.instance, &ip))) {
         {   // s11e: case-insensitive "SteamVR" in the runtime name
@@ -976,6 +1989,7 @@ void frame_loop() {
             if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 const auto& changed = *reinterpret_cast<XrEventDataSessionStateChanged*>(&event);
                 vr_logf("[ct vr] session state %d", int(changed.state));
+                xrpad_state(changed.state);  // s13f
                 if (changed.state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
                     bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -1006,6 +2020,11 @@ void frame_loop() {
                     vr_logf("[ct vr] the runtime closed the session; the game continues flat");
                     return;
                 }
+            } else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT) {
+                vr_logf("[ct hands] interaction render models changed: enumerating again");   // s13i
+                g_handsDirty = true;
+            } else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED) {
+                xrpad_profile_event();  // s13f
             } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
                 // the headset's own recentre moved the seated space: start again from the head
                 std::lock_guard<std::mutex> lock(g.poseMutex);
@@ -1125,6 +2144,8 @@ void frame_loop() {
             XrResult rlv;
             { CtWdScope wd("xrLocateViews"); rlv = xrLocateViews(g.session, &li, &vs, 2, &n, v); }
             note_result(rlv, "xrLocateViews");
+            xrpad_sync(fs.predictedDisplayTime);  // s13f/s13g: the Frame controllers, FOCUSED only, same frame as the views
+            hands_step(fs.predictedDisplayTime);  // s13i: the controller models' poses (any session state while running)
             if (XR_SUCCEEDED(rlv) && n == 2 &&
                 (vs.viewStateFlags & tracked) == tracked) {
                 if (!loggedViews) {
@@ -1156,6 +2177,7 @@ void frame_loop() {
                     g.recentre = false;
                     g_anchorReset.store(true, std::memory_order_relaxed);  // and the course back onto the camera's target
                     set_reference(g.latest);
+                    g_panX = 0.0; g_panZ = 0.0;  // s13l: the grab's pan is in the old reference
                     fp_leave("the view was recentred");  // s11n: the player's floor point is in the old reference
                     vr_logf("[ct vr] recentred: head at (%.2f, %.2f, %.2f) m, turned %.0f degrees", g.refPos[0], g.refPos[1],
                         g.refPos[2], degrees(float(std::atan2(g.refSin, g.refCos))));
@@ -1171,7 +2193,8 @@ void frame_loop() {
         XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
         XrCompositionLayerProjectionView eyes[2]{{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                  {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
-        const XrCompositionLayerBaseHeader* layers[2]{};
+        const XrCompositionLayerBaseHeader* layers[3]{};  // s13a: 3 (the menu)
+        XrCompositionLayerQuad menuQ{XR_TYPE_COMPOSITION_LAYER_QUAD};  // s13a
         // from here to xrEndFrame under the queue lock: the picture and its eyes change together (ct_xr_submitted)
         const auto t8end = xrt::clk::now();
         CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: frame loop, before xrEndFrame", "queue lock held: frame loop, building and sending the frame",
@@ -1269,6 +2292,26 @@ void frame_loop() {
             ei.layerCount = 2;
             ei.layers = layers;
         }
+        // s13a: the VR menu, a third layer: a quad in the room, straight ahead at the HUD distance (the recentre direction the course and HUD use)
+        if (g_vrMenu && g_menuPanel && g.menuChain && g.menuShown.load() && fs.shouldRender && !holdLayers) {
+            static const float menuWidth = [] {
+                const char* e = std::getenv("CT_VR_MENU_WIDTH");
+                const float w = e && *e ? float(std::atof(e)) : 1.0f;
+                return w >= 0.2f && w <= 10.0f ? w : 1.0f;
+            }();
+            double sn, cs, rp[3];
+            { std::lock_guard<std::mutex> lk(g.poseMutex); sn = g.refSin; cs = g.refCos; for (int i = 0; i < 3; ++i) rp[i] = g.refPos[i]; }
+            const double yaw = std::atan2(sn, cs), dist = double(g_menuDist.load());  // s13b: own distance, not the HUD's
+            menuQ.space = g.local;
+            menuQ.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            menuQ.subImage.swapchain = g.menuChain;
+            menuQ.subImage.imageRect = {{0, 0}, {int32_t(kMenuW), int32_t(kMenuH)}};
+            menuQ.pose.orientation = {0, float(std::sin(0.5 * yaw)), 0, float(std::cos(0.5 * yaw))};
+            menuQ.pose.position = {float(rp[0] - sn * dist), float(rp[1] + g_layout.hud[2]), float(rp[2] - cs * dist)};
+            menuQ.size = {menuWidth, menuWidth * float(kMenuH) / float(kMenuW)};
+            layers[ei.layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menuQ);
+            ei.layers = layers;
+        }
         g_showingCourse = g.hasPicture && g.shownTracked;
         {
             static auto last = std::chrono::steady_clock::now();
@@ -1322,7 +2365,7 @@ void frame_loop() {
         if (endNoLock) queue.lock();
         const bool ended8 = ok(ref8, "submitting a headset frame", "xrEndFrame");
         { std::lock_guard<std::mutex> l8(xrt::m); xrt::endFrame.add(xrt::ms(xrt::clk::now() - t8ef), 4.0); }
-        if (ended8) failures = 0;
+        if (ended8) { failures = 0; ++g.xrFrames; }  // s13a
         else if (++failures > 20) {
             vr_logf("[ct vr] the VR runtime keeps failing; VR stopped, the game continues flat");
             return;
@@ -1483,6 +2526,7 @@ void ct_xr_vk_ready(VkInstance instance, VkPhysicalDevice physical, VkDevice dev
     rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
     rs.poseInReferenceSpace.orientation.w = 1;
     if (!ok(xrCreateReferenceSpace(g.session, &rs, &g.local), "creating the seated reference space")) return;
+    xrpad_setup();  // s13f: action set, bindings, attach (before the frame thread; failures only logged)
     ct_stereo_set_lookup(camera_lookup);
     vr_logf("[ct vr] VR session opened; waiting for the headset");
     g.thread = std::thread(frame_loop);
@@ -1490,6 +2534,59 @@ void ct_xr_vk_ready(VkInstance instance, VkPhysicalDevice physical, VkDevice dev
 namespace {
 bool srgb(VkFormat f) {
     return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB || f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+// s13a: the VR menu's swapchain, made with the eye chains (so the SteamVR first-layer delay covers it): 1280x720, sRGB.
+bool make_menu_chain(const std::vector<int64_t>& formats) {
+    if (g_vrMenu) menu_dist_load();  // s13b
+    if (!g_vrMenu || !g_menuPanel || g.menuChain || g.menuFailed) return true;
+    VkFormat f = VK_FORMAT_UNDEFINED;
+    for (VkFormat w : {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB})
+        for (int64_t x : formats)
+            if (f == VK_FORMAT_UNDEFINED && x == int64_t(w)) f = w;
+    g.menuFailed = true;  // until this succeeds
+    if (f == VK_FORMAT_UNDEFINED) {
+        vr_logf("[ct menu] the headset offers no 8-bit sRGB image format; no menu panel");
+        return false;
+    }
+    XrSwapchainCreateInfo ci{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+    ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
+    ci.format = int64_t(f);
+    ci.sampleCount = 1;
+    ci.width = kMenuW;
+    ci.height = kMenuH;
+    ci.faceCount = 1;
+    ci.arraySize = 1;
+    ci.mipCount = 1;
+    if (!ok(xrCreateSwapchain(g.session, &ci, &g.menuChain), "making the menu image chain")) { g.menuChain = XR_NULL_HANDLE; return false; }
+    uint32_t count = 0;
+    xrEnumerateSwapchainImages(g.menuChain, 0, &count, nullptr);
+    g.menuImages.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
+    if (!ok(xrEnumerateSwapchainImages(g.menuChain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(g.menuImages.data())),
+            "reading the menu images")) {
+        xrDestroySwapchain(g.menuChain);
+        g.menuChain = XR_NULL_HANDLE;
+        return false;
+    }
+    g.menuViews.assign(count, VK_NULL_HANDLE);
+    for (uint32_t i = 0; i < count; ++i) {
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = g.menuImages[i].image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = f;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        const VkResult r = gfxvk::vkCreateImageView(gfxvk::R.device, &vi, nullptr, &g.menuViews[i]);
+        if (r != VK_SUCCESS) {
+            vr_logf("[ct menu] vkCreateImageView for the menu failed (VkResult %d); no menu panel", int(r));
+            xrDestroySwapchain(g.menuChain);
+            g.menuChain = XR_NULL_HANDLE;
+            g.menuViews.clear();
+            return false;
+        }
+    }
+    g.menuFormat = f;
+    g.menuFailed = false;
+    vr_logf("[ct menu] menu swapchain created: %ux%u, Vulkan format %d (%s), %u images", kMenuW, kMenuH, int(f), srgb(f) ? "sRGB" : "not sRGB", count);
+    return true;
 }
 // The eyes' swapchains, made at the first picture: an sRGB format when the game's picture is sRGB (a blit
 // then keeps its colours), otherwise an 8-bit UNORM one.
@@ -1542,6 +2639,7 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
                     reinterpret_cast<XrSwapchainImageBaseHeader*>(g.images[eye].data())), "reading an eye's images"))
             return false;
     }
+    make_menu_chain(formats);  // s13a: its failure only means no menu panel
     g.swapchainsFailed = false;
     g.delayFrames = 0;  // s11d: the delay counts from now
     g.delayEnded = false;
@@ -1562,7 +2660,7 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
 // s12s: CT_VR_WIPE_BAND rows per band (default 8, at most 64); an sRGB eye image gets the colour sRGB-encoded (the buffer copy writes raw bytes).
 bool ct_wipe_get(char* name, float* cr, int* alpha, int* col, unsigned long long* frame);  // ct_frame.cpp
 namespace {
-const bool g_wipeFill = !env_off("CT_VR_WIPE_FILL");
+std::atomic<bool> g_wipeFill{!env_off("CT_VR_WIPE_FILL")};  // s13e: atomic, the VR menu sets it (and ct_frame.cpp's recorder)
 constexpr int kWipeBlockW = 4096, kWipeBlockH = 64;  // the staging block of one colour
 constexpr VkDeviceSize kWipeBlock = VkDeviceSize(kWipeBlockW) * kWipeBlockH * 4;
 // s12t: ef: the driven frame that drew each eye's picture (null: use the camera snapshot's matrix for both eyes); CT_VR_WIPE_PEREYE=0 ignores ef.
@@ -1743,6 +2841,719 @@ void cursor_pixels(bool flat, bool* ok, long* px, long* py) {
         py[e] = std::lround(v * H);
     }
 }
+
+
+// s13h: the segment S..X (g.local) seen from an eye (position E, rotation m, picture tangents) -> out = picture coords 0..1 of both ends,
+// the end behind the eye clipped to the near plane. False: all behind / not finite.
+bool beam_project(const double* E, const double* m, double tl, double tr, double tu, double td, const double* S, const double* X, double* out) {
+    double a[3], b[3];
+    const double ws[3] = {S[0] - E[0], S[1] - E[1], S[2] - E[2]};
+    const double wx[3] = {X[0] - E[0], X[1] - E[1], X[2] - E[2]};
+    for (int i = 0; i < 3; ++i) {
+        a[i] = m[i] * ws[0] + m[3 + i] * ws[1] + m[6 + i] * ws[2];
+        b[i] = m[i] * wx[0] + m[3 + i] * wx[1] + m[6 + i] * wx[2];
+    }
+    const double zn = -0.05;
+    if (a[2] > zn && b[2] > zn) return false;
+    if (a[2] > zn) {
+        const double t = (zn - a[2]) / (b[2] - a[2]);
+        for (int i = 0; i < 3; ++i) a[i] += t * (b[i] - a[i]);
+    } else if (b[2] > zn) {
+        const double t = (zn - b[2]) / (a[2] - b[2]);
+        for (int i = 0; i < 3; ++i) b[i] += t * (a[i] - b[i]);
+    }
+    out[0] = (a[0] / -a[2] - tl) / (tr - tl);
+    out[1] = (tu - a[1] / -a[2]) / (tu - td);
+    out[2] = (b[0] / -b[2] - tl) / (tr - tl);
+    out[3] = (tu - b[1] / -b[2]) / (tu - td);
+    for (int i = 0; i < 4; ++i) if (!std::isfinite(out[i])) return false;
+    return true;
+}
+
+// s13g, render thread: where the laser dot goes in each eye image: X (g.local) seen from each eye of the recorded picture (so it sits at X's depth).
+// A flat picture: view 0's u,v, the same pixel in both eyes.
+void laser_pixels(bool flat, bool* ok, long* px, long* py, bool* bok, double (*bp)[4]) {   // s13h: bok/bp: the beam's two ends in pixels per eye
+    ok[0] = ok[1] = false;
+    bok[0] = bok[1] = false;
+    double X[3], S[3], buv[4];
+    bool vis, beam;
+    {
+        std::lock_guard<std::mutex> lock(g.poseMutex);
+        vis = g_laserOut.vis;
+        for (int k = 0; k < 3; ++k) X[k] = g_laserOut.X[k];
+        beam = g_laserOut.beam && g_laserBeam.load();
+        for (int k = 0; k < 3; ++k) S[k] = g_laserOut.S[k];
+        for (int k = 0; k < 4; ++k) buv[k] = g_laserOut.buv[k];
+    }
+    if (!vis) return;
+    const double W = double(g.width), H = double(g.height);
+    const ViewSet& rec = g.recorded;
+    if (!flat && rec.valid) {
+        long qx[2] = {0, 0}, qy[2] = {0, 0};
+        bool both = true;
+        double bq[2][4] = {};
+        bool bokq[2] = {false, false};
+        for (int e = 0; e < 2 && both; ++e) {
+            const double tl = std::tan(rec.eye[e].fov.angleLeft), tr = std::tan(rec.eye[e].fov.angleRight);
+            const double tu = std::tan(rec.eye[e].fov.angleUp), td = std::tan(rec.eye[e].fov.angleDown);
+            if (!(tr - tl > 0.1 && tu - td > 0.1)) { both = false; break; }
+            double m[9];
+            rotation(rec.eye[e].pose.orientation, m);
+            const double w[3] = {X[0] - rec.eye[e].pose.position.x, X[1] - rec.eye[e].pose.position.y, X[2] - rec.eye[e].pose.position.z};
+            double ve[3];
+            for (int i = 0; i < 3; ++i) ve[i] = m[i] * w[0] + m[3 + i] * w[1] + m[6 + i] * w[2];
+            if (!(ve[2] < -0.05)) { both = false; break; }
+            qx[e] = std::lround((ve[0] / -ve[2] - tl) / (tr - tl) * W);
+            qy[e] = std::lround((tu - ve[1] / -ve[2]) / (tu - td) * H);
+            const double E[3] = {rec.eye[e].pose.position.x, rec.eye[e].pose.position.y, rec.eye[e].pose.position.z};
+            bokq[e] = beam && beam_project(E, m, tl, tr, tu, td, S, X, bq[e]);
+        }
+        if (both) {
+            for (int e = 0; e < 2; ++e) {
+                ok[e] = true; px[e] = qx[e]; py[e] = qy[e];
+                bok[e] = bokq[e];
+                for (int k = 0; k < 4; ++k) bp[e][k] = bq[e][k] * ((k & 1) ? H : W);
+            }
+            return;
+        }
+    }
+    for (int e = 0; e < 2; ++e) {
+        ok[e] = true;
+        px[e] = std::lround(double(g_lasU.load()) * W);
+        py[e] = std::lround(double(g_lasV.load()) * H);
+        bok[e] = beam;
+        for (int k = 0; k < 4; ++k) bp[e][k] = buv[k] * ((k & 1) ? H : W);
+    }
+}
+}  // namespace
+
+// ---- s13i/s13j, render thread: the controller models drawn into each eye image (after the game picture, before the dot/beam copies) ----
+// s13j: per node (own transform, animated from the runtime's node states), per primitive (material: base colour factor x base colour texture)
+namespace {
+const char* kHandVs = R"glsl(#version 450
+layout(location=0) in vec3 pos;
+layout(location=1) in vec3 nrm;
+layout(location=2) in vec2 uv;
+layout(push_constant) uniform P { mat4 mvp; vec4 r0; vec4 r1; vec4 r2; vec4 col; } p;   // r0.w: sRGB target, r1.w: textured
+layout(location=0) out float lit;
+layout(location=1) out vec2 tc;
+void main() {
+ vec3 n = normalize(vec3(dot(p.r0.xyz, nrm), dot(p.r1.xyz, nrm), dot(p.r2.xyz, nrm)));
+ float d = max(dot(n, normalize(vec3(0.35, 0.85, 0.40))), 0.0);
+ lit = p.r1.w > 0.5 ? 0.50 + 0.60 * d : 0.38 + 0.62 * d;
+ tc = uv;
+ gl_Position = p.mvp * vec4(pos, 1.0);
+}
+)glsl";
+const char* kHandFs = R"glsl(#version 450
+layout(set=0, binding=0) uniform sampler2D tex;
+layout(push_constant) uniform P { mat4 mvp; vec4 r0; vec4 r1; vec4 r2; vec4 col; } p;
+layout(location=0) in float lit;
+layout(location=1) in vec2 tc;
+layout(location=0) out vec4 o;
+void main() {
+ vec3 a = p.col.rgb;
+ if (p.r1.w > 0.5) a *= texture(tex, tc).rgb;   // sRGB texture: sampled as linear
+ vec3 c = a * lit;
+ if (p.r0.w < 0.5) c = pow(c, vec3(1.0 / 2.2));   // a target that is not sRGB: encode ourselves
+ o = vec4(c, 1.0);
+}
+)glsl";
+struct HandPush { float mvp[16]; float r[12]; float col[4]; };
+static_assert(sizeof(HandPush) == 128, "push constants");
+struct HandTexGpu {
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    gfxvk::Buffer staging;
+    std::vector<VkBufferImageCopy> copies;
+    uint32_t w = 0, h = 0, levels = 0;
+    bool pending = false;
+};
+struct HandGpu {
+    gfxvk::Buffer vb, ib;
+    bool ok = false;
+    ctglb::Scene sc;               // nodes, prims, materials (vertex / index / pixel data are on the GPU or in staging by now)
+    std::vector<HandTexGpu> tex;   // per image of the GLB
+    std::vector<int> nodeAnim;     // node -> runtime animation state index, -1
+};
+HandGpu g_hg[2];
+VkDescriptorSetLayout g_hSetLayout = VK_NULL_HANDLE;
+VkDescriptorPool g_hPool = VK_NULL_HANDLE;
+VkSampler g_hSampler = VK_NULL_HANDLE;
+HandTexGpu g_hWhite;               // 1x1 white: bound for draws without a texture
+constexpr uint32_t kHandMaxSets = 128;
+uint32_t g_hSetsUsed = 0;
+uint64_t g_hTexBytes = 0;          // texture memory in use (all mips)
+constexpr float kHandGrey = 0.4558f;   // 0.70 (sRGB) in linear: the s13i grey
+VkPipeline g_hPipe = VK_NULL_HANDLE;
+VkPipelineLayout g_hLayout = VK_NULL_HANDLE;
+VkFormat g_hPipeFmt = VK_FORMAT_UNDEFINED;
+bool g_hBroken = false;
+constexpr VkFormat kHandDepthFmt = VK_FORMAT_D32_SFLOAT;
+struct EyeDepth { VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; uint32_t w = 0, h = 0; };
+EyeDepth g_hDepth[2];
+std::vector<std::pair<VkImage, VkImageView>> g_hViews[2];   // views of the eye swapchain images, made on first use
+
+VkShaderModule hand_module(const char* src, bool vertex) {
+    std::string error;
+    auto words = gfxvk::vk::compile_glsl(src, vertex, &error);
+    if (words.empty() || !error.empty()) throw std::runtime_error("hand shader: " + error);
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = words.size() * 4;
+    ci.pCode = words.data();
+    VkShaderModule m = VK_NULL_HANDLE;
+    gfxvk::vk_check(gfxvk::vkCreateShaderModule(gfxvk::R.device, &ci, nullptr, &m), "hand shader module");
+    return m;
+}
+void hand_make_pipeline(VkFormat fmt) {
+    using namespace gfxvk;
+    if (!g_hLayout) {
+        VkPushConstantRange pc{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(HandPush)};
+        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        li.setLayoutCount = 1;
+        li.pSetLayouts = &g_hSetLayout;
+        li.pushConstantRangeCount = 1;
+        li.pPushConstantRanges = &pc;
+        vk_check(vkCreatePipelineLayout(R.device, &li, nullptr, &g_hLayout), "hand pipeline layout");
+    }
+    VkShaderModule vs = hand_module(kHandVs, true), fs = VK_NULL_HANDLE;
+    try {
+        fs = hand_module(kHandFs, false);
+        VkPipelineShaderStageCreateInfo st[2]{};
+        for (int i = 0; i < 2; ++i) {
+            st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+            st[i].module = i ? fs : vs;
+            st[i].pName = "main";
+        }
+        VkVertexInputBindingDescription bd{0, sizeof(ctglb::Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription ad[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, uint32_t(offsetof(ctglb::Vertex, p))},
+                                                   {1, 0, VK_FORMAT_R32G32B32_SFLOAT, uint32_t(offsetof(ctglb::Vertex, n))},
+                                                   {2, 0, VK_FORMAT_R32G32_SFLOAT, uint32_t(offsetof(ctglb::Vertex, uv))}};
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &bd;
+        vi.vertexAttributeDescriptionCount = 3;
+        vi.pVertexAttributeDescriptions = ad;
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.lineWidth = 1;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineDepthStencilStateCreateInfo dsi{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        dsi.depthTestEnable = VK_TRUE;
+        dsi.depthWriteEnable = VK_TRUE;
+        dsi.depthCompareOp = VK_COMPARE_OP_LESS;
+        VkPipelineColorBlendAttachmentState blend{};
+        blend.colorWriteMask = 15;
+        VkPipelineColorBlendStateCreateInfo bs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        bs.attachmentCount = 1;
+        bs.pAttachments = &blend;
+        VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dyn.dynamicStateCount = 2;
+        dyn.pDynamicStates = states;
+        VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &fmt;
+        rendering.depthAttachmentFormat = kHandDepthFmt;
+        VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        pipeline_targets(ci, rendering);
+        ci.stageCount = 2;
+        ci.pStages = st;
+        ci.pVertexInputState = &vi;
+        ci.pInputAssemblyState = &ia;
+        ci.pViewportState = &vp;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pDepthStencilState = &dsi;
+        ci.pColorBlendState = &bs;
+        ci.pDynamicState = &dyn;
+        ci.layout = g_hLayout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        vk_check(vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, &ci, nullptr, &pipe), "hand pipeline");
+        g_hPipe = pipe;   // an older pipeline (another eye format, never seen so far) is simply left
+        g_hPipeFmt = fmt;
+    } catch (...) {
+        vkDestroyShaderModule(R.device, vs, nullptr);
+        if (fs) vkDestroyShaderModule(R.device, fs, nullptr);
+        throw;
+    }
+    vkDestroyShaderModule(R.device, vs, nullptr);
+    vkDestroyShaderModule(R.device, fs, nullptr);
+}
+void hands_free_eye_depth(int eye) {
+    EyeDepth& d = g_hDepth[eye];
+    if (d.img) gfxvk::defer_surface_image(d.img, d.mem, d.view ? std::vector<VkImageView>{d.view} : std::vector<VkImageView>{});
+    d = EyeDepth();
+}
+bool hand_ensure_depth(int eye) {
+    using namespace gfxvk;
+    EyeDepth& d = g_hDepth[eye];
+    if (d.img && d.w == g.width && d.h == g.height) return true;
+    hands_free_eye_depth(eye);
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = kHandDepthFmt;
+    ci.extent = {g.width, g.height, 1};
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    vk_check(vkCreateImage(R.device, &ci, nullptr, &d.img), "hand depth image");
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(R.device, d.img, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vk_check(vkAllocateMemory(R.device, &ai, nullptr, &d.mem), "hand depth memory");
+    vk_check(vkBindImageMemory(R.device, d.img, d.mem, 0), "hand depth bind");
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = d.img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = kHandDepthFmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    vk_check(vkCreateImageView(R.device, &vi, nullptr, &d.view), "hand depth view");
+    d.w = g.width;
+    d.h = g.height;
+    vr_logf("[ct hands] depth image for eye %d: %ux%u", eye, d.w, d.h);
+    return true;
+}
+// the eye swapchains were destroyed (picture size changed): their image views go with them; the depth images follow the size by themselves
+void hands_reset_eye_views() {
+    for (int eye = 0; eye < 2; ++eye) {
+        for (auto& pv : g_hViews[eye]) gfxvk::defer_surface_image(VK_NULL_HANDLE, VK_NULL_HANDLE, std::vector<VkImageView>{pv.second});
+        g_hViews[eye].clear();
+    }
+}
+VkImageView hand_eye_view(int eye, uint32_t idx) {
+    const VkImage im = g.images[eye][idx].image;
+    for (auto& pv : g_hViews[eye]) if (pv.first == im) return pv.second;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = im;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = g.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView v = VK_NULL_HANDLE;
+    if (gfxvk::vkCreateImageView(gfxvk::R.device, &vi, nullptr, &v) != VK_SUCCESS) return VK_NULL_HANDLE;
+    g_hViews[eye].emplace_back(im, v);
+    return v;
+}
+// s13j: sampler, descriptor set layout + pool, the white texture (once)
+void hand_common_init() {
+    using namespace gfxvk;
+    if (g_hSetLayout) return;
+    VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = 1;
+    li.pBindings = &b;
+    vk_check(vkCreateDescriptorSetLayout(R.device, &li, nullptr, &g_hSetLayout), "hand set layout");
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kHandMaxSets};
+    VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pi.maxSets = kHandMaxSets;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &ps;
+    vk_check(vkCreateDescriptorPool(R.device, &pi, nullptr, &g_hPool), "hand descriptor pool");
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    si.maxLod = 16.0f;
+    si.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+    vk_check(vkCreateSampler(R.device, &si, nullptr, &g_hSampler), "hand sampler");
+}
+// image + view + staging (filled) + descriptor set for one decoded texture; the copy is recorded by hand_tex_record
+void hand_tex_create(HandTexGpu& t, const ctglb::Tex& src) {
+    using namespace gfxvk;
+    if (g_hSetsUsed >= kHandMaxSets) throw std::runtime_error("hand descriptor pool is full");
+    t.w = src.w;
+    t.h = src.h;
+    t.levels = src.levels;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R8G8B8A8_SRGB;
+    ci.extent = {src.w, src.h, 1};
+    ci.mipLevels = src.levels;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    vk_check(vkCreateImage(R.device, &ci, nullptr, &t.img), "hand texture image");
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(R.device, t.img, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    vk_check(vkAllocateMemory(R.device, &ai, nullptr, &t.mem), "hand texture memory");
+    vk_check(vkBindImageMemory(R.device, t.img, t.mem, 0), "hand texture bind");
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = t.img;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ci.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, src.levels, 0, 1};
+    vk_check(vkCreateImageView(R.device, &vi, nullptr, &t.view), "hand texture view");
+    t.staging = create_buffer(src.px.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (!t.staging.mapped) throw std::runtime_error("hand texture staging buffer is not mapped");
+    std::memcpy(t.staging.mapped, src.px.data(), src.px.size());
+    t.copies.clear();
+    for (uint32_t lv = 0; lv < src.levels; ++lv) {
+        VkBufferImageCopy c{};
+        c.bufferOffset = src.off[lv];
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 0, 1};
+        c.imageExtent = {std::max(1u, src.w >> lv), std::max(1u, src.h >> lv), 1};
+        t.copies.push_back(c);
+    }
+    VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    da.descriptorPool = g_hPool;
+    da.descriptorSetCount = 1;
+    da.pSetLayouts = &g_hSetLayout;
+    vk_check(vkAllocateDescriptorSets(R.device, &da, &t.set), "hand descriptor set");
+    ++g_hSetsUsed;
+    VkDescriptorImageInfo ii{g_hSampler, t.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    w.dstSet = t.set;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(R.device, 1, &w, 0, nullptr);
+    t.pending = true;
+    g_hTexBytes += src.px.size();
+}
+void hand_tex_release(HandTexGpu& t) {
+    if (t.staging.buffer) gfxvk::defer_buffer(t.staging);
+    if (t.img) {
+        gfxvk::defer_surface_image(t.img, t.mem, t.view ? std::vector<VkImageView>{t.view} : std::vector<VkImageView>{});
+        uint64_t bytes = 0;
+        for (const auto& c : t.copies) bytes += uint64_t(c.imageExtent.width) * c.imageExtent.height * 4;
+        g_hTexBytes -= std::min(g_hTexBytes, bytes);
+    }
+    t = HandTexGpu();
+}
+void hand_release(int h) {
+    HandGpu& G = g_hg[h];
+    if (G.vb.buffer) gfxvk::defer_buffer(G.vb);
+    if (G.ib.buffer) gfxvk::defer_buffer(G.ib);
+    for (auto& t : G.tex) hand_tex_release(t);
+    G = HandGpu();
+}
+// recorded outside any render pass, before the first draw that can use them (once per texture)
+void hand_tex_record(VkCommandBuffer cmd, HandTexGpu& t) {
+    using namespace gfxvk;
+    if (!t.pending) return;
+    t.pending = false;
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = t.img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.levels, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    record::vkCmdCopyBufferToImage(cmd, t.staging.buffer, t.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(t.copies.size()), t.copies.data());
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    gfxvk::defer_buffer(t.staging);   // freed once the GPU is done with this frame
+    t.staging = gfxvk::Buffer();
+}
+// render thread, once per picture: new meshes from the frame thread go to the GPU (once per model), the pipeline exists. False: nothing to draw.
+bool hands_gpu_prepare() {
+    using namespace gfxvk;
+    if (!g_handsOn || g_hBroken) return false;
+    try {
+        hand_common_init();
+        if (!g_hWhite.img) {
+            ctglb::Tex w;
+            w.w = w.h = 1;
+            w.levels = 1;
+            w.px = {255, 255, 255, 255};
+            w.off = {0};
+            hand_tex_create(g_hWhite, w);
+            g_hTexBytes -= 4;   // not counted
+        }
+        if (g_handMeshChanged.exchange(false)) {
+            for (int h = 0; h < 2; ++h) {
+                ctglb::Scene sc;
+                bool fresh = false, clr = false;
+                {
+                    std::lock_guard<std::mutex> l(g_handMeshMu);
+                    fresh = g_handMesh[h].fresh;
+                    clr = g_handMesh[h].clear;
+                    if (fresh) { sc = std::move(g_handMesh[h].sc); g_handMesh[h].sc = ctglb::Scene(); g_handMesh[h].fresh = false; }
+                    g_handMesh[h].clear = false;
+                }
+                if ((fresh || clr) && (g_hg[h].ok || g_hg[h].vb.buffer)) hand_release(h);
+                if (fresh && !sc.verts.empty() && !sc.idx.empty()) {
+                    HandGpu& G = g_hg[h];
+                    const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                    G.vb = create_buffer(sc.verts.size() * sizeof(ctglb::Vertex), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host);
+                    G.ib = create_buffer(sc.idx.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, host);
+                    if (!G.vb.mapped || !G.ib.mapped) throw std::runtime_error("hand buffers are not mapped");
+                    std::memcpy(G.vb.mapped, sc.verts.data(), sc.verts.size() * sizeof(ctglb::Vertex));
+                    std::memcpy(G.ib.mapped, sc.idx.data(), sc.idx.size() * sizeof(uint32_t));
+                    const size_t nv = sc.verts.size(), ni = sc.idx.size();
+                    std::vector<ctglb::Vertex>().swap(sc.verts);
+                    std::vector<uint32_t>().swap(sc.idx);
+                    G.nodeAnim.assign(sc.nodes.size(), -1);
+                    for (size_t k = 0; k < sc.animNode.size(); ++k)
+                        if (sc.animNode[k] >= 0 && size_t(sc.animNode[k]) < G.nodeAnim.size()) G.nodeAnim[size_t(sc.animNode[k])] = int(k);
+                    unsigned ntex = 0;
+                    G.tex.assign(sc.tex.size(), HandTexGpu());
+                    if (g_handsTex)
+                        for (size_t i = 0; i < sc.tex.size(); ++i)
+                            if (sc.tex[i].w && sc.tex[i].levels) { hand_tex_create(G.tex[i], sc.tex[i]); ++ntex; }
+                    std::vector<ctglb::Tex>().swap(sc.tex);
+                    G.sc = std::move(sc);
+                    G.ok = true;
+                    vr_logf("[ct hands] %s mesh uploaded: %zu vertices, %zu indices, %zu node(s), %zu primitive(s), %u texture(s) (texture memory total now %.2f MB)", h ? "right" : "left",
+                            nv, ni, G.sc.nodes.size(), G.sc.prims.size(), ntex, double(g_hTexBytes) / 1048576.0);
+                }
+            }
+        }
+        if (!g_hg[0].ok && !g_hg[1].ok) return false;
+        if (!g_hPipe || g_hPipeFmt != g.format) hand_make_pipeline(g.format);
+        return g_hPipe != VK_NULL_HANDLE;
+    } catch (const std::exception& e) {
+        g_hBroken = true;
+        vr_logf("[ct hands] error preparing the models (hands stopped): %s", e.what());
+    } catch (...) {
+        g_hBroken = true;
+        vr_logf("[ct hands] unknown error preparing the models (hands stopped)");
+    }
+    return false;
+}
+void hand_quat(const XrQuaternionf& q, double R[3][3]) {   // rotation matrix of a unit quaternion (child -> parent), R[row][col]
+    double x = q.x, y = q.y, z = q.z, w = q.w;
+    const double l = std::sqrt(x * x + y * y + z * z + w * w);
+    if (l > 1e-12) { x /= l; y /= l; z /= l; w /= l; } else { x = y = z = 0; w = 1; }
+    R[0][0] = 1 - 2 * (y * y + z * z); R[0][1] = 2 * (x * y - z * w);     R[0][2] = 2 * (x * z + y * w);
+    R[1][0] = 2 * (x * y + z * w);     R[1][1] = 1 - 2 * (x * x + z * z); R[1][2] = 2 * (y * z - x * w);
+    R[2][0] = 2 * (x * z - y * w);     R[2][1] = 2 * (y * z + x * w);     R[2][2] = 1 - 2 * (x * x + y * y);
+}
+// model -> clip for one eye: the hand pose (model -> g.local) then the eye's pose (g.local -> view) then the eye's asymmetric frustum
+// (the same one the picture was drawn with: tangents of rec.eye[e].fov), near 0.05 m, far 20 m, Vulkan clip (y down, z 0..1)
+bool hand_push(const XrPosef& hand, const EyeView& ev, bool srgbTarget, HandPush* out) {
+    const double tl = std::tan(ev.fov.angleLeft), tr = std::tan(ev.fov.angleRight), tu = std::tan(ev.fov.angleUp), td = std::tan(ev.fov.angleDown);
+    if (!(tr - tl > 0.1 && tu - td > 0.1)) return false;
+    double Rm[3][3], Re[3][3];
+    hand_quat(hand.orientation, Rm);
+    hand_quat(ev.pose.orientation, Re);
+    const double d[3] = {double(hand.position.x) - ev.pose.position.x, double(hand.position.y) - ev.pose.position.y, double(hand.position.z) - ev.pose.position.z};
+    double A[3][3], b[3];
+    for (int i = 0; i < 3; ++i) {
+        b[i] = Re[0][i] * d[0] + Re[1][i] * d[1] + Re[2][i] * d[2];
+        for (int j = 0; j < 3; ++j) A[i][j] = Re[0][i] * Rm[0][j] + Re[1][i] * Rm[1][j] + Re[2][i] * Rm[2][j];
+    }
+    const double zn = 0.05, zf = 20.0;
+    const double sx = 2.0 / (tr - tl), ox = (tr + tl) / (tr - tl);
+    const double sy = -2.0 / (tu - td), oy = -(tu + td) / (tu - td);
+    const double az = -zf / (zf - zn), bz = -zf * zn / (zf - zn);
+    double row[4][4];   // clip = row . (pos, 1)
+    for (int j = 0; j < 3; ++j) {
+        row[0][j] = sx * A[0][j] + ox * A[2][j];
+        row[1][j] = sy * A[1][j] + oy * A[2][j];
+        row[2][j] = az * A[2][j];
+        row[3][j] = -A[2][j];
+    }
+    row[0][3] = sx * b[0] + ox * b[2];
+    row[1][3] = sy * b[1] + oy * b[2];
+    row[2][3] = az * b[2] + bz;
+    row[3][3] = -b[2];
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r) {
+            out->mvp[c * 4 + r] = float(row[r][c]);
+            if (!std::isfinite(out->mvp[c * 4 + r])) return false;
+        }
+    for (int r = 0; r < 3; ++r) {
+        out->r[r * 4 + 0] = float(Rm[r][0]);
+        out->r[r * 4 + 1] = float(Rm[r][1]);
+        out->r[r * 4 + 2] = float(Rm[r][2]);
+        out->r[r * 4 + 3] = 0.0f;
+    }
+    out->r[3] = srgbTarget ? 1.0f : 0.0f;   // the shader reads r0.w: sRGB target, r1.w: textured (set per primitive)
+    out->r[7] = out->r[11] = 0.0f;
+    out->col[0] = out->col[1] = out->col[2] = 1.0f;
+    out->col[3] = 0.0f;
+    return true;
+}
+// model matrix of a node composed on a hand's push: mvp * W, rotation Rm * (W's 3x3 with unit columns)
+void hand_compose(const HandPush& base, const float* W, HandPush* out) {
+    *out = base;
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r) {
+            float s = 0;
+            for (int k = 0; k < 4; ++k) s += base.mvp[k * 4 + r] * W[c * 4 + k];
+            out->mvp[c * 4 + r] = s;
+        }
+    float wn[3][3];   // wn[k][c]
+    for (int c = 0; c < 3; ++c) {
+        const float l = std::sqrt(W[c * 4] * W[c * 4] + W[c * 4 + 1] * W[c * 4 + 1] + W[c * 4 + 2] * W[c * 4 + 2]);
+        const float il = l > 1e-9f ? 1.0f / l : 1.0f;
+        for (int k = 0; k < 3; ++k) wn[k][c] = W[c * 4 + k] * il;
+    }
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) {
+            float s = 0;
+            for (int k = 0; k < 3; ++k) s += base.r[r * 4 + k] * wn[k][c];
+            out->r[r * 4 + c] = s;
+        }
+}
+void hand_mul4(const float* a, const float* b, float* r) {   // r = a * b, column-major
+    for (int c = 0; c < 4; ++c)
+        for (int rr = 0; rr < 4; ++rr) {
+            float s = 0;
+            for (int k = 0; k < 4; ++k) s += a[k * 4 + rr] * b[c * 4 + k];
+            r[c * 4 + rr] = s;
+        }
+}
+void hands_draw_eye(VkCommandBuffer cmd, int eye, uint32_t idx, const HandPoseS* hp, const EyeView& ev) {
+    using namespace gfxvk;
+    HandPush push[2];
+    bool draw[2] = {false, false};
+    for (int h = 0; h < 2; ++h) draw[h] = hp[h].valid && g_hg[h].ok && hand_push(hp[h].pose, ev, srgb(g.format), &push[h]);
+    if (!draw[0] && !draw[1]) return;
+    if (!hand_ensure_depth(eye)) return;
+    const VkImageView cv = hand_eye_view(eye, idx);
+    if (!cv) return;
+    hand_tex_record(cmd, g_hWhite);   // s13j: texture uploads (once each), before the pass
+    for (int h = 0; h < 2; ++h)
+        if (draw[h]) for (auto& t : g_hg[h].tex) hand_tex_record(cmd, t);
+    const VkImage img = g.images[eye][idx].image;
+    VkImageMemoryBarrier bar[2]{{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}, {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER}};
+    bar[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;   // after the blit (and the wipe fill)
+    bar[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    bar[0].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    bar[0].srcQueueFamilyIndex = bar[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar[0].image = img;
+    bar[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    bar[1].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;   // cleared below
+    bar[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    bar[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    bar[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    bar[1].srcQueueFamilyIndex = bar[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar[1].image = g_hDepth[eye].img;
+    bar[1].subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                 0, 0, nullptr, 0, nullptr, 2, bar);
+    VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    ca.imageView = cv;
+    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    da.imageView = g_hDepth[eye].view;
+    da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    da.clearValue.depthStencil = {1.0f, 0};
+    const VkExtent2D extent{g.width, g.height};
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea.extent = extent;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    ri.pDepthAttachment = &da;
+    const VkFormat fmt = g.format;
+    begin_pass(cmd, ri, [&] {
+        PassBegin pb = color_pass(fmt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        pb.formats.depth = kHandDepthFmt;
+        pb.layouts[8] = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        return pb;
+    });
+    R.rendering = true;
+    R.passTracked = false;
+    const VkViewport vp{0.0f, 0.0f, float(g.width), float(g.height), 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, extent};
+    record::vkCmdSetViewport(cmd, 0, 1, &vp);
+    record::vkCmdSetScissor(cmd, 0, 1, &sc);
+    record::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_hPipe);
+    static float W[ctglb::kMaxNodes][16];    // node -> model space (rest pose or animated), this hand, this eye
+    static bool vis[ctglb::kMaxNodes];
+    static bool haveNp[ctglb::kMaxNodes];
+    static HandPush np[ctglb::kMaxNodes];
+    for (int h = 0; h < 2; ++h) {
+        if (!draw[h]) continue;
+        const HandGpu& G = g_hg[h];
+        const auto& nodes = G.sc.nodes;
+        for (int n : G.sc.order) {   // parents first
+            const ctglb::NodeRest& nr = nodes[size_t(n)];
+            float local[16];
+            std::memcpy(local, nr.local, sizeof local);
+            bool visible = true;
+            const int a = size_t(n) < G.nodeAnim.size() ? G.nodeAnim[size_t(n)] : -1;
+            if (a >= 0 && uint32_t(a) < hp[h].nAnim) {
+                const XrRenderModelNodeStateEXT& st = hp[h].st[a];
+                double R[3][3];
+                hand_quat(st.nodePose.orientation, R);
+                for (int c = 0; c < 3; ++c)
+                    for (int r = 0; r < 3; ++r) local[c * 4 + r] = float(R[r][c]) * nr.scale[c];
+                local[3] = local[7] = local[11] = 0.0f;
+                local[12] = st.nodePose.position.x;
+                local[13] = st.nodePose.position.y;
+                local[14] = st.nodePose.position.z;
+                local[15] = 1.0f;
+                visible = st.isVisible != 0;
+            }
+            if (nr.parent >= 0) { hand_mul4(W[nr.parent], local, W[n]); visible = visible && vis[nr.parent]; }
+            else std::memcpy(W[n], local, sizeof local);
+            vis[n] = visible;
+            haveNp[n] = false;
+        }
+        const VkDeviceSize off = 0;
+        record::vkCmdBindVertexBuffers(cmd, 0, 1, &G.vb.buffer, &off);
+        record::vkCmdBindIndexBuffer(cmd, G.ib.buffer, 0, VK_INDEX_TYPE_UINT32);
+        VkDescriptorSet bound = VK_NULL_HANDLE;
+        for (const ctglb::Prim& pr : G.sc.prims) {
+            if (pr.node < 0 || size_t(pr.node) >= nodes.size() || !vis[pr.node]) continue;
+            if (!haveNp[pr.node]) { hand_compose(push[h], W[pr.node], &np[pr.node]); haveNp[pr.node] = true; }
+            HandPush pc = np[pr.node];
+            VkDescriptorSet set = g_hWhite.set;
+            pc.col[0] = pc.col[1] = pc.col[2] = kHandGrey;
+            pc.r[7] = 0.0f;
+            if (g_handsTex && pr.material >= 0 && size_t(pr.material) < G.sc.mats.size()) {
+                const ctglb::Material& mt = G.sc.mats[size_t(pr.material)];
+                pc.col[0] = mt.base[0]; pc.col[1] = mt.base[1]; pc.col[2] = mt.base[2];
+                if (mt.image >= 0 && size_t(mt.image) < G.tex.size() && G.tex[size_t(mt.image)].set) { set = G.tex[size_t(mt.image)].set; pc.r[7] = 1.0f; }
+            }
+            if (set != bound) { record::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_hLayout, 0, 1, &set, 0, nullptr); bound = set; }
+            record::vkCmdPushConstants(cmd, g_hLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(HandPush), &pc);
+            record::vkCmdDrawIndexed(cmd, pr.indexCount, 1, pr.firstIndex, 0, 0);
+        }
+        if (eye == 0) ++g_handsDrawn[h];
+    }
+    end_pass(cmd);
+    R.rendering = false;
+    R.passTracked = false;
+    VkImageMemoryBarrier back{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    back.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;   // as the cursor / beam copies and the final barrier expect it
+    back.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    back.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    back.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    back.srcQueueFamilyIndex = back.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    back.image = img;
+    back.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &back);
+    static bool told = false;
+    if (!told) {
+        told = true;
+        vr_logf("[ct hands] first frame drawn: eye %d, %ux%u, hands left %d right %d, eye format %d (%s)", eye, g.width, g.height, int(draw[0]), int(draw[1]),
+                int(g.format), srgb(g.format) ? "sRGB" : "not sRGB");
+    }
+}
 }  // namespace
 
 // backend.cpp present(), TV screen, after its composition is recorded (render thread): blit each eye's
@@ -1770,7 +3581,11 @@ void ct_xr_record() {
                        changing ? "xr mutex wait: render thread, recording the eye images (swapchain change, both locks)" : "xr mutex wait: render thread, recording the eye images",
                        changing ? "xr mutex held: render thread, acquiring and waiting for the eye images (swapchain change, both locks)" : "xr mutex held: render thread, acquiring and waiting for the eye images");
         { std::lock_guard<std::mutex> l8(xrt::m); xrt::recordLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
+        bool ctRebuilt = false;  // s13e
         if (g.swapchain[0] && (extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight)) {
+            ctRebuilt = true;
+            vr_logf("[ct menu] picture size changed %ux%u -> %ux%u: destroying the eye swapchains", unsigned(g.pictureWidth), unsigned(g.pictureHeight),
+                    unsigned(extent[0].width), unsigned(extent[0].height));
             // the game picture changed size (resolution setting, or the eye-shaped targets coming on):
             // new eye images. Nothing is acquired here, and the frame loop reads them under this lock.
             for (auto& sc : g.swapchain) {
@@ -1780,8 +3595,10 @@ void ct_xr_record() {
             g.acquired[0] = g.acquired[1] = g.ready[0] = g.ready[1] = false;  // s11b: nothing stays acquired on destroyed chains
             g.hasPicture = false;
             g.format = VK_FORMAT_UNDEFINED;
+            hands_reset_eye_views();  // s13i
         }
-        if (!make_swapchains(source[0]->fmt.pixel, R.tv.scanSrgb, extent[0])) return;
+        if (!make_swapchains(source[0]->fmt.pixel, R.tv.scanSrgb, extent[0])) { if (ctRebuilt) vr_logf("[ct menu] eye swapchains rebuild FAILED"); return; }
+        if (ctRebuilt) vr_logf("[ct menu] eye swapchains rebuilt at %ux%u", unsigned(extent[0].width), unsigned(extent[0].height));  // s13e
         for (int eye = 0; eye < 2; ++eye) {
             if (swapSkip && g.acquired[eye]) {
                 index[eye] = g.keptIndex[eye];  // s11b: the image kept from a frame whose wait timed out
@@ -1884,27 +3701,42 @@ void ct_xr_record() {
     }
     // s11o: the touch cursor, drawn into the eye images after the blit (staging buffer: a block of black and a block of yellow pixels)
     bool curOk[2]{false, false};
+    bool bmOk[2]{false, false};   // s13h: the laser beam
+    double bmP[2][4]{};
     long curX[2]{0, 0}, curY[2]{0, 0};
     static gfxvk::Buffer cursorBuf;
     static VkFormat cursorBufFormat = VK_FORMAT_UNDEFINED;
     constexpr VkDeviceSize kCursorBlock = 128 * 128 * 4;
-    if (g_touchCursor && g_curOn.load()) {
-        cursor_pixels(flatPicture, curOk, curX, curY);
+    const bool lasDot = g_laserOn && g_lasVis.load();  // s13g: the laser dot (cyan) takes the cursor's place
+    if (lasDot || (g_touchCursor && g_curOn.load())) {
+        if (lasDot) laser_pixels(flatPicture, curOk, curX, curY, bmOk, bmP);
+        else cursor_pixels(flatPicture, curOk, curX, curY);
         if (!cursorBuf.buffer)
-            cursorBuf = gfxvk::create_buffer(2 * kCursorBlock, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            cursorBuf = gfxvk::create_buffer(4 * kCursorBlock, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (cursorBuf.mapped && cursorBufFormat != g.format) {
             cursorBufFormat = g.format;
             const bool bgra = g.format == VK_FORMAT_B8G8R8A8_SRGB || g.format == VK_FORMAT_B8G8R8A8_UNORM;
             const uint8_t yellow[4] = {uint8_t(bgra ? 0 : 255), 225, uint8_t(bgra ? 255 : 0), 255};
             const uint8_t black[4] = {0, 0, 0, 255};
+            const uint8_t cyan[4] = {uint8_t(bgra ? 255 : 0), 255, uint8_t(bgra ? 0 : 255), 255};  // s13g
+            const uint8_t dim[4] = {uint8_t(bgra ? 170 : 0), 170, uint8_t(bgra ? 0 : 170), 255};  // s13h: the beam
             uint8_t* mem = static_cast<uint8_t*>(cursorBuf.mapped);
             for (VkDeviceSize i = 0; i < kCursorBlock; i += 4) {
                 std::memcpy(mem + i, black, 4);
                 std::memcpy(mem + kCursorBlock + i, yellow, 4);
+                std::memcpy(mem + 2 * kCursorBlock + i, cyan, 4);
+                std::memcpy(mem + 3 * kCursorBlock + i, dim, 4);
             }
         }
         if (!cursorBuf.mapped) curOk[0] = curOk[1] = false;
+    }
+    // s13i: the controller models: not on a flat picture (it would paint them onto the flat screen), not while the VR menu is open
+    HandPoseS handPose[2];
+    bool handsDraw = false;
+    if (g_handsOn && !flatPicture && g.recorded.valid && !overlay::is_open()) {
+        { std::lock_guard<std::mutex> l(g.poseMutex); handPose[0] = g_handPose[0]; handPose[1] = g_handPose[1]; }
+        handsDraw = (handPose[0].valid || handPose[1].valid) && hands_gpu_prepare();
     }
     // s12r: a screen wipe's colour around its hole (staging block of one colour; regions per eye)
     std::vector<VkBufferImageCopy> wipeRegs[2];
@@ -1970,6 +3802,7 @@ void ct_xr_record() {
             record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &w);
             record::vkCmdCopyBufferToImage(cmd, wipeBuf.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(wipeRegs[eye].size()), wipeRegs[eye].data());
         }
+        if (handsDraw) hands_draw_eye(cmd, eye, index[eye], handPose, g.recorded.eye[eye]);  // s13i: under the dot and beam
         if (curOk[eye]) {
             // s11o: black outline first, then the yellow reticle on it (a barrier between each write to the same pixels)
             const int W = int(g.width), Hh = int(g.height);
@@ -1996,11 +3829,36 @@ void ct_xr_record() {
             w.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             w.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             w.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            if (bmOk[eye]) {  // s13h: the beam: up to 48 dashes along the segment, dim cyan, under the dot
+                const double bx0 = bmP[eye][0], by0 = bmP[eye][1], bx1 = bmP[eye][2], by1 = bmP[eye][3];
+                const double len = std::hypot(bx1 - bx0, by1 - by0);
+                if (std::isfinite(len) && len > 12.0 && len < 1.0e6) {
+                    const bool horiz = std::fabs(bx1 - bx0) >= std::fabs(by1 - by0);
+                    const int n = std::min(48, std::max(2, int(len / 10.0)));
+                    const double step = len / n;
+                    const int thick = std::max(2, S / 10);
+                    const int dash = std::min(120, std::max(thick, int(step * 0.6)));
+                    std::vector<VkBufferImageCopy> beam;
+                    for (int i = 0; i < n; ++i) {
+                        const double t = (i + 0.5) / n;
+                        const double qx = bx0 + t * (bx1 - bx0), qy = by0 + t * (by1 - by0);
+                        if (qx < -200.0 || qy < -200.0 || qx > W + 200.0 || qy > Hh + 200.0) continue;
+                        const int mx = int(std::lround(qx)), my = int(std::lround(qy));
+                        if (horiz) rect(beam, 3 * kCursorBlock, mx - dash / 2, my - thick / 2, mx + (dash + 1) / 2, my + (thick + 1) / 2);
+                        else rect(beam, 3 * kCursorBlock, mx - thick / 2, my - dash / 2, mx + (thick + 1) / 2, my + (dash + 1) / 2);
+                    }
+                    if (!beam.empty()) {
+                        record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &w);
+                        record::vkCmdCopyBufferToImage(cmd, cursorBuf.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(beam.size()), beam.data());
+                    }
+                }
+            }
             std::vector<VkBufferImageCopy> dark, bright;
             frame(dark, 0, half + ol, th + 2 * ol);
             rect(dark, 0, cx - 2, cy - 2, cx + 3, cy + 3);
-            frame(bright, kCursorBlock, half, th);
-            rect(bright, kCursorBlock, cx - 1, cy - 1, cx + 2, cy + 2);
+            const VkDeviceSize brightOff = lasDot ? 2 * kCursorBlock : kCursorBlock;  // s13g
+            frame(bright, brightOff, half, th);
+            rect(bright, brightOff, cx - 1, cy - 1, cx + 2, cy + 2);
             record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &w);
             if (!dark.empty())
                 record::vkCmdCopyBufferToImage(cmd, cursorBuf.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(dark.size()), dark.data());
@@ -2116,6 +3974,576 @@ void ct_xr_submitted() {
     if (both && !g.hasPicture.exchange(true)) vr_logf("[ct vr] first picture sent to the headset");
 }
 
+
+// s13a: the VR menu. Tick: draw the upstream Settings overlay into the menu swapchain (run with the render thread idle, g_exec_mutex held,
+// by gx2::ct_with_render_idle from ct_xr_menu_pause). Pause: the game's main thread stays in here while the overlay is open.
+namespace gx2 { void ct_with_render_idle(void (*fn)()); }
+namespace {
+bool g_menuBroken = false;
+void menu_tick() {
+    using namespace gfxvk;
+    if (g_menuBroken || !g_menuPanel || !g.menuChain || g.menuViews.empty() || !g.running.load()) return;
+    try {
+        ImDrawData* d = overlay::frame(float(kMenuW), float(kMenuH), overlay_renderer_init);
+        if (!d) return;
+        uint32_t index = 0;
+        {
+            CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: menu, acquiring the menu image", "queue lock held: menu, acquiring the menu image",
+                           "xr mutex wait: menu, acquiring the menu image", "xr mutex held: menu, acquiring the menu image");
+            XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            if (!ok(xrAcquireSwapchainImage(g.menuChain, &ai, &index), "taking the menu image", "xrAcquireSwapchainImage")) return;
+            XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wi.timeout = 100000000;
+            const XrResult rw = xrWaitSwapchainImage(g.menuChain, &wi);
+            if (!ok(rw, "waiting for the menu image", "xrWaitSwapchainImage") || rw == XR_TIMEOUT_EXPIRED) {
+                XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                xrReleaseSwapchainImage(g.menuChain, &ri);
+                return;
+            }
+        }
+        // the image is ours: record the overlay, run it, wait for it (flush drains, so no semaphore ordering is needed for the release)
+        const VkFormat fmt = g.menuFormat;
+        const VkExtent2D extent{kMenuW, kMenuH};
+        end_encoder();
+        overlay_prepare(d);
+        VkCommandBuffer cmd = command_buffer();
+        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;  // cleared below, so the old contents do not matter
+        b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = g.menuImages[index].image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b.srcAccessMask = 0;
+        b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        VkRenderingAttachmentInfo att{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        att.imageView = g.menuViews[index];
+        att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.clearValue.color.float32[0] = att.clearValue.color.float32[1] = att.clearValue.color.float32[2] = 0.02f;  // dark, opaque
+        att.clearValue.color.float32[3] = 1.0f;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea.extent = extent;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &att;
+        begin_pass(cmd, ri, [&] { return color_pass(fmt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL); });
+        R.rendering = true;
+        R.passTracked = false;
+        VkRect2D scissor{{0, 0}, extent};
+        record::vkCmdSetScissor(cmd, 0, 1, &scissor);
+        overlay_draw(d, cmd, fmt, extent, srgb(fmt), -1, 1.0f);
+        end_pass(cmd);
+        R.rendering = false;
+        R.passTracked = false;
+        b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;  // as the runtime takes it back
+        b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b.dstAccessMask = 0;
+        record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        flush();
+        {
+            CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: menu, handing the menu image back", "queue lock held: menu, handing the menu image back",
+                           "xr mutex wait: menu, handing the menu image back", "xr mutex held: menu, handing the menu image back");
+            XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            if (!ok(xrReleaseSwapchainImage(g.menuChain, &rel), "handing the menu image back", "xrReleaseSwapchainImage")) return;
+        }
+        if (g.menuFrames.fetch_add(1) == 0) vr_logf("[ct menu] first menu frame drawn (%ux%u, image %u of %u)", kMenuW, kMenuH, index, unsigned(g.menuViews.size()));
+        g.menuShown = true;
+    } catch (const std::exception& e) {
+        g_menuBroken = true;
+        vr_logf("[ct menu] error while drawing the menu (menu panel stopped): %s", e.what());
+    } catch (...) {
+        g_menuBroken = true;
+        vr_logf("[ct menu] unknown error while drawing the menu (menu panel stopped)");
+    }
+}
+
+// ---- s13c: the "VR" tab of the settings overlay (stage 2, chunk A: View & comfort) ----
+// Value priority: env var (item greyed out, "set by CT_...") > settings.ini (ct_vr_* key) > default. The tab draws on the game main thread
+// while the game is parked (ct_xr_menu_pause), so a change is applied at once (atomics) and written to settings.ini when the menu closes.
+enum class OptKind { Bool, Int, Float, Choice, Choice3, Res, Hand };   // s13h: Hand
+void fp_eye_change(double delta);  // s13d
+void fp_eye_save();
+struct VrOpt {
+    OptKind kind;
+    const char* name;   // for the log
+    const char* key;    // settings.ini key; null: kept elsewhere (table height: save/ct_vr_scale.txt, menu distance: ct_vr_menu_dist by s13b)
+    const char* env;    // forcing env var, or null
+    const char* label;
+    const char* fmt = "%.2f";
+    const char* help = nullptr;
+    double def = 0, lo = 0, hi = 1;
+    bool logScale = false, scale = false;  // scale: change is saved with save_scale()
+    std::function<double()> get;
+    std::function<void(double)> set;
+    std::function<bool()> off;  // extra reason to grey it out
+    const char* offNote = nullptr;
+    const char* src = "default";
+    bool forced = false, dirty = false, wipe = false;
+    double before = 0;
+    const char* group = nullptr;  // s13d: heading drawn above this item
+    bool fpEyeFile = false;       // s13d: change is saved with fp_eye_save()
+    bool noReset = false;         // s13e: Reset leaves it alone
+    const char* after = nullptr;  // s13e: grey text under the item
+    const char* ch[3] = {nullptr, nullptr, nullptr};  // s13d: Choice3 labels for 0, 1, 2
+    std::function<bool(const std::string&, double&)> parse;  // s13d: settings.ini text -> value (default: a number)
+    std::function<std::string(double)> toIni;                // s13d: value -> settings.ini text (default: %g)
+};
+std::vector<VrOpt> g_vrOpts;
+bool g_vrShakeUi = false;
+bool g_vrHideUi = [] { const char* e = std::getenv("CT_VR_FP_HIDE_MODEL"); return !(e && e[0] == '0'); }();  // s13d
+// s13e: menu-side copies of ct_frame.cpp's run-time values (same env seeds)
+bool g_vrTipsUi = [] { const char* e = std::getenv("CT_VR_TIPS"); return !(e && e[0] == '0'); }();
+long g_vrHudX = [] { const char* e = std::getenv("CT_VR_HUD_X"); return e && *e ? std::lround(std::atof(e)) : -600L; }();
+long g_vrHudY = [] { const char* e = std::getenv("CT_VR_HUD_Y"); return e && *e ? std::lround(std::atof(e)) : 300L; }();
+double g_vrWideUi = [] {
+    const char* e = std::getenv("CT_VR_WIDE_ASPECT");
+    const double w = e && *e ? std::atof(e) : 3.2;
+    return w >= 1.2 && w <= 3.9 ? w : 0.0;
+}();
+bool env_set(const char* n) {
+    const char* e = std::getenv(n);
+    return e && *e;
+}
+void vr_opts_build() {
+    g_vrShakeUi = [] { const char* e = std::getenv("CT_VR_SHAKE"); return e && e[0] == '1'; }();
+    auto& v = g_vrOpts;
+    VrOpt o;
+    o = VrOpt{OptKind::Bool, "follow", "ct_vr_follow", "CT_VR_TOAD_FOLLOW", "Follow Toad"};
+    o.group = "View & comfort";
+    o.help = "The course slides along with Captain Toad. The left stick click (L3) still toggles it for a while, without saving.";
+    o.def = 1;
+    o.get = [] { return g_followOn.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_followOn = g_followAllowed && x > 0.5; };
+    v.push_back(o);
+    o = VrOpt{OptKind::Int, "follow_dead", "ct_vr_follow_dead", "CT_VR_FOLLOW_DEAD", "Follow: dead zone", "%d game units"};
+    o.help = "How far Toad can walk from the middle before the course follows.";
+    o.def = 30; o.lo = 0; o.hi = 100;
+    o.get = [] { return g_followDead.load(); };
+    o.set = [](double x) { g_followDead.store(x); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "follow_tau", "ct_vr_follow_tau", "CT_VR_FOLLOW_TAU", "Follow: glide time", "%.2f s"};
+    o.help = "Time the course takes to catch up (smaller = tighter).";
+    o.def = 1.0; o.lo = 0.1; o.hi = 5.0;
+    o.get = [] { return g_followTau.load(); };
+    o.set = [](double x) { g_followTau.store(x); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "follow_height", "ct_vr_follow_height", "CT_VR_FOLLOW_HEIGHT", "Follow Toad's height"};
+    o.help = "The course also follows Toad up and down (stairs, towers).";
+    o.def = 1;
+    o.get = [] { return g_followHeight.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_followHeight = x > 0.5; };
+    v.push_back(o);
+    o = VrOpt{OptKind::Int, "follow_height_dead", "ct_vr_follow_height_dead", "CT_VR_FOLLOW_HEIGHT_DEAD", "Height follow: dead zone", "%d game units"};
+    o.def = 40; o.lo = 0; o.hi = 100;
+    o.get = [] { return g_followHeightDead.load(); };
+    o.set = [](double x) { g_followHeightDead.store(x); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "follow_height_tau", "ct_vr_follow_height_tau", "CT_VR_FOLLOW_HEIGHT_TAU", "Height follow: glide time", "%.2f s"};
+    o.def = 1.0; o.lo = 0.1; o.hi = 5.0;
+    o.get = [] { return g_followHeightTau.load(); };
+    o.set = [](double x) { g_followHeightTau.store(x); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "course_size", "ct_vr_course_size", "CT_VR_UNITS_PER_METRE", "Course size", "%.0f game units per metre"};
+    o.help = "The size every course starts at. Smaller number = bigger course. In first person or the cart camera it applies at the next course.";
+    o.def = 1200; o.lo = 400; o.hi = 4000; o.logScale = true;
+    o.get = [] { return g_defaultUnits.load(); };
+    o.set = [](double x) {
+        g_defaultUnits.store(x);
+        if (!g_fpOn.load() && !g_cartOn.load()) g_unitsPerMetre.store(x);
+    };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "table_height", nullptr, nullptr, "Table height", "%.2f m"};
+    o.help = "Raises or lowers the course (also L1/R1 while playing). Kept in save/ct_vr_scale.txt.";
+    o.def = 0; o.lo = -1.0; o.hi = 1.0; o.scale = true;
+    o.src = "save/ct_vr_scale.txt";
+    o.get = [] { return g_heightOffset.load(); };
+    o.set = [](double x) { g_heightOffset.store(x); };
+    o.off = [] { return !g_padHeight; };
+    o.offNote = "off: CT_VR_PAD_HEIGHT=0";
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "shake", "ct_vr_shake", "CT_VR_SHAKE", "Camera shake"};
+    o.help = "Shows the game's camera shake (elevator stops, ...) in both eyes. Off is the comfortable choice.";
+    o.def = 0;
+    o.get = [] { return g_vrShakeUi ? 1.0 : 0.0; };
+    o.set = [](double x) { g_vrShakeUi = x > 0.5; if (ct_frame_set_shake) ct_frame_set_shake(g_vrShakeUi); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Choice, "recentre_glide", "ct_vr_recentre_glide", "CT_VR_RECENTRE_GLIDE", "Recentre"};
+    o.help = "What the course does when you recentre (F8 / headset recentre): jump onto Toad, or glide there in one second.";
+    o.def = 0; o.lo = 0; o.hi = 1;
+    o.get = [] { return double(g_recentreGlide.load()); };
+    o.set = [](double x) { g_recentreGlide = x > 0.5 ? 1 : 0; };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "menu_dist", nullptr, "CT_VR_MENU_DIST", "Menu distance", "%.2f m"};
+    o.help = "How far away this menu panel hangs (the right stick moves it too while the menu is open).";
+    o.def = 1.5; o.lo = 0.5; o.hi = 4.0;
+    o.src = "ct_vr_menu_dist";
+    o.get = [] { return double(g_menuDist.load()); };
+    o.set = [](double x) { g_menuDist.store(float(x)); };
+    v.push_back(o);
+
+    o = VrOpt{OptKind::Float, "fp_eye", nullptr, nullptr, "Eye height", "%.0f game units"};
+    o.group = "First person";
+    o.help = "Toad's eye height in first person (also L1/R1 while in first person). Kept in save/ct_vr_fp.txt.";
+    o.def = 95; o.lo = 30; o.hi = 200; o.fpEyeFile = true;
+    o.src = "save/ct_vr_fp.txt";
+    o.get = [] { return g_fpEye.load(); };
+    o.set = [](double x) { fp_eye_change(x - g_fpEye.load()); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Choice3, "fp_turn", "ct_vr_fp_turn", "CT_VR_FP_TURN", "Turn"};
+    o.help = "What the right stick does in first person. Toad: turns the view and Toad. Camera: turns the view only. Off: the view stays locked.";
+    o.def = 2; o.lo = 0; o.hi = 2;
+    o.ch[0] = "Off"; o.ch[1] = "Camera"; o.ch[2] = "Toad";
+    o.get = [] { return double(g_fpTurnMode.load()); };
+    o.set = [](double x) { g_fpTurnMode = int(std::lround(x)); g_fpCamHave = false; };
+    o.parse = [](const std::string& s, double& x) {
+        if (s == "toad" || s == "2") x = 2;
+        else if (s == "cam" || s == "1") x = 1;
+        else if (s == "0" || s == "off") x = 0;
+        else return false;
+        return true;
+    };
+    o.toIni = [](double x) { return std::string(x > 1.5 ? "toad" : x > 0.5 ? "cam" : "0"); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Int, "fp_turn_speed", "ct_vr_fp_turn_speed", "CT_VR_FP_TURN_SPEED", "Turn speed", "%d deg/s"};
+    o.help = "How fast Toad turns with the right stick in first person (Turn: Toad).";
+    o.def = 90; o.lo = 30; o.hi = 360;
+    o.get = [] { return g_fpTurnSpeed.load(); };
+    o.set = [](double x) { g_fpTurnSpeed.store(x); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "fp_hide_model", "ct_vr_fp_hide_model", "CT_VR_FP_HIDE_MODEL", "Hide Toad in first person"};
+    o.help = "Hides Toad's own model while you look through his eyes. Off shows it again at once.";
+    o.def = 1;
+    o.get = [] { return g_vrHideUi ? 1.0 : 0.0; };
+    o.set = [](double x) { g_vrHideUi = x > 0.5; if (ct_frame_set_fp_hide) ct_frame_set_fp_hide(g_vrHideUi); };
+    v.push_back(o);
+
+    o = VrOpt{OptKind::Bool, "touch_cursor", "ct_vr_touch_cursor", "CT_VR_TOUCH_CURSOR", "Touch cursor"};
+    o.group = "Cursor & HUD";
+    o.help = "Hold ZR: the right stick moves a cursor over the course for the touch screen. Off turns that mode off.";
+    o.def = 1;
+    o.get = [] { return g_touchCursor.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_touchCursor = x > 0.5; if (x <= 0.5) { g_curOn = false; g_curDown = false; } };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "touch_speed", "ct_vr_touch_speed", "CT_VR_TOUCH_SPEED", "Cursor speed", "%.2f screens/s"};
+    o.help = "How fast the right stick moves the touch cursor across the picture.";
+    o.def = 1.0 / 1.2; o.lo = 0.2; o.hi = 2.0;
+    o.get = [] { return g_touchSpeed.load(); };
+    o.set = [](double x) { g_touchSpeed.store(x); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "tips", "ct_vr_tips", "CT_VR_TIPS", "Movement tips"};
+    o.help = "The how-to-play tips in a course: shown higher up and for 3 seconds. Off leaves them as the game does. Applies to the next tip shown.";
+    o.def = 1;
+    o.get = [] { return g_vrTipsUi ? 1.0 : 0.0; };
+    o.set = [](double x) { g_vrTipsUi = x > 0.5; if (ct_frame_set_tips) ct_frame_set_tips(g_vrTipsUi); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Int, "hud_x", "ct_vr_hud_x", "CT_VR_HUD_X", "HUD counters: X", "%d"};
+    o.help = "Where the player / coin / item counters sit, left (-) to right (+), in screen layout units (1280 x 720). Default -600.";
+    o.def = -600; o.lo = -640; o.hi = 640;
+    o.get = [] { return double(g_vrHudX); };
+    o.set = [](double x) { g_vrHudX = std::lround(x); if (ct_frame_set_hud) ct_frame_set_hud(float(g_vrHudX), float(g_vrHudY)); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Int, "hud_y", "ct_vr_hud_y", "CT_VR_HUD_Y", "HUD counters: Y", "%d"};
+    o.help = "Where the counters sit, bottom (-) to top (+), in screen layout units (1280 x 720). Default 300.";
+    o.def = 300; o.lo = -360; o.hi = 360;
+    o.get = [] { return double(g_vrHudY); };
+    o.set = [](double x) { g_vrHudY = std::lround(x); if (ct_frame_set_hud) ct_frame_set_hud(float(g_vrHudX), float(g_vrHudY)); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "wipe_fill", "ct_vr_wipe_fill", "CT_VR_WIPE_FILL", "Fill around screen wipes"};
+    o.help = "The circle / fade at the start and end of a course is stretched over the whole view instead of leaving the edges bare.";
+    o.def = 1;
+    o.get = [] { return g_wipeFill.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_wipeFill = x > 0.5; if (ct_frame_set_wipe) ct_frame_set_wipe(x > 0.5); };
+    v.push_back(o);
+
+    // s13h: the controllers' laser pointer
+    o = VrOpt{OptKind::Bool, "laser", "ct_vr_laser", "CT_VR_LASER", "Laser pointer"};
+    o.group = "Controllers";
+    o.help = "Hold the grip: a cyan dot and beam show where the controller points at the course, and the trigger touches there (that trigger is then not RT / ZR). Off: grip and trigger act as before, no pointer.";
+    o.def = 1;
+    o.get = [] { return g_laserOn.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_laserOn = x > 0.5; };
+    o.off = [] { return !g_aimAct; };
+    o.offNote = "off: the headset gave no pointer pose";
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "laser_beam", "ct_vr_laser_beam", "CT_VR_LASER_BEAM", "Show beam"};
+    o.help = "A line from the controller to the dot. Off: the dot only.";
+    o.def = 1;
+    o.get = [] { return g_laserBeam.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_laserBeam = x > 0.5; };
+    v.push_back(o);
+    o = VrOpt{OptKind::Hand, "laser_hand", "ct_vr_laser_hand", nullptr, "Pointer hand"};
+    o.help = "The hand that points. Left: the left grip shows the pointer, the left trigger touches (and is then not LT).";
+    o.def = 1; o.lo = 0; o.hi = 1;
+    o.get = [] { return g_laserHand.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_laserHand = x > 0.5 ? 1 : 0; };
+    o.off = [] { return !g_aimAct; };
+    o.offNote = "off: the headset gave no pointer pose";
+    o.parse = [](const std::string& s, double& x) {
+        if (s == "right" || s == "1") x = 1;
+        else if (s == "left" || s == "0") x = 0;
+        else return false;
+        return true;
+    };
+    o.toIni = [](double x) { return std::string(x > 0.5 ? "right" : "left"); };
+    v.push_back(o);
+
+    o = VrOpt{OptKind::Choice3, "cart_aim", "ct_vr_cart_aim", "CT_VR_CART_AIM", "Throw aim"};   // s13n
+    o.group = "Mine cart";
+    o.help = "Where a turnip goes in the mine-cart ride. Game: the game's own aim. Gaze: where you look. Pointer: where the right controller points (a beam shows; the Frame's right trigger throws).";
+    o.def = 1; o.lo = 0; o.hi = 2;
+    o.ch[0] = "Game"; o.ch[1] = "Gaze"; o.ch[2] = "Pointer";
+    o.get = [] { return double(g_cartAimMode.load()); };
+    o.set = [](double x) { g_cartAimMode = int(std::lround(x)); };
+    o.parse = [](const std::string& s, double& x) {
+        if (s == "pointer" || s == "2") x = 2;
+        else if (s == "gaze" || s == "1") x = 1;
+        else if (s == "game" || s == "0") x = 0;
+        else return false;
+        return true;
+    };
+    o.toIni = [](double x) { return std::string(x > 1.5 ? "pointer" : x > 0.5 ? "gaze" : "game"); };
+    v.push_back(o);
+
+    o = VrOpt{OptKind::Res, "resolution", nullptr, "WWHD_RES_SCALE", "Internal resolution"};
+    o.group = "Picture & speed";
+    o.help = "Same as Graphics > Internal resolution (that tab saves it). The eye images are as sharp as this. Higher costs speed.";
+    o.after = "Applies when the menu closes (the eye images are rebuilt). Reset leaves it alone.";
+    o.noReset = true;
+    o.src = "Graphics tab";
+    o.def = 1; o.lo = 0; o.hi = 4;
+    o.get = [] { return double(hostui::res_scale()); };
+    o.set = [](double x) {
+        vr_logf("[ct menu] internal resolution %gx requested (applied on the main loop; eye swapchains rebuild when the picture size changes)", x);
+        const float s = float(x);
+        hostui::post([s] { hostui::set_res_scale(s); hostui::graphics_changed(); });
+    };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "wide_aspect", "ct_vr_wide_aspect", "CT_VR_WIDE_ASPECT", "Draw distance sideways (aspect)", "%.2f"};
+    o.help = "How wide the game draws the course (2D-view shape 16:9 = 1.78). Wider = fewer things popping in at the sides, but slower.";
+    o.after = "FXAA, dynamic resolution and bloom are in the Graphics tab.";
+    o.def = 3.2; o.lo = 1.8; o.hi = 3.9;
+    o.get = [] { return g_vrWideUi; };
+    o.set = [](double x) { g_vrWideUi = x; if (ct_frame_set_wide) ct_frame_set_wide(float(x)); };
+    v.push_back(o);
+}
+// once, main thread, after settings.ini is loaded
+void vr_opts_load() {
+    std::string line;
+    char buf[160];
+    for (auto& o : g_vrOpts) {
+        if (o.env && env_set(o.env)) {
+            o.forced = true;
+            o.src = "env";
+        } else if (o.key) {
+            std::string s;
+            if (hostui::get(o.key, s) && !s.empty()) {
+                char* end = nullptr;
+                double x = 0;
+                bool ok;
+                if (o.parse) ok = o.parse(s, x);
+                else { x = std::strtod(s.c_str(), &end); ok = end && !*end; }
+                if (ok && x >= o.lo && x <= o.hi) {
+                    o.set(x);
+                    o.src = "settings.ini";
+                } else vr_logf("[ct menu] settings.ini %s=\"%s\" is not valid (%g..%g), default used", o.key, s.c_str(), o.lo, o.hi);
+            }
+        }
+        std::snprintf(buf, sizeof buf, "%s%s=%g (%s)", line.empty() ? "" : ", ", o.name, o.get(), o.src);
+        line += buf;
+    }
+    vr_logf("[ct menu] VR settings at start: %s", line.c_str());
+}
+void vr_opts_snapshot() {  // menu opened
+    for (auto& o : g_vrOpts) o.before = o.get();
+}
+void vr_opts_close() {  // menu closed (game thread): log changes, save once
+    if (g_vrOpts.empty()) return;
+    std::vector<std::pair<std::string, std::string>> w;
+    bool scale = false, eyeSave = false;
+    char buf[48];
+    for (auto& o : g_vrOpts) {
+        const double now = o.get();
+        if (now != o.before) {
+            vr_logf("[ct menu] %s %g -> %g", o.name, o.before, now);
+            if (o.scale) scale = true;
+            if (o.fpEyeFile) eyeSave = true;  // s13d
+        }
+        if (o.dirty && o.key) {
+            std::snprintf(buf, sizeof buf, "%g", now);
+            w.emplace_back(o.key, o.wipe ? std::string() : o.toIni ? o.toIni(now) : std::string(buf));
+        }
+        o.dirty = o.wipe = false;
+    }
+    if (scale) save_scale();
+    if (eyeSave) fp_eye_save();  // s13d
+    if (!w.empty()) hostui::post([w] { for (const auto& kv : w) hostui::set(kv.first.c_str(), kv.second); });
+}
+void vr_tab_draw() {
+    namespace W = overlay::widgets;
+    for (auto& o : g_vrOpts) {
+        if (o.group) ImGui::SeparatorText(o.group);  // s13d
+        const bool off = o.forced || (o.off && o.off());
+        ImGui::BeginDisabled(off);
+        bool changed = false;
+        double nv = o.get();
+        switch (o.kind) {
+        case OptKind::Bool: {
+            bool b = nv > 0.5;
+            changed = ImGui::Checkbox(o.label, &b);
+            nv = b ? 1.0 : 0.0;
+            break;
+        }
+        case OptKind::Int: {
+            int i = int(std::lround(nv));
+            changed = ImGui::SliderInt(o.label, &i, int(o.lo), int(o.hi), o.fmt);
+            nv = i;
+            break;
+        }
+        case OptKind::Float: {
+            float f = float(nv);
+            changed = ImGui::SliderFloat(o.label, &f, float(o.lo), float(o.hi), o.fmt, o.logScale ? ImGuiSliderFlags_Logarithmic : 0);
+            nv = f;
+            break;
+        }
+        case OptKind::Res: {  // s13e: the Graphics tab's resolution radios
+            ImGui::TextUnformatted(o.label);
+            static const float sc[4] = {1.0f, 1.5f, 2.0f, 3.0f};
+            static const char* const nm[4] = {"1x", "1.5x", "2x", "3x"};
+            for (int k = 0; k < 4; ++k) {
+                ImGui::SameLine();
+                char id[24];
+                std::snprintf(id, sizeof id, "%s##res%d", nm[k], k);
+                const bool cur = std::fabs(float(nv) - sc[k]) < 0.01f;
+                if (ImGui::RadioButton(id, cur) && !cur) { changed = true; nv = sc[k]; }
+            }
+            break;
+        }
+        case OptKind::Choice3: {  // s13d
+            ImGui::TextUnformatted(o.label);
+            const int cur = int(std::lround(nv));
+            for (int k = 2; k >= 0; --k) {  // shown in the order Toad, Camera, Off
+                ImGui::SameLine();
+                char id[40];
+                std::snprintf(id, sizeof id, "%s##%s%d", o.ch[k], o.name, k);
+                if (ImGui::RadioButton(id, cur == k) && cur != k) { changed = true; nv = k; }
+            }
+            break;
+        }
+        case OptKind::Hand: {  // s13h
+            ImGui::TextUnformatted(o.label);
+            const bool right = nv > 0.5;
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Right##lh", right) && !right) { changed = true; nv = 1; }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Left##lh", !right) && right) { changed = true; nv = 0; }
+            break;
+        }
+        case OptKind::Choice: {
+            ImGui::TextUnformatted(o.label);
+            ImGui::SameLine();
+            const bool glide = nv > 0.5;
+            if (ImGui::RadioButton("Snap##rc", !glide) && glide) { changed = true; nv = 0; }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("Glide##rc", glide) && !glide) { changed = true; nv = 1; }
+            break;
+        }
+        }
+        ImGui::EndDisabled();
+        if (o.help) W::help(o.help);
+        if (changed && !off) {
+            o.set(nv);
+            o.dirty = true;
+            o.wipe = false;
+        }
+        if (o.forced) W::note("set by %s", o.env);
+        else if (o.off && o.off() && o.offNote) W::note("%s", o.offNote);
+        if (o.after) {  // s13e
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("%s", o.after);
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::Spacing();
+    static bool armed = false;
+    static std::chrono::steady_clock::time_point armedAt;
+    if (armed && std::chrono::steady_clock::now() - armedAt > std::chrono::seconds(3)) armed = false;
+    if (ImGui::Button(armed ? "Press again to reset" : "Reset VR settings to defaults")) {
+        if (armed) {
+            armed = false;
+            for (auto& o : g_vrOpts) {
+                if (o.forced || o.noReset || (o.off && o.off())) continue;  // s13e
+                o.set(o.def);
+                o.dirty = true;
+                o.wipe = true;
+            }
+        } else {
+            armed = true;
+            armedAt = std::chrono::steady_clock::now();
+        }
+    }
+    W::help("Puts the settings of this tab back to their defaults (items set by an environment variable are left alone; the internal resolution stays with the Graphics tab). Saved when the menu closes.");
+}
+}  // namespace
+
+// hook_02420F10 (game main thread), once per game frame: while the Settings overlay is open in the headset the game waits here.
+bool ct_xr_menu_pause() {
+    if (!g_vrMenu || !g.running.load() || !overlay::is_open()) return false;
+    const auto start = std::chrono::steady_clock::now();
+    vr_logf("[ct menu] menu opened: game paused (panel %s)", g_menuPanel ? "on" : "off, CT_VR_MENU_PANEL=0");
+    auto lastLog = start;
+    menu_dist_load();  // s13b
+    vr_opts_snapshot();  // s13c
+    auto lastStick = start;
+    unsigned long long lastMenu = g.menuFrames.load(), lastXr = g.xrFrames.load();
+    while (g.running.load() && !g.stop.load() && overlay::is_open()) {
+        if (g_menuPanel) gx2::ct_with_render_idle(menu_tick);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastLog >= std::chrono::seconds(1)) {
+            lastLog = now;
+            vr_logf("[ct menu] open: %llu menu frames drawn (%llu total), %llu XR frames submitted", g.menuFrames.load() - lastMenu, g.menuFrames.load(),
+                    g.xrFrames.load() - lastXr);
+            lastMenu = g.menuFrames.load();
+            lastXr = g.xrFrames.load();
+        }
+        {  // s13b: right stick up/down = panel further/nearer (the overlay ignores the right stick)
+            const auto t = std::chrono::steady_clock::now();
+            const float dt = std::fmin(std::chrono::duration<float>(t - lastStick).count(), 0.1f);
+            lastStick = t;
+            if (g_menuStick) {
+                float v[input_map::kPadCount] = {};
+                input::host_controller_values(v);
+                const float y = v[input_map::kPadRSUp] - v[input_map::kPadRSDown];
+                if (std::fabs(y) > 0.2f) {
+                    const float s = (std::fabs(y) - 0.2f) / 0.8f * (y < 0 ? -1.0f : 1.0f);
+                    g_menuDist.store(std::fmin(4.0f, std::fmax(0.5f, g_menuDist.load() + s * dt)));
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+    vr_opts_close();  // s13c: log what changed, save once
+    {  // s13b: remember the distance
+        const float d = g_menuDist.load();
+        vr_logf("[ct menu] distance %.2f m", d);
+        hostui::post([d] { hostui::set("ct_vr_menu_dist", std::to_string(d)); });
+    }
+    g.menuShown = false;  // the frame loop stops sending the quad
+    vr_logf("[ct menu] menu closed: game resumed after %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    return true;
+}
+
+// backend.cpp, right after hostui::load_saved_options() (main thread, before the overlay's first frame): s13c, the VR tab.
+// CT_VR_MENU_TAB=0: no tab and no settings.ini values (as s13b).
+void ct_xr_settings_init() {
+    if (!wanted() || !g_vrMenu || env_off("CT_VR_MENU_TAB")) return;
+    vr_opts_build();
+    vr_opts_load();
+    overlay::ext::add_tab(overlay::ext::Tab{"vr", "VR", vr_tab_draw, nullptr, nullptr}, "saves");
+    vr_logf("[ct menu] VR tab registered (before Saves; CT_VR_MENU_TAB=0 removes it)");
+}
+
 // vulkan/stereo.cpp stereo_latch, the frame boundary (render thread): the newest eye poses become the eyes
 // of the frame about to be drawn. ct_stereo.cpp turns them into each eye's camera matrices.
 namespace {
@@ -2169,9 +4597,9 @@ bool current_frame(ViewSet& v, CtVrFrame& frame) {
     frame.unitsPerMetre = g_unitsPerMetre.load();
     frame.nearUnits = 0.0;  // s11p: only first person sets it
     frame.level = g_level;
-    frame.table[0] = 0;
+    frame.table[0] = g_panX.load(std::memory_order_relaxed);  // s13l
     frame.table[1] = -g_layout.table[1] * g_reach.load() + height_offset();  // s10d: + the L1/R1 offset
-    frame.table[2] = -g_layout.table[0] * g_reach.load();
+    frame.table[2] = -g_layout.table[0] * g_reach.load() + g_panZ.load(std::memory_order_relaxed);  // s13l
     if (g_fpOn.load(std::memory_order_relaxed)) {  // s11n: first person: life-size, the player's floor point
         std::lock_guard<std::mutex> fl(g_fpMutex);
         if (g_fp.units > 0.0) {
@@ -2193,6 +4621,61 @@ bool current_frame(ViewSet& v, CtVrFrame& frame) {
     frame.hudCentre[2] = -g_layout.hud[0];
     frame.hudHalfWidth = g_layout.hud[1] * 0.5;
     return true;
+}
+
+// s13g, XR thread: the aim ray (g.local) -> X on the plane through the course anchor facing the head (fallback g_touchDepth along the ray)
+// -> u,v 0..1 in view 0's picture (the head's midpoint, the left eye's turn and lens, as cursor_pixels). False: no head tracking / view / X behind.
+bool laser_compute(const XrPosef& aim, double* X, double* uv, double* dist, bool* hitPlane, double* S, bool* beamOk, double* buv, double fixedS) {
+    ViewSet v;
+    CtVrFrame frame;
+    if (!current_frame(v, frame)) return false;
+    double sn, cs, ref[3];
+    {
+        std::lock_guard<std::mutex> lock(g.poseMutex);
+        sn = g.refSin; cs = g.refCos;
+        for (int i = 0; i < 3; ++i) ref[i] = g.refPos[i];
+    }
+    const XrFovf& f = v.eye[0].fov;
+    const double tl = std::tan(f.angleLeft), tr = std::tan(f.angleRight), tu = std::tan(f.angleUp), td = std::tan(f.angleDown);
+    if (!(tr - tl > 0.1 && tu - td > 0.1)) return false;
+    double m0[9], mh[9];
+    rotation(v.eye[0].pose.orientation, m0);
+    rotation(aim.orientation, mh);
+    const auto& a = v.eye[0].pose.position;
+    const auto& b = v.eye[1].pose.position;
+    const double P[3] = {0.5 * (a.x + b.x), 0.5 * (a.y + b.y), 0.5 * (a.z + b.z)};
+    const double O[3] = {aim.position.x, aim.position.y, aim.position.z};
+    const double D[3] = {-mh[2], -mh[5], -mh[8]};   // the aim pose looks down -z
+    const double tx = frame.table[0], ty = frame.table[1], tz = frame.table[2];   // the anchor in the reference's frame -> g.local
+    const double A[3] = {ref[0] + cs * tx + sn * tz, ref[1] + ty, ref[2] - sn * tx + cs * tz};
+    double n[3] = {P[0] - A[0], P[1] - A[1], P[2] - A[2]};
+    const double nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    double s = fixedS > 0.0 ? fixedS : g_touchDepth;   // s13n
+    bool hit = false;
+    if (nl > 0.05 && !(fixedS > 0.0)) {
+        for (double& c : n) c /= nl;
+        const double nd = n[0] * D[0] + n[1] * D[1] + n[2] * D[2];
+        if (std::fabs(nd) > 0.05) {
+            const double cand = (n[0] * (A[0] - O[0]) + n[1] * (A[1] - O[1]) + n[2] * (A[2] - O[2])) / nd;
+            if (cand > 0.05 && cand < 10.0) { s = cand; hit = true; }
+        }
+    }
+    for (int k = 0; k < 3; ++k) X[k] = O[k] + s * D[k];
+    const double w[3] = {X[0] - P[0], X[1] - P[1], X[2] - P[2]};
+    double d[3];
+    for (int i = 0; i < 3; ++i) d[i] = m0[i] * w[0] + m0[3 + i] * w[1] + m0[6 + i] * w[2];   // M^T w
+    if (!(d[2] < -0.05)) return false;
+    const double px = d[0] / -d[2], py = d[1] / -d[2];
+    uv[0] = (px - tl) / (tr - tl);
+    uv[1] = (tu - py) / (tu - td);
+    *dist = s;
+    *hitPlane = hit;
+    *beamOk = false;   // s13h: the beam starts 6 cm in front of the hand
+    if (g_laserBeam.load() && s > 0.15) {
+        for (int k = 0; k < 3; ++k) S[k] = O[k] + 0.06 * D[k];
+        *beamOk = beam_project(P, m0, tl, tr, tu, td, S, X, buv);
+    }
+    return std::isfinite(uv[0]) && std::isfinite(uv[1]);
 }
 
 }  // namespace
@@ -2289,10 +4772,11 @@ const double g_openingZoom = [] {
     return v >= 0.1 && v <= 10.0 ? v : 1.0;
 }();
 void default_size(const char* why) {
-    if (g_unitsPerMetre.load() == g_defaultUnits && g_reach.load() == 1.0) return;
-    vr_logf("[ct vr] course size back to the default %.0f game units to a metre, distance x1 (%s; was %.0f, x%.2f)", g_defaultUnits, why,
+    g_panX = 0.0; g_panZ = 0.0;  // s13l: a new course: the grab's pan back to 0
+    if (g_unitsPerMetre.load() == g_defaultUnits.load() && g_reach.load() == 1.0) return;
+    vr_logf("[ct vr] course size back to the default %.0f game units to a metre, distance x1 (%s; was %.0f, x%.2f)", g_defaultUnits.load(), why,
         g_unitsPerMetre.load(), g_reach.load());
-    g_unitsPerMetre = g_defaultUnits;
+    g_unitsPerMetre = g_defaultUnits.load();
     g_reach = 1.0;
 }
 // the point to centre on: player 0, `g_toadHeight` above his feet. False: no player (not in a course).
@@ -2397,11 +4881,11 @@ void fp_enter() {
     g_fpYawNeed = g_fpAlign;
     g_fpCamHave = false;  // s12n
     g_fpOn = true;
-    vr_logf("[ct turn] CT_VR_FP_TURN %s (%s; default toad, cam = view only, 0 = off)", g_fpTurnMode == 0 ? "0" : g_fpTurnMode == 1 ? "cam" : "toad",
+    vr_logf("[ct turn] CT_VR_FP_TURN %s (%s; default toad, cam = view only, 0 = off)", g_fpTurnMode.load() == 0 ? "0" : g_fpTurnMode.load() == 1 ? "cam" : "toad",
         g_fpTurnMode == 0 ? "the right stick turns the game camera only, the view stays locked"
         : g_fpTurnMode == 1 ? "the view turns with the game camera while the right stick is held, Toad's facing untouched"
         : "the view turns with the game camera and Toad's front vector turns too");
-    if (g_fpTurnMode == 2) vr_logf("[ct turn] Toad turns %.0f deg/s (CT_VR_FP_TURN_SPEED)", g_fpTurnSpeed);
+    if (g_fpTurnMode == 2) vr_logf("[ct turn] Toad turns %.0f deg/s (CT_VR_FP_TURN_SPEED)", g_fpTurnSpeed.load());
     vr_logf("[ct fp] first person ON: %.1f game units to a metre (%s; player's eye %.2f m from %s; Toad's eye %.0f units), "
         "Toad's feet (%.0f, %.0f, %.0f) on the floor point (%.2f, %.2f, %.2f) m, smoothing %.2f, forward %.0f units; "
         "L1/R1 height ignored until it is off",
@@ -2482,13 +4966,64 @@ bool fp_face_smoothed(unsigned long long frame, double* fx, double* fz) {
 // Written in ct_xr_drive_camera (game thread) for the frame's first driven camera; read from the game thread.
 static double g_fpHeadFwd[3];                          // g_drivenMutex
 static unsigned long long g_fpHeadFwdFrame = ~0ull;    // g_drivenMutex: g_gameFrames of the last write
+struct CartAimFrame { double out[12] = {}, rot[9] = {}, head[3] = {}, units = 0.0; } g_cartAimFrame;   // s13n: g_drivenMutex, written with g_fpHeadFwd
 bool ct_vr_fp_on() { return g_fpOn.load(std::memory_order_relaxed); }
 bool ct_vr_cart_cam_on() { return g_cartOn.load(std::memory_order_relaxed); }  // s12m
 bool ct_vr_fp_head_forward(double* fwd) {
-    if (!fwd || !g_fpOn.load(std::memory_order_relaxed)) return false;
+    if (!fwd || !g_fpOn.load(std::memory_order_relaxed)) return false;   // s13o: first person only (the cart camera keeps the game's aim)
     std::lock_guard<std::mutex> lock(g_drivenMutex);
     if (g_fpHeadFwdFrame == ~0ull || g_gameFrames - g_fpHeadFwdFrame > 3) return false;
     for (int k = 0; k < 3; ++k) fwd[k] = g_fpHeadFwd[k];
+    return true;
+}
+// s13n: 0 game, 1 gaze, 2 pointer (live). Game thread.
+int ct_vr_cart_aim_mode() { return g_cartAimMode.load(std::memory_order_relaxed); }
+// s13n: the right controller's ray in game world space: dirW unit, pointW the controller's place. The aim pose (g.poseMutex) and the driven frame
+// (g_drivenMutex) are read one after the other, never nested. The eye rule: ref frame = Ry(ref) of g.local; view = rot^T (level V w + ...) = out w + t,
+// so d_world = out3^T rot^T d_ref and P_world = out3^T (rot^T units (p_ref - head) - t).
+bool ct_vr_cart_aim_target(double* dirW, double* pointW) {
+    if (!dirW || !pointW || g_cartAimMode.load(std::memory_order_relaxed) != 2) return false;
+    if (!g_fpOn.load(std::memory_order_relaxed)) return false;   // s13o: first person only
+    XrPosef pose;
+    double sn, cs, ref[3];
+    {
+        std::lock_guard<std::mutex> l(g.poseMutex);
+        if (!g_cartAimPose.valid || std::chrono::steady_clock::now() - g_cartAimPose.stamp > std::chrono::milliseconds(300)) return false;
+        pose = g_cartAimPose.pose;
+        sn = g.refSin; cs = g.refCos;
+        for (int i = 0; i < 3; ++i) ref[i] = g.refPos[i];
+    }
+    double mh[9];
+    rotation(pose.orientation, mh);
+    const double D[3] = {-mh[2], -mh[5], -mh[8]};
+    const double dp[3] = {pose.position.x - ref[0], pose.position.y - ref[1], pose.position.z - ref[2]};
+    const double pr[3] = {cs * dp[0] - sn * dp[2], dp[1], sn * dp[0] + cs * dp[2]};
+    const double dr[3] = {cs * D[0] - sn * D[2], D[1], sn * D[0] + cs * D[2]};
+    CartAimFrame a;
+    {
+        std::lock_guard<std::mutex> lock(g_drivenMutex);
+        if (g_fpHeadFwdFrame == ~0ull || g_gameFrames - g_fpHeadFwdFrame > 3) return false;
+        a = g_cartAimFrame;
+    }
+    if (!(a.units > 0.0)) return false;
+    double dv[3], pv[3];
+    for (int r = 0; r < 3; ++r) {
+        dv[r] = pv[r] = 0.0;
+        for (int i = 0; i < 3; ++i) {
+            dv[r] += a.rot[3 * i + r] * dr[i];
+            pv[r] += a.rot[3 * i + r] * a.units * (pr[i] - a.head[i]);
+        }
+    }
+    for (int k = 0; k < 3; ++k) {
+        dirW[k] = pointW[k] = 0.0;
+        for (int r = 0; r < 3; ++r) {
+            dirW[k] += a.out[4 * r + k] * dv[r];
+            pointW[k] += a.out[4 * r + k] * (pv[r] - a.out[4 * r + 3]);
+        }
+    }
+    const double n = std::sqrt(dirW[0] * dirW[0] + dirW[1] * dirW[1] + dirW[2] * dirW[2]);   // `out` is a rotation, normalised anyway
+    if (!(n > 1e-6) || !std::isfinite(n + pointW[0] + pointW[1] + pointW[2])) return false;
+    for (int k = 0; k < 3; ++k) dirW[k] /= n;
     return true;
 }
 // s11p: the near plane wanted now, game units (0: none; the game's own). Game thread (ct_frame.cpp ct_write_lens).
@@ -2613,6 +5148,8 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             // F8: the middle of everything seen so far, at once
             if (an.probing && an.probe.set) an.course.add(an.probe.lo, an.probe.hi);
             an.probing = an.gliding = false;
+            double oldP[3];  // s13c
+            std::memcpy(oldP, an.p, sizeof oldP);
             double toad[3];
             if (toad_point(toad)) {  // session 8h: onto Captain Toad
                 std::memcpy(an.p, toad, sizeof toad);
@@ -2624,6 +5161,12 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 std::memcpy(an.p, want, sizeof want);
             }
             say("put back (F8)", &an.course);
+            if (g_recentreGlide.load(std::memory_order_relaxed)) {  // s13c: glide (1 s) to the new anchor instead of the jump
+                double tgt[3];
+                std::memcpy(tgt, an.p, sizeof tgt);
+                std::memcpy(an.p, oldP, sizeof oldP);
+                glideTo(tgt[0], tgt[1], tgt[2]);
+            }
         } else if (!an.set || (why && !an.probing)) {
             if (!an.set) {
                 std::memcpy(an.p, want, sizeof want);
@@ -2750,7 +5293,8 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             }
             g_gameFrame.table[1] = (-g_layout.table[1] * g_reach.load() + height_offset()) * (1.0 - lift);  // s10d
             // session 8k: and at the HUD panel's distance during the close-up
-            g_gameFrame.table[2] = -(g_layout.table[0] * g_reach.load() * (1.0 - lift) + (g_layout.hud[0] + 0.05) * lift);
+            g_gameFrame.table[2] = -(g_layout.table[0] * g_reach.load() * (1.0 - lift) + (g_layout.hud[0] + 0.05) * lift) + g_panZ.load() * (1.0 - lift);  // s13l: + the grab's pan
+            g_gameFrame.table[0] = g_panX.load() * (1.0 - lift);  // s13l
         }
         if (an.gliding) {
             const double u = double(g_gameFrames - an.glideStart) / 60.0;
@@ -3009,7 +5553,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     }
     for (float o : out)
         if (!std::isfinite(o)) return 0;
-    if (g_fpOn.load(std::memory_order_relaxed) && g_fpHeadFwdFrame != g_gameFrames) {  // s12f (g_drivenMutex is held)
+    if (g_fpOn.load(std::memory_order_relaxed) && g_fpHeadFwdFrame != g_gameFrames) {  // s12f (g_drivenMutex is held); s13o: first person only again
         const double fx = -double(out[8]), fy = -double(out[9]), fz = -double(out[10]);
         const double n = std::sqrt(fx * fx + fy * fy + fz * fz);
         if (n > 1e-6) {
@@ -3017,6 +5561,10 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             g_fpHeadFwd[1] = fy / n;
             g_fpHeadFwd[2] = fz / n;
             g_fpHeadFwdFrame = g_gameFrames;
+            for (int k = 0; k < 12; ++k) g_cartAimFrame.out[k] = double(out[k]);   // s13n
+            for (int k = 0; k < 9; ++k) g_cartAimFrame.rot[k] = rot[k];
+            for (int k = 0; k < 3; ++k) g_cartAimFrame.head[k] = head[k];
+            g_cartAimFrame.units = f.unitsPerMetre;
         }
     }
     // Plan B: the same View from each eye's own place and turn (the rule above with the eye for the head)
@@ -3255,6 +5803,25 @@ void ct_xr_shutdown() {
     ctwd::stop();
 }
 
+// s13k: input_sdl.cpp update(), every poll, before the virtual pad is merged: the SDL pads' RT
+void ct_xr_sdl_rt(float rt) { g_sdlRt.store(rt, std::memory_order_relaxed); }
+
+// s13f: input_sdl.cpp update() (present loop thread, every poll): the Frame controllers as one more pad. False: nothing pressed / not live
+// (CT_VR_XRPAD=0, not FOCUSED, no sync for 100 ms). A button pressed since the last read counts once even if already released.
+bool ct_xr_virtual_pad(float* d) {
+    if (!g_xrpadOn) return false;
+    std::lock_guard<std::mutex> l(g_padShared.m);
+    if (!g_padShared.live || std::chrono::steady_clock::now() - g_padShared.stamp > std::chrono::milliseconds(100)) {
+        std::fill(std::begin(g_padShared.pend), std::end(g_padShared.pend), false);
+        return false;
+    }
+    for (int p = 0; p < input_map::kPadCount; ++p) {
+        d[p] = g_padShared.pend[p] ? std::fmax(g_padShared.cur[p], 1.0f) : g_padShared.cur[p];
+        g_padShared.pend[p] = false;
+    }
+    return true;
+}
+
 // vulkan/surfaces.cpp latch_aspect (render thread, frame boundary): the shape of the game's screen-sized
 // render targets. With head tracking each eye's picture covers the eye's frustum, about as tall as it is
 // wide; in the game's 16:9 targets its pixels were 1.8 times taller than wide, so everything the game
@@ -3284,16 +5851,61 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
         if (g_cartOn.exchange(false)) LOG("[ct cart] camera off: VR is not running");
         return;
     }
+    if (g_vrMenu) {  // s13a: a quick tap of Minus (under 0.4 s) opens the Settings overlay; the game never sees Minus (input.h kMinus 0x0004)
+        static bool was = false;
+        static std::chrono::steady_clock::time_point t0;
+        const bool down = (*buttons & 0x0004u) != 0;
+        if (overlay::is_open()) {
+            was = false;
+        } else if (down && !was) {
+            was = true;
+            t0 = std::chrono::steady_clock::now();
+        } else if (!down && was) {
+            was = false;
+            const double held = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (held < 0.4) {
+                vr_logf("[ct menu] Minus tap (%.2f s): opening Settings", held);
+                overlay::set_open(true);
+            }
+        }
+        *buttons &= ~0x0004u;
+    }
+    {   // s13n: the mine-cart ride in pointer mode: Frame RT (> 0.5) = the game's A (input.h kA 0x8000; CT_VR_CART_AIM_BIT=<hex>), ZR hidden. The Xbox pad is untouched.
+        static bool rideLogged = false, aLogged = false;
+        static const uint32_t abit = [] { const char* e = std::getenv("CT_VR_CART_AIM_BIT"); const unsigned long v = e && *e ? std::strtoul(e, nullptr, 16) : 0; return v ? uint32_t(v) : 0x8000u; }();
+        const bool view = g_fpOn.load() || g_cartOn.load();
+        const bool ride = view && ct_truck_active();
+        const int mode = g_cartAimMode.load();
+        const bool fpRide = ride && g_fpOn.load();   // s13o: the override (beam, RT = A, no touch) only in first person
+        g_cartPtrRide.store(fpRide && mode == 2);
+        if (ride) {
+            if (!rideLogged) {
+                rideLogged = true;
+                LOG("[ct cart aim] ride: mode %s, view %s%s", mode == 2 ? "pointer" : mode == 1 ? "gaze" : "game", g_fpOn.load() ? "FP" : "3rd",
+                    !fpRide ? " (3rd person: the game's own aim)" : mode == 2 ? " (Frame RT = A, no touch, beam shows)" : "");
+            }
+            if (mode == 2 && fpRide && g_xrpadOn) {
+                const float rt = g_frameRt.load(std::memory_order_relaxed);
+                if (rt > 0.3f) *buttons &= ~0x40u;
+                if (rt > 0.5f) {
+                    *buttons |= abit;
+                    if (!aLogged) { aLogged = true; LOG("[ct cart aim] first Frame RT -> A (VPAD bit 0x%04X) this ride", abit); }
+                }
+            }
+        } else {
+            rideLogged = aLogged = false;
+        }
+    }
     const bool pressed = (*buttons & 0x00040000u) != 0;  // input.h kStickL: the left stick pressed in
     static bool told = false;
     if (!told) {
         told = true;
         LOG("[ct follow] CT_VR_TOAD_FOLLOW %s (follow starts %s; L3 tap toggles; dead zone %.0f units, time constant %.2f s); "
             "[ct height] CT_VR_PAD_HEIGHT %s (R1 raise view / course down, L1 lower view / course up, 0.3 m/s; offset %+.2f m)",
-            g_followAllowed ? "on" : "off", g_followOn.load() ? "on" : "off", g_followDead, g_followTau, g_padHeight ? "on" : "off",
+            g_followAllowed ? "on" : "off", g_followOn.load() ? "on" : "off", g_followDead.load(), g_followTau.load(), g_padHeight ? "on" : "off",
             g_heightOffset.load());
         LOG("[ct follow] height follow %s (CT_VR_FOLLOW_HEIGHT; time constant %.2f s, dead zone %.0f units)",
-            g_followHeight.load() ? "on" : "off", g_followHeightTau, g_followHeightDead);
+            g_followHeight.load() ? "on" : "off", g_followHeightTau.load(), g_followHeightDead.load());
         LOG("[ct fp] CT_VR_FP %s (L2 toggles first person in a course; L1/R1 there = eye down/up (30..200, kept in save/ct_vr_fp.txt); Toad's eye %.0f units, player's eye %.2f m if no floor space, "
             "units override %.1f, smoothing %.2f, forward %.0f units)",
             g_fpAllowed ? "on" : "off", g_fpEye.load(), g_fpPlayerEye, g_fpUnitsEnv, g_fpSmooth, g_fpForward);
@@ -3301,7 +5913,7 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
             "%.0f deg/s, up/down size off; L1/R1 = eye height; FP (L2) overrides)", g_cartMode ? "path" : "off", g_cartChaseAsked ? " ('chase' asked: not written)" : "",
             g_cartYawTau, g_cartStickSpeed);
         LOG("[ct touch] CT_VR_TOUCH_CURSOR %s (hold ZR: right stick moves the cursor, the pad's bottom button or L1 = touch; speed %.2f picture widths/s, "
-            "cursor drawn %.1f m in front of the head; recentre at each ZR press %s; head follow %.2f)", g_touchCursor ? "on" : "off", g_touchSpeed,
+            "cursor drawn %.1f m in front of the head; recentre at each ZR press %s; head follow %.2f)", g_touchCursor.load() ? "on" : "off", g_touchSpeed.load(),
             g_touchDepth, g_touchRecentre ? "on" : "off", g_touchFollow);
     }
     {  // s11o: hold ZR (kZR 0x40) = cursor mode: the right stick moves the cursor, the touch button (A) held = touch. The game sees none of the three.
@@ -3314,7 +5926,16 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::fmin(std::chrono::duration<double>(now - last).count(), 0.05);
         last = now;
-        if (g_touchCursor && (*buttons & 0x40u) != 0) {
+        bool zrCur = (*buttons & 0x40u) != 0;
+        if (zrCur && !g_xrpadCursor && g_xrpadOn && g_sdlRt.load(std::memory_order_relaxed) <= 0.3f) {  // s13k: ZR from the Frame only
+            zrCur = false;
+            static auto lastSup = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+            if (g_touchCursor && !wasOn && now - lastSup >= std::chrono::seconds(5)) {
+                lastSup = now;
+                LOG("[ct xrpad] R2 cursor start suppressed: the RT is the Frame's (CT_VR_XRPAD_CURSOR=0)");
+            }
+        }
+        if (g_touchCursor && zrCur) {
             if (!wasOn) {
                 abit = touch_button_bit();
                 havePrev = false;
@@ -3353,8 +5974,8 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
                 const float m = std::fabs(x);
                 return m < 0.15f ? 0.0f : std::copysign((m - 0.15f) / 0.85f, x);
             };
-            g_curU = float(std::fmin(1.0, std::fmax(0.0, double(g_curU.load()) + dead(*rx) * g_touchSpeed * dt)));
-            g_curV = float(std::fmin(1.0, std::fmax(0.0, double(g_curV.load()) - dead(*ry) * g_touchSpeed * dt)));
+            g_curU = float(std::fmin(1.0, std::fmax(0.0, double(g_curU.load()) + dead(*rx) * g_touchSpeed.load() * dt)));
+            g_curV = float(std::fmin(1.0, std::fmax(0.0, double(g_curV.load()) - dead(*ry) * g_touchSpeed.load() * dt)));
             *buttons &= ~(0x40u | 0x20u | abit);  // s11q: L1 too: it is the touch now, not the eye/height button
             *rx = 0.0f;
             *ry = 0.0f;
@@ -3495,6 +6116,13 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
 // hle/system_stubs.cpp VPADRead (game thread; every read, repeated ones too), after ct_xr_pad. s11o: in cursor mode the touch is the cursor's
 // (down while the touch button is held), in the same 0..1 top-left GamePad-picture space the mouse uses; otherwise the mouse's is left alone.
 void ct_xr_touch(bool* touch, float* tx, float* ty) {
+    if (g.running && g_cartPtrRide.load(std::memory_order_relaxed)) return;   // s13n: pointer aim during the ride: no touch from the laser or the cursor
+    if (g.running && g_laserOn && g_lasVis.load()) {  // s13g: the laser: down while the trigger is held inside the picture
+        *touch = g_lasDown.load();
+        *tx = g_lasU.load();
+        *ty = g_lasV.load();
+        return;
+    }
     if (!g.running || !g_touchCursor || !g_curOn.load()) return;
     *touch = g_curDown.load();
     *tx = g_curU.load();

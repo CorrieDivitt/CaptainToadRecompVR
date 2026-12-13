@@ -660,6 +660,12 @@ void checkpoint_vulkan_caches() {
     std::lock_guard<std::recursive_mutex> lk(g_exec_mutex);
     host::with_autorelease_pool([] { gfxvk::save_renderer_caches(); });
 }
+// s13a (Captain Toad VR menu): run fn on the calling thread with the render thread caught up and g_exec_mutex held
+void ct_with_render_idle(void (*fn)()) {
+    render_sync();
+    std::lock_guard<std::recursive_mutex> lk(g_exec_mutex);
+    host::with_autorelease_pool(fn);
+}
 void shutdown_vulkan_caches() {
     // The background saver may be waiting for g_exec_mutex. Join before locking.
     gfxvk::disable_background_renderer_caches();
