@@ -32,6 +32,7 @@
 #include "pass.h"
 #include "rendering_path.h"
 #include "stereo.h"
+#include "texpack.h"  // s14r
 #include "../hdr.h"
 #include "serial_pipelines.h"
 #include "bc_decoder_choice.h"
@@ -3594,6 +3595,7 @@ void swap() {
     // async disk snapshots, non-cache/retired images and driver allocations.
   }
   latch_res_scale();
+  texpack_frame();  // s14r: the frame boundary after flush(): the switch, finished texture-pack reads (renderer stream, eye 0)
   if(perf_enabled()) {
     ++swapPhaseTiming[4].count;
     swapPhaseTiming[4].ns+=std::chrono::duration_cast<std::chrono::nanoseconds>(

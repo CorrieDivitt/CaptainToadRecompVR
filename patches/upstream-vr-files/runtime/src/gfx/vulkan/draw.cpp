@@ -1806,7 +1806,14 @@ struct SubmissionDescriptorCache {
 // attachment without a feedback-loop extension. Snapshot before rendering.
 // Separate stage/unit slots preserve every descriptor selected for one draw.
 constexpr uint32_t kFeedbackUnitsPerStage = 16;
-constexpr VkDeviceSize kFeedbackRetainedBudget = 128ull << 20;
+// Captain Toad VR s14g: CT_VR_FEEDBACK_MB sets the budget (MiB, 16..4096); default 1024 since s14h (upstream: 128; our eye images did not fit, key-door lag).
+const VkDeviceSize kFeedbackStartBudget = [] {
+  const char* e = std::getenv("CT_VR_FEEDBACK_MB");
+  const long v = e && *e ? std::atol(e) : 1024;
+  return VkDeviceSize(v < 16 ? 16 : v > 4096 ? 4096 : v) << 20;
+}();
+// s14j: a variable now: the performance preset (ct_xr_host.cpp) sets it through ct_set_feedback_budget_mb (below); the start value is as before
+std::atomic<VkDeviceSize> g_feedbackBudget{kFeedbackStartBudget};
 struct FeedbackScratch {
   Surface surface;
   VkDevice device = VK_NULL_HANDLE;
@@ -1815,6 +1822,11 @@ struct FeedbackScratch {
 // per stereo eye: each eye's command stream reuses only its own copies (stereo.h)
 std::array<std::array<FeedbackScratch, kFeedbackUnitsPerStage * 2>, 2> feedbackScratchEyes;
 VkDeviceSize feedbackRetainedBytes = 0;
+// s14j: the budget left; 0 when the budget was lowered below what is kept (the unsigned difference would wrap round and allow anything)
+inline VkDeviceSize feedback_room() {
+  const VkDeviceSize b = g_feedbackBudget.load(std::memory_order_relaxed);
+  return b > feedbackRetainedBytes ? b - feedbackRetainedBytes : 0;
+}
 // the draw (R.drawCount while it is prepared) that last used each retained slot
 std::array<std::array<uint64_t, kFeedbackUnitsPerStage * 2>, 2> feedbackUseDrawEyes = [] {
   std::array<std::array<uint64_t, kFeedbackUnitsPerStage * 2>, 2> a;
@@ -1935,7 +1947,7 @@ VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
   }
   static const bool reuse = [] {
     const char* e = std::getenv("WWHD_VK_REUSE_FEEDBACK_IMAGES");
-    return e && !std::strcmp(e, "1");
+    return !(e && !std::strcmp(e, "0"));  // Captain Toad VR s14h: on by default (upstream: opt-in outside stereo); 0 = off
   }();
   // Stereo retains allocations, never snapshot contents: every use still copies
   // the source. Compatibility includes extent, format, aspects, mips and layers.
@@ -1993,6 +2005,29 @@ VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
     make_feedback_image(temporary, *source);
     // debug: WWHD_VK_FEEDBACK_ALLOC_LOG=1 reports feedback image creations every 120 frames
     static const bool allocLog = getenv("WWHD_VK_FEEDBACK_ALLOC_LOG") != nullptr;
+    if (allocLog) {  // s14g: one line for each frame with 8 or more creations (written at the next creation in a later frame)
+      static uint64_t burstFrame = ~uint64_t{0}, burst = 0, burstNoSlot = 0, burstOver = 0, lines = 0;
+      if (R.frame != burstFrame) {
+        if (burst >= 8 && lines < 60) {
+          ++lines;
+          LOG("[ct feedback] frame %llu: %llu copies created (%llu without a slot, %llu over the budget of %llu MiB), retained %.1f MiB",
+              (unsigned long long)burstFrame, (unsigned long long)burst, (unsigned long long)burstNoSlot,
+              (unsigned long long)burstOver, (unsigned long long)(g_feedbackBudget.load(std::memory_order_relaxed) >> 20), feedbackRetainedBytes / 1048576.0);
+        }
+        burstFrame = R.frame;
+        burst = burstNoSlot = burstOver = 0;
+      }
+      ++burst;
+      if (!slot) ++burstNoSlot;
+      VkMemoryRequirements need{};
+      vkGetImageMemoryRequirements(R.device, temporary.image, &need);
+      if (slot && need.size > feedback_room()) ++burstOver;
+      if (burst == 8 && lines < 60)
+        LOG("[ct feedback] frame %llu, 8th copy: %ux%u fmt %d aspect %u mips %u, %.1f MiB, unit %u, %s stage, stereo mode %d, eye %d",
+            (unsigned long long)R.frame, source->extent.width, source->extent.height, int(source->fmt.pixel),
+            unsigned(source->aspect), source->mips, need.size / 1048576.0, unit, vertex ? "vertex" : "pixel",
+            int(stereo::frame.mode), stereoEye);
+    }
     if (allocLog) {
       static uint64_t creates = 0, unslotted = 0, overBudget = 0, lastFrame = 0;
       ++creates;
@@ -2008,13 +2043,13 @@ VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
       if (slot) {
         VkMemoryRequirements rq{};
         vkGetImageMemoryRequirements(R.device, temporary.image, &rq);
-        if (rq.size > kFeedbackRetainedBudget - feedbackRetainedBytes) ++overBudget;
+        if (rq.size > feedback_room()) ++overBudget;
       }
     }
     if (slot) {
       VkMemoryRequirements requirements{};
       vkGetImageMemoryRequirements(R.device, temporary.image, &requirements);
-      if (requirements.size <= kFeedbackRetainedBudget - feedbackRetainedBytes) {
+      if (requirements.size <= feedback_room()) {
         slot->surface = std::move(temporary);
         temporary = {};
         slot->device = R.device;
@@ -2926,6 +2961,11 @@ ContinuedReason continued_reason(uint32_t prim) {
   return kContinued;
 }
 } // namespace
+// Captain Toad VR s14j (ct_xr_host.cpp, performance preset): the picture-copy budget in MiB (16..4096); 0 = the start value (CT_VR_FEEDBACK_MB or 1024).
+// Copies already kept stay until they are replaced; only new ones are held to the new budget.
+void ct_set_feedback_budget_mb(unsigned mb) {
+  g_feedbackBudget.store(mb ? (VkDeviceSize(mb < 16 ? 16 : mb > 4096 ? 4096 : mb) << 20) : kFeedbackStartBudget, std::memory_order_relaxed);
+}
 VkDescriptorSet texture_stage_smoke_bind(const uint32_t* registers,
     VkDescriptorSetLayout layout, uint32_t textureCount) {
   if (textureCount > LATTE_NUM_MAX_TEX_UNITS)

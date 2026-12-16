@@ -1583,6 +1583,635 @@ extern "C" void hook_021D01E0(Cpu* c) {
     if (f_021D01E0_orig) f_021D01E0_orig(c);
 }
 
+// s14c: the headlamp follows the head in first person (CT_VR_FP_LAMP: default 2 since s14f; 0 = off, 1 = the drawn light only,
+// 2 = the drawn light and the gameplay query). 023E501C (r3 joint connector, r4 &position, r5 &quaternion x,y,z,w, r6 &scale) is the pose
+// of a light's joint. The spot light update 023AE190 calls it with LR 0x023AE230 (the drawn light, with its wall ray); the gameplay query
+// 023A29E4 calls it through 023E4748 with LR 0x023A2AA8. The light direction is minus the quaternion's Y axis (02323414: Y = (2(xy-zw),
+// 1-2(x^2+z^2), 2(yz+xw))). After the original, in first person, when r3 is the headlamp connector (L+0x28) of the current player model M
+// (keeper [M+0x6C]: count +0, array of lights +8; L+0x24 = name; the name is the Shift-JIS string of the headlamp, as in
+// InitPrePassLight.byml), the quaternion at r5 is turned by the shortest rotation so that minus its Y axis is the head direction.
+// Position and scale stay. The beam effect (0226B874, matrix at M+0xD4) is only logged. Other lights (BoxLight, SpotLightPatroller)
+// have another connector and are not touched.
+extern "C" __attribute__((weak)) void f_023E501C_orig(Cpu* c);
+namespace {
+struct LampLog {
+    int lines = 0, notFound = 0, cntDrawn = 0, cntQuery = 0;
+    PbClock::time_point last{};
+    bool started = false;
+} g_lamp;
+bool lamp_range(uint32_t a) {   // a guest address that may be read (as okAddr in hook_021D01E0, without the alignment)
+    return (a >= mem::kRuntimeStart && a < mem::kRuntimeEnd - 16) || (a >= mem::kMem1 && a < mem::kMem1 + mem::kMem1Size - 16) || pb_guest(a);
+}
+bool lamp_name_ok(uint32_t p) {
+    static const uint8_t sjis[12] = {0x83, 0x77, 0x83, 0x62, 0x83, 0x68, 0x83, 0x89, 0x83, 0x43, 0x83, 0x67};
+    static const uint8_t utf8[18] = {0xE3, 0x83, 0x98, 0xE3, 0x83, 0x83, 0xE3, 0x83, 0x89, 0xE3, 0x83, 0xA9, 0xE3, 0x82, 0xA4, 0xE3, 0x83, 0x88};
+    if (!lamp_range(p) || !lamp_range(p + 24)) return false;
+    bool a = true, b = true;
+    for (int i = 0; i < 12 && a; ++i) a = ld8(p + i) == sjis[i];
+    if (a) return ld8(p + 12) == 0;
+    for (int i = 0; i < 18 && b; ++i) b = ld8(p + i) == utf8[i];
+    return b && ld8(p + 18) == 0;
+}
+// the headlamp connector (L+0x28) of the current player's model; 0 when not found. *Mout = the model (0 if not reached).
+uint32_t lamp_find(uint32_t* Mout) {
+    *Mout = 0;
+    const uint32_t A = g_toad_pick_actor;
+    if (!pb_guest(A)) return 0;
+    const uint32_t H = ld32(A + 0xF4);
+    if (!(pb_guest(H) && ld32(H) == 0x100794E4u && ld32(H + 4) == 0x10079554u)) return 0;
+    const uint32_t arr = ld32(H + 0x14), idx = ld32(H + 0x18);
+    if (!pb_guest(arr) || idx > 15) return 0;
+    const uint32_t M = ld32(arr + 4 * idx);
+    if (!pb_guest(M)) return 0;
+    *Mout = M;
+    const uint32_t K = ld32(M + 0x6C);
+    if (!pb_guest(K)) return 0;
+    const uint32_t n = ld32(K), a = ld32(K + 8);
+    if (n == 0 || n > 32 || !pb_guest(a)) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t L = ld32(a + 4 * i);
+        if (pb_guest(L) && lamp_name_ok(ld32(L + 0x24))) return ld32(L + 0x28);
+    }
+    return 0;
+}
+// the light's direction from a quaternion (x, y, z, w; need not be exactly unit): minus its Y axis, normalised. False when the quaternion is bad.
+bool lamp_dir(const double* q, double* d) {
+    const double n = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (!(n > 1e-6) || !std::isfinite(n)) return false;
+    const double x = q[0] / n, y = q[1] / n, z = q[2] / n, w = q[3] / n;
+    d[0] = -2.0 * (x * y - z * w);
+    d[1] = -(1.0 - 2.0 * (x * x + z * z));
+    d[2] = -2.0 * (y * z + x * w);
+    return true;
+}
+double lamp_angle(const double* a, const double* b) {
+    double dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    dot = dot > 1.0 ? 1.0 : dot < -1.0 ? -1.0 : dot;
+    return std::acos(dot) * 180.0 / 3.14159265358979323846;
+}
+// ---- s14e ----
+int lamp_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("CT_VR_FP_LAMP");
+        const int v = e && *e ? std::atoi(e) : 2;   // s14f: on by default (locked in by the owner)
+        const int m = v <= 0 ? 0 : v == 1 ? 1 : 2;
+        LOG("[ct lamp] CT_VR_FP_LAMP=%d (0 off, 1 the drawn light, 2 the drawn light and the gameplay query)", m);
+        return m;
+    }();
+    return mode;
+}
+// s14e (mode 2): the gameplay of the lamp is decided by the player's "FlashRange" hit sensor (radius 400), which sits at the body offset (-50, 200, 500); the lamp
+// handler 0224878C runs only for objects overlapping it. Sensor = element of the actor's keeper [A+0x4C] (+4 count, +8 array of sensors; 0237CC08 adds one, 0237B6DC
+// fills it: +0 name pointer, +0x2C owner, +0x30 pointer to the position, +0x38..0x40 local offset). 0237B838 sets the world position (+8, +0xC, +0x10) = *(+0x30) + R * offset
+// (0251155C: rows of the matrix at A+0x1D8, row stride 0x10). We rewrite the local offset so that R * offset = (-50, 200, 500) turned to the head's yaw.
+const float kFlashOrig[3] = {-50.0f, 200.0f, 500.0f};
+struct FlashState {
+    uint32_t actor = 0, keeper = 0, sensor = 0;
+    int nameAt = 0;
+    bool written = false;
+    unsigned long long lastFrame = 0;
+    unsigned writes = 0, mismatch = 0, matrixOdd = 0, headBad = 0, flatBad = 0, notFound = 0;
+    double want[3] = {0, 0, 0}, act[3] = {0, 0, 0};
+    int logs = 0;
+} g_flash;
+struct FrontLog {   // the Boo facing test's front vector (hook_0233B11C)
+    unsigned calls[3] = {0, 0, 0}, mine[3] = {0, 0, 0}, over[3] = {0, 0, 0};
+    double body[3] = {0, 0, 0}, head[3] = {0, 0, 0};
+    bool have = false;
+} g_front;
+bool flash_name_ok(uint32_t p) {
+    static const char n[] = "FlashRange";   // sizeof 11: with the terminator
+    if (!lamp_range(p) || !lamp_range(p + 16)) return false;
+    for (int i = 0; i < 11; ++i) if (ld8(p + i) != uint8_t(n[i])) return false;
+    return true;
+}
+uint32_t flash_find(uint32_t A, uint32_t* keeperOut, int* nameAt) {   // the FlashRange sensor of actor A, 0 if none
+    if (!pb_guest(A)) return 0;
+    const uint32_t K = ld32(A + 0x4C);
+    if (!pb_guest(K)) return 0;
+    const uint32_t n = ld32(K + 4), arr = ld32(K + 8);
+    if (n == 0 || n > 64 || !pb_guest(arr)) return 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t S = ld32(arr + 4 * i);
+        if (!pb_guest(S) || !pb_guest(S + 0x48) || ld32(S + 0x2C) != A) continue;
+        for (int at = 0; at <= 4; at += 4)
+            if (flash_name_ok(ld32(S + at))) { *keeperOut = K; *nameAt = at; return S; }
+    }
+    return 0;
+}
+bool flash_matrix(uint32_t A, double r[3][3]) {   // rows of the 3x4 matrix at A+0x1D8 (row stride 0x10)
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            const float v = u32_as_f32(ld32(A + 0x1D8 + 16 * i + 4 * j));
+            if (!std::isfinite(v) || std::fabs(v) > 1e4f) return false;
+            r[i][j] = double(v);
+        }
+    return true;
+}
+bool flash_inv(const double a[3][3], double o[3][3], double* det) {
+    const double d = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    *det = d;
+    if (!std::isfinite(d) || std::fabs(d) < 1e-9) return false;
+    o[0][0] = (a[1][1] * a[2][2] - a[1][2] * a[2][1]) / d; o[0][1] = (a[0][2] * a[2][1] - a[0][1] * a[2][2]) / d; o[0][2] = (a[0][1] * a[1][2] - a[0][2] * a[1][1]) / d;
+    o[1][0] = (a[1][2] * a[2][0] - a[1][0] * a[2][2]) / d; o[1][1] = (a[0][0] * a[2][2] - a[0][2] * a[2][0]) / d; o[1][2] = (a[0][2] * a[1][0] - a[0][0] * a[1][2]) / d;
+    o[2][0] = (a[1][0] * a[2][1] - a[1][1] * a[2][0]) / d; o[2][1] = (a[0][1] * a[2][0] - a[0][0] * a[2][1]) / d; o[2][2] = (a[0][0] * a[1][1] - a[0][1] * a[1][0]) / d;
+    return true;
+}
+void flash_mul(const double m[3][3], const double* v, double* o) {
+    for (int i = 0; i < 3; ++i) o[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2];
+}
+// put the original offset back, only if the actor, keeper, sensor and the name are still what we wrote to
+void flash_restore(const char* why) {
+    FlashState& f = g_flash;
+    if (!f.written) return;
+    f.written = false;
+    bool ok = pb_guest(f.actor) && ld32(f.actor + 0x4C) == f.keeper && pb_guest(f.keeper) && pb_guest(f.sensor) && pb_guest(f.sensor + 0x48) && ld32(f.sensor + 0x2C) == f.actor &&
+              flash_name_ok(ld32(f.sensor + f.nameAt));
+    if (ok) {
+        const uint32_t n = ld32(f.keeper + 4), arr = ld32(f.keeper + 8);
+        bool in = false;
+        if (n > 0 && n <= 64 && pb_guest(arr)) for (uint32_t i = 0; i < n && !in; ++i) in = ld32(arr + 4 * i) == f.sensor;
+        ok = in;
+    }
+    if (ok) for (int k = 0; k < 3; ++k) st32(f.sensor + 0x38 + 4 * k, f32_as_u32(kFlashOrig[k]));
+    if (f.logs < 30 && g_lamp.lines < 300) {
+        ++f.logs; ++g_lamp.lines;
+        LOG("[ct lamp] s14e: FlashRange sensor offset %s (%s); actor 0x%08X sensor 0x%08X", ok ? "restored to (-50, 200, 500)" : "NOT restored (actor, keeper or sensor changed)", why, f.actor, f.sensor);
+    }
+}
+// on the drawn-light call: the sensor's local offset so that the world offset is (-50,200,500) turned to the head's yaw
+void flash_update(uint32_t A) {
+    FlashState& f = g_flash;
+    double h[3];
+    if (!(ct_vr_fp_head_forward && ct_vr_fp_head_forward(h))) { ++f.headBad; return; }
+    const double hn = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]), hfl = std::sqrt(h[0] * h[0] + h[2] * h[2]);
+    if (!(hn > 1e-6) || !std::isfinite(hn)) { ++f.headBad; return; }
+    if (hfl / hn < 0.1) { ++f.flatBad; return; }   // looking (nearly) straight up or down: the offset stays as it is
+    uint32_t K = 0;
+    int at = 0;
+    const uint32_t S = flash_find(A, &K, &at);
+    if (!S) { ++f.notFound; return; }
+    if (f.written && (f.sensor != S || f.actor != A)) flash_restore("sensor or actor changed");
+    double R[3][3], Ri[3][3], det = 0;
+    if (!flash_matrix(A, R) || !flash_inv(R, Ri, &det) || std::fabs(det) < 0.01 || std::fabs(det) > 100.0) { ++f.matrixOdd; return; }   // scale is handled by the inverse, but not a crazy one
+    const double bf = std::sqrt(R[0][2] * R[0][2] + R[2][2] * R[2][2]);
+    if (!(bf > 0.2)) { ++f.matrixOdd; return; }
+    const uint32_t pos = ld32(S + 0x30);
+    if (!pb_guest(pos) || !pb_guest(pos + 0x10)) { ++f.notFound; return; }
+    double cur[3], exp0[3];
+    for (int k = 0; k < 3; ++k) cur[k] = double(u32_as_f32(ld32(S + 0x38 + 4 * k)));
+    flash_mul(R, cur, exp0);
+    const double sp[3] = {double(u32_as_f32(ld32(S + 8))), double(u32_as_f32(ld32(S + 0xC))), double(u32_as_f32(ld32(S + 0x10)))};
+    const double pp[3] = {double(u32_as_f32(ld32(pos))), double(u32_as_f32(ld32(pos + 4))), double(u32_as_f32(ld32(pos + 8)))};
+    for (int k = 0; k < 3; ++k) f.act[k] = sp[k] - pp[k];
+    {   // the matrix at A+0x1D8 must be the one the game turns the offset with: the sensor's world offset from its last update should look like R * (its offset)
+        double d2 = 0, e2 = 0;
+        for (int k = 0; k < 3; ++k) { d2 += (f.act[k] - exp0[k]) * (f.act[k] - exp0[k]); e2 += exp0[k] * exp0[k]; }
+        if (!std::isfinite(d2) || !(e2 > 1.0) || std::sqrt(d2) > 0.8 * std::sqrt(e2)) { ++f.mismatch; return; }
+    }
+    double O[3] = {double(kFlashOrig[0]), double(kFlashOrig[1]), double(kFlashOrig[2])}, W0[3];
+    flash_mul(R, O, W0);   // the body's own world offset
+    const double bx = R[0][2] / bf, bz = R[2][2] / bf, hx = h[0] / hfl, hz = h[2] / hfl;
+    const double c = bx * hx + bz * hz, s = bz * hx - bx * hz;   // turn about the vertical axis, body front -> head front (flat)
+    const double W[3] = {W0[0] * c + W0[2] * s, W0[1], -W0[0] * s + W0[2] * c}, *Wp = W;
+    double v[3];
+    flash_mul(Ri, Wp, v);
+    for (int k = 0; k < 3; ++k) if (!std::isfinite(v[k]) || std::fabs(v[k]) > 1e5) { ++f.matrixOdd; return; }
+    for (int k = 0; k < 3; ++k) st32(S + 0x38 + 4 * k, f32_as_u32(float(v[k])));
+    const bool first = !f.written || f.sensor != S;
+    f.actor = A; f.keeper = K; f.sensor = S; f.nameAt = at; f.written = true; f.lastFrame = g_ct_lens_frame;
+    for (int k = 0; k < 3; ++k) f.want[k] = W[k];
+    ++f.writes;
+    if (first && f.logs < 30 && g_lamp.lines < 300) {
+        ++f.logs; ++g_lamp.lines;
+        LOG("[ct lamp] s14e: FlashRange sensor 0x%08X (name at +%d) of actor 0x%08X: local offset (%.1f, %.1f, %.1f) -> (%.1f, %.1f, %.1f), world offset (%.1f, %.1f, %.1f) -> (%.1f, %.1f, %.1f) (body front -> head yaw)",
+            S, at, A, cur[0], cur[1], cur[2], v[0], v[1], v[2], W0[0], W0[1], W0[2], W[0], W[1], W[2]);
+    }
+}
+}  // namespace
+extern "C" void hook_023E501C(Cpu* c) {
+    const int mode = lamp_mode();
+    const uint32_t lr = c->lr, conn = c->r[3], quat = c->r[5];
+    if (f_023E501C_orig) f_023E501C_orig(c);
+    if (mode == 0) return;
+    const bool drawn = lr == 0x023AE230u, query = mode == 2 && lr == 0x023A2AA8u;
+    if (!drawn && !query) return;
+    if (!(ct_vr_fp_on && ct_vr_fp_on())) return;
+    const auto now = PbClock::now();
+    uint32_t M = 0;
+    const uint32_t lamp = lamp_find(&M);
+    if (!lamp) {
+        if (g_lamp.notFound < 20 && g_lamp.lines < 300 && (!g_lamp.started || now - g_lamp.last >= std::chrono::seconds(1))) {
+            ++g_lamp.notFound; ++g_lamp.lines;
+            LOG("[ct lamp] headlamp connector not found (actor 0x%08X, model 0x%08X, caller LR 0x%08X, r3 0x%08X)", g_toad_pick_actor, M, lr, conn);
+        }
+        return;
+    }
+    if (conn != lamp) return;   // another light (BoxLight, SpotLightPatroller, ...)
+    if (drawn && mode == 2) flash_update(g_toad_pick_actor);   // s14e: the FlashRange sensor follows the head's yaw
+    double hd[3] = {0, 0, 0}, gd[3] = {0, 0, 0}, ang = 0;
+    bool headOk = false, gameOk = false, wrote = false;
+    if (lamp_range(quat) && !(quat & 3)) {
+        double q[4];
+        for (int k = 0; k < 4; ++k) q[k] = double(u32_as_f32(ld32(quat + 4 * k)));
+        gameOk = lamp_dir(q, gd);
+        double h[3];
+        if (gameOk && ct_vr_fp_head_forward && ct_vr_fp_head_forward(h)) {
+            const double hn = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+            if (hn > 1e-6 && std::isfinite(hn)) { for (int k = 0; k < 3; ++k) hd[k] = h[k] / hn; headOk = true; }
+        }
+        if (headOk) {
+            const double dot = gd[0] * hd[0] + gd[1] * hd[1] + gd[2] * hd[2];
+            ang = lamp_angle(gd, hd);
+            double dq[4];   // the shortest rotation from gd to hd (x, y, z, w)
+            double ax[3] = {gd[1] * hd[2] - gd[2] * hd[1], gd[2] * hd[0] - gd[0] * hd[2], gd[0] * hd[1] - gd[1] * hd[0]};
+            if (dot < -0.999999) {   // opposite: any axis perpendicular to gd, a half turn
+                const double t[3] = {std::fabs(gd[0]) > 0.9 ? 0.0 : 1.0, std::fabs(gd[0]) > 0.9 ? 1.0 : 0.0, 0.0};
+                ax[0] = gd[1] * t[2] - gd[2] * t[1]; ax[1] = gd[2] * t[0] - gd[0] * t[2]; ax[2] = gd[0] * t[1] - gd[1] * t[0];
+                dq[3] = 0.0;
+            } else {
+                dq[3] = 1.0 + dot;
+            }
+            dq[0] = ax[0]; dq[1] = ax[1]; dq[2] = ax[2];
+            const double dn = std::sqrt(dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2] + dq[3] * dq[3]);
+            if (dn > 1e-9 && std::isfinite(dn) && ang > 1e-4) {
+                for (double& v : dq) v /= dn;
+                const double qn = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+                const double b[4] = {q[0] / qn, q[1] / qn, q[2] / qn, q[3] / qn};
+                double r[4];   // dq * b (Hamilton): the game's rotation first, then dq in world space
+                r[3] = dq[3] * b[3] - (dq[0] * b[0] + dq[1] * b[1] + dq[2] * b[2]);
+                r[0] = dq[3] * b[0] + b[3] * dq[0] + (dq[1] * b[2] - dq[2] * b[1]);
+                r[1] = dq[3] * b[1] + b[3] * dq[1] + (dq[2] * b[0] - dq[0] * b[2]);
+                r[2] = dq[3] * b[2] + b[3] * dq[2] + (dq[0] * b[1] - dq[1] * b[0]);
+                const double rn = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
+                if (rn > 1e-9 && std::isfinite(rn)) {
+                    for (int k = 0; k < 4; ++k) st32(quat + 4 * k, f32_as_u32(float(r[k] / rn)));
+                    wrote = true;
+                }
+            }
+        }
+    }
+    if (wrote || (headOk && ang <= 1e-4)) { if (drawn) ++g_lamp.cntDrawn; else ++g_lamp.cntQuery; }
+    if (!drawn || g_lamp.lines >= 300) return;   // one log line per second, on the drawn light's call
+    if (g_lamp.started && now - g_lamp.last < std::chrono::seconds(1)) return;
+    g_lamp.started = true;
+    g_lamp.last = now;
+    ++g_lamp.lines;
+    const uint32_t A = g_toad_pick_actor;
+    char beam[200] = "n/a";
+    if (M && pb_guest(M)) {
+        float bm[12];
+        bool ok = true;
+        for (int k = 0; k < 12; ++k) { bm[k] = u32_as_f32(ld32(M + 0xD4 + 4 * k)); ok = ok && std::isfinite(bm[k]); }
+        if (ok)
+            std::snprintf(beam, sizeof beam, "[%.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f]", double(bm[0]), double(bm[1]), double(bm[2]),
+                          double(bm[3]), double(bm[4]), double(bm[5]), double(bm[6]), double(bm[7]), double(bm[8]), double(bm[9]), double(bm[10]), double(bm[11]));
+    }
+    double after[3] = {0, 0, 0};
+    double resid = -1.0;
+    if (wrote) {
+        double q2[4];
+        for (int k = 0; k < 4; ++k) q2[k] = double(u32_as_f32(ld32(quat + 4 * k)));
+        if (lamp_dir(q2, after)) resid = lamp_angle(after, hd);
+    }
+    LOG("[ct lamp] game dir (%.3f, %.3f, %.3f), head dir %s(%.3f, %.3f, %.3f), angle %.1f deg, residual after %.2f deg; overridden in the last second: drawn %d, query %d; "
+        "A+298/299/29A = %u/%u/%u; beam matrix at M+0xD4 (3x4 as stored) %s",
+        gd[0], gd[1], gd[2], headOk ? "" : "NOT VALID ", hd[0], hd[1], hd[2], ang, resid, g_lamp.cntDrawn, g_lamp.cntQuery,
+        pb_guest(A) ? unsigned(ld8(A + 0x298)) : 0u, pb_guest(A) ? unsigned(ld8(A + 0x299)) : 0u, pb_guest(A) ? unsigned(ld8(A + 0x29A)) : 0u, beam);
+    g_lamp.cntDrawn = g_lamp.cntQuery = 0;
+}
+
+// s14e: the Boo's facing test. 0233B11C (r3 output: the player's front vector, 3 floats; r4 the actor) is called from about 205 places; Teresa's 020B4E14 compares it with the
+// direction to the Boo (>= 0.5) at LR 0x020B5198, 0x020B5B44 and 0x020B57E8. In first person, mode 2, for those three callers and the current player actor, the head's forward
+// vector, flattened to the horizontal plane and normalised, replaces it (not when the head looks nearly straight up or down: the game's value stays).
+extern "C" __attribute__((weak)) void f_0233B11C_orig(Cpu* c);
+extern "C" void hook_0233B11C(Cpu* c) {
+    const uint32_t out = c->r[3], actor = c->r[4], lr = c->lr;
+    if (f_0233B11C_orig) f_0233B11C_orig(c);
+    const int k = lr == 0x020B5198u ? 0 : lr == 0x020B5B44u ? 1 : lr == 0x020B57E8u ? 2 : -1;
+    if (k < 0) return;
+    ++g_front.calls[k];
+    if (lamp_mode() != 2 || !(ct_vr_fp_on && ct_vr_fp_on())) return;
+    if (!actor || actor != g_toad_pick_actor) return;
+    ++g_front.mine[k];
+    if (!out || (out & 3)) return;
+    double h[3];
+    if (!(ct_vr_fp_head_forward && ct_vr_fp_head_forward(h))) return;
+    const double hn = std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]), hfl = std::sqrt(h[0] * h[0] + h[2] * h[2]);
+    if (!(hn > 1e-6) || !std::isfinite(hn) || hfl / hn < 0.1) return;
+    for (int j = 0; j < 3; ++j) g_front.body[j] = double(u32_as_f32(ld32(out + 4 * j)));
+    g_front.head[0] = h[0] / hfl; g_front.head[1] = 0.0; g_front.head[2] = h[2] / hfl;
+    g_front.have = true;
+    for (int j = 0; j < 3; ++j) st32(out + 4 * j, f32_as_u32(float(g_front.head[j])));
+    ++g_front.over[k];
+}
+// s14n: ambient occlusion (AO) in both eyes. The game computes AO (02442540, view index r4) and uses it in the deferred lighting (02442C28, view index in r28) for view 0 only.
+// CT_VR_AO_EYES=1: in plan B's second run (view 1, the right eye) the AO pass runs as view 0, and the lighting binds the AO texture and selects the USING_SSAO variation as it does for view 0.
+// Default 0 = off: the three hooks pass straight to the original.
+namespace {
+bool ao_eyes() {
+    static const bool on = [] {
+        const char* e = std::getenv("CT_VR_AO_EYES");
+        const bool b = e && e[0] == '1';
+        LOG("[ct ao] CT_VR_AO_EYES=%d (1 = ambient occlusion also in view 1 of plan B's second run)", b ? 1 : 0);
+        return b;
+    }();
+    return on;
+}
+bool ao_active() { return g_pb_planb && g_pb_second; }
+bool ao_obj_on(uint32_t o) { return o >= 0x1000u && ld8(o + 0x1B8) != 0; }   // the game's own test (02442FDC / 02443440): byte +0x1B8 of the AO parameter object
+struct AoStats {
+    unsigned pass[2] = {0, 0}, varForced = 0, bindForced = 0, restored = 0;
+    int lines = 0;
+    bool started = false;
+    PbClock::time_point last{};
+    bool held = false;   // the lighting's r28 is shown as 0 until the call at 0x02443484
+};
+AoStats g_ao;
+}  // namespace
+extern "C" __attribute__((weak)) void f_02442540_orig(Cpu* c);
+extern "C" void hook_02442540(Cpu* c) {
+    if (!ao_eyes()) { if (f_02442540_orig) f_02442540_orig(c); return; }
+    const uint32_t view = c->r[4];
+    uint32_t o = c->r[3] >= 0x1000u ? ld32(c->r[3]) : 0;
+    o = o >= 0x1000u ? ld32(o + 0x68) : 0;
+    if (o) o = ld32(o + 0xA8);
+    const bool on = ao_obj_on(o);
+    const bool act = ao_active();
+    if (on && view < 2) ++g_ao.pass[view];
+    if (g_ao.lines < 200) {
+        const auto now = PbClock::now();
+        if (g_ao.lines < 5 || !g_ao.started || now - g_ao.last >= std::chrono::seconds(10)) {
+            g_ao.started = true;
+            g_ao.last = now;
+            ++g_ao.lines;
+            LOG("[ct ao] AO %s for this object, plan B second run %s; since the last line: AO passes view 0: %u, view 1: %u (run as view 0), USING_SSAO variation set for view 1: %u, "
+                "AO texture bound for view 1: %u (restored %u)",
+                on ? "ON" : "off", act ? "yes" : "no", g_ao.pass[0], g_ao.pass[1], g_ao.varForced, g_ao.bindForced, g_ao.restored);
+            g_ao.pass[0] = g_ao.pass[1] = g_ao.varForced = g_ao.bindForced = g_ao.restored = 0;
+        }
+    }
+    if (view == 1 && act) c->r[4] = 0;
+    if (f_02442540_orig) f_02442540_orig(c);
+}
+extern "C" __attribute__((weak)) void f_022E8418_orig(Cpu* c);
+extern "C" void hook_022E8418(Cpu* c) {
+    if (ao_eyes() && c->lr == 0x02443020u && c->r[28] == 1 && ao_active() && ao_obj_on(c->r[19]) && c->r[6] >= 0x1000u && c->r[21] >= 0x1000u) {
+        st32(c->r[6] + 0x1C, c->r[21]);   // the game's store at 02442FF0 (word [r1+0xDC] = r21), which it skips for view != 0
+        ++g_ao.varForced;
+    }
+    if (f_022E8418_orig) f_022E8418_orig(c);
+}
+extern "C" __attribute__((weak)) void f_022E5EF0_orig(Cpu* c);
+extern "C" void hook_022E5EF0(Cpu* c) {
+    if (!ao_eyes()) { if (f_022E5EF0_orig) f_022E5EF0_orig(c); return; }
+    const uint32_t lr = c->lr;
+    if (f_022E5EF0_orig) f_022E5EF0_orig(c);
+    if (lr == 0x02443440u) {
+        g_ao.held = false;
+        if (c->r[28] == 1 && ao_active() && ao_obj_on(c->r[19])) {   // the test at 02443440..0244344C: AO on, then r28 != 0 skips the bind
+            c->r[28] = 0;
+            g_ao.held = true;
+            ++g_ao.bindForced;
+        }
+    } else if (lr == 0x02443484u && g_ao.held) {
+        c->r[28] = 1;
+        g_ao.held = false;
+        ++g_ao.restored;
+    }
+}
+// s14o: "Background blur" (CT_VR_DOF; 1 = the game's blur, 0 = removed; default 0 in VR, 1 flat; the VR tab sets it through ct_frame_set_dof).
+// The depth-of-field pass (caller 0254E4C8: H1 0254BB50 then H2 0254BF60, one pair per view) makes a down-sized blurred copy with mips; the composite blends it in.
+// The game has its own full-size copy mode: 02548954(P) true (P = the view's DofParam object, [[r3+0x328] + 4 * (view & [r3+0x10])]). 02548954 is true when 02548920 is
+// (bytes P+0x8C, P+0x1C and word P+0x2D0 all set) and (byte P+0xCC set or int([P+0x11C]) == 0). With blur off, H1/H2 make it true for the duration of the original and
+// H3 gives the copy 1 mip, so the composite samples a sharp picture. P+0xCC / 0x1C / 0x8C are read as bytes, P+0x2D0 only tested (02548920), never dereferenced.
+namespace {
+std::atomic<bool> g_dofOn{true};
+bool dof_seed() {
+    static const bool v = [] {
+        const char* vr = std::getenv("CT_VR");
+        const bool inVr = vr && vr[0] == '1';
+        const char* e = std::getenv("CT_VR_DOF");
+        const bool expl = e && *e;
+        const bool on = expl ? e[0] == '1' : !inVr;
+        g_dofOn.store(on);
+        LOG("[ct dof] background blur at start: %s (%s)", on ? "ON, as the game ships" : "OFF, the distance stays sharp",
+            expl ? "CT_VR_DOF" : inVr ? "VR default, CT_VR_DOF=1 or the VR tab turns it on" : "flat default, CT_VR_DOF=0 turns it off");
+        return on;
+    }();
+    return v;
+}
+bool dof_ok(uint32_t a) { return a >= 0x10000000u && a < 0xE0000000u && !(a & 3); }
+struct DofState {
+    bool latch = true;    // blur on? decided at the first run of a frame (the second run of plan B uses it, so both eyes agree)
+    bool run = false;     // H1's original is running with the mode forced (arms H3)
+    bool pass = false;    // H1 forced this pass (H2 follows with the same P)
+    bool logAlloc = false;
+    uint32_t P = 0;
+    uint32_t seen[40] = {};
+    int nseen = 0;
+};
+DofState g_dof;
+struct DofSave { uint8_t b1c, b8c, bcc; uint32_t w; };
+void dof_force(uint32_t P, DofSave& s) {
+    s.b1c = ld8(P + 0x1C); s.b8c = ld8(P + 0x8C); s.bcc = ld8(P + 0xCC); s.w = ld32(P + 0x2D0);
+    st8(P + 0x1C, 1); st8(P + 0x8C, 1); st8(P + 0xCC, 1);
+    if (!s.w) st32(P + 0x2D0, 1);
+}
+void dof_restore(uint32_t P, const DofSave& s) {
+    st8(P + 0x1C, s.b1c); st8(P + 0x8C, s.b8c); st8(P + 0xCC, s.bcc); st32(P + 0x2D0, s.w);
+}
+bool dof_first(uint32_t P) {   // true the first time P is seen (up to 40 objects)
+    for (int i = 0; i < g_dof.nseen; ++i) if (g_dof.seen[i] == P) return false;
+    if (g_dof.nseen >= 40) return false;
+    g_dof.seen[g_dof.nseen++] = P;
+    return true;
+}
+}  // namespace
+void ct_frame_set_dof(bool on) {   // VR menu / settings.ini; any thread
+    (void)dof_seed();
+    if (g_dofOn.exchange(on) != on) LOG("[ct dof] background blur %s (VR tab)", on ? "ON, as the game ships" : "OFF, the distance stays sharp");
+}
+extern "C" __attribute__((weak)) void f_0254BB50_orig(Cpu* c);
+extern "C" void hook_0254BB50(Cpu* c) {
+    (void)dof_seed();
+    g_dof.pass = false;
+    if (!(g_pb_planb && g_pb_second)) g_dof.latch = g_dofOn.load(std::memory_order_relaxed);   // the second run of plan B keeps the first run's decision
+    if (g_dof.latch) { if (f_0254BB50_orig) f_0254BB50_orig(c); return; }
+    const uint32_t d = c->r[3], view = c->r[4];
+    uint32_t P = 0;
+    if (dof_ok(d)) {
+        const uint32_t n = ld32(d + 0x324), tab = ld32(d + 0x328);
+        uint32_t i = view & ld32(d + 0x10);
+        if (i >= n) i = 0;
+        if (dof_ok(tab)) P = ld32(tab + 4 * i);
+    }
+    if (!dof_ok(P)) { if (f_0254BB50_orig) f_0254BB50_orig(c); return; }
+    const bool lev = ldf32(P + 0x11C) > 0.0f;                       // level: 0 = no blur
+    const bool farOn = ld8(P + 0x1C) && lev, nearOn = ld8(P + 0x0C) && lev, edgeOn = ld8(P + 0x4C) != 0;   // s14p: far_enable, near_enable, vignetting blur
+    const bool first = dof_first(P | (farOn ? 1u : 0u) | (nearOn || edgeOn ? 2u : 0u));   // P is 4-aligned: its low bits carry the mode
+    if (first)
+        LOG("[ct dof] DofParam %08X (view %u): far blur %s, near blur %s, edge blur %s, level %.2f, haze %s, colour control %s -> %s", P, view, farOn ? "on" : "off", nearOn ? "on" : "off",
+            edgeOn ? "on" : "off", double(ldf32(P + 0x11C)), ld8(P + 0x8C) ? "on" : "off", ld8(P + 0x6C) ? "on" : "off", farOn || nearOn || edgeOn ? "sharp full-size copy (blur removed)" : "nothing to blur: the game's path, untouched");
+    if (!farOn && !nearOn && !edgeOn) { if (f_0254BB50_orig) f_0254BB50_orig(c); return; }
+    DofSave s;
+    dof_force(P, s);
+    g_dof.P = P; g_dof.pass = true; g_dof.run = true; g_dof.logAlloc = first;
+    if (f_0254BB50_orig) f_0254BB50_orig(c);
+    g_dof.run = false;
+    dof_restore(P, s);
+}
+extern "C" __attribute__((weak)) void f_0254BF60_orig(Cpu* c);
+extern "C" void hook_0254BF60(Cpu* c) {
+    if (g_dof.pass) {
+        g_dof.pass = false;
+        const uint32_t ctx = c->r[4];
+        const uint32_t P = ctx >= 0x10000u ? ld32(ctx + 0x0C) : 0;
+        if (P == g_dof.P && dof_ok(P)) {
+            DofSave s;
+            dof_force(P, s);
+            if (f_0254BF60_orig) f_0254BF60_orig(c);   // r3 (the return value) is the original's
+            dof_restore(P, s);
+            return;
+        }
+    }
+    if (f_0254BF60_orig) f_0254BF60_orig(c);
+}
+extern "C" __attribute__((weak)) void f_022F70A0_orig(Cpu* c);
+extern "C" void hook_022F70A0(Cpu* c) {   // the shared texture allocator: the check below is all other callers pay
+    if (c->lr == 0x0254B8CCu && g_dof.run) {   // the "dof_blur_mipmap" texture of 0254B644: r5 format, r6 width, r7 height, r8 mips
+        const uint32_t fmt = c->r[5], w = c->r[6], h = c->r[7], mips = c->r[8];
+        c->r[8] = 1;
+        if (g_dof.logAlloc) {
+            LOG("[ct dof] DofParam %08X: allocating the blur texture %ux%u format 0x%X, %u mip (the game asked for %u), about %u MB. If the game stops right after this line "
+                "the pool had no room for the full-size copy: start with CT_VR_DOF=1", g_dof.P, w, h, fmt, 1u, mips, unsigned((uint64_t(w) * h * 4) >> 20));
+            if (f_022F70A0_orig) f_022F70A0_orig(c);
+            const uint32_t t = c->r[3];
+            LOG("[ct dof] DofParam %08X: blur texture %08X, memory %08X (%s)", g_dof.P, t, dof_ok(t) ? ld32(t + 0x88) : 0u, dof_ok(t) && ld32(t + 0x88) ? "allocated" : "NOT allocated");
+            g_dof.logAlloc = false;
+            return;
+        }
+    }
+    if (f_022F70A0_orig) f_022F70A0_orig(c);
+}
+// s14e: the plan B pause detection (g_pb_paused) for ct_xr_host.cpp: D-pad down reaches the game while the game is paused.
+bool ct_vr_game_paused() { return g_pb_paused; }
+// s14e: every game frame (hook_02420F10). Puts the FlashRange offset back when it is no longer ours to keep, and writes the once-a-second proof line.
+void ct_lamp_tick() {
+    const int mode = lamp_mode();
+    if (mode != 2) return;
+    FlashState& f = g_flash;
+    const bool fp = ct_vr_fp_on && ct_vr_fp_on();
+    double h[3] = {0, 0, 1};
+    const bool headOk = fp && ct_vr_fp_head_forward && ct_vr_fp_head_forward(h);
+    if (f.written) {
+        const char* why = nullptr;
+        if (!fp) why = "first person ended";
+        else if (!headOk) why = "head direction not valid";
+        else if (g_toad_pick_actor != f.actor) why = "the player actor changed";
+        else if (g_ct_lens_frame - f.lastFrame >= 3) why = "the lamp light was not drawn for 3 game frames";
+        if (why) flash_restore(why);
+    }
+    if (!fp || g_lamp.lines >= 300) return;
+    static PbClock::time_point last{};
+    static bool started = false;
+    const auto now = PbClock::now();
+    if (started && now - last < std::chrono::seconds(1)) return;
+    started = true;
+    last = now;
+    ++g_lamp.lines;
+    const uint32_t A = g_toad_pick_actor;
+    double R[3][3];
+    const bool haveR = pb_guest(A) && flash_matrix(A, R);
+    const double bodyYaw = haveR ? std::atan2(R[0][2], R[2][2]) * 180.0 / 3.14159265358979323846 : 0.0;
+    const double headYaw = std::atan2(h[0], h[2]) * 180.0 / 3.14159265358979323846;
+    uint32_t K = 0;
+    int at = 0;
+    const uint32_t S = flash_find(A, &K, &at);
+    double rel[3] = {0, 0, 0}, loc[3] = {0, 0, 0};
+    if (S) {
+        const uint32_t pos = ld32(S + 0x30);
+        const bool pok = pb_guest(pos) && pb_guest(pos + 0x10);
+        for (int k = 0; k < 3; ++k) {
+            loc[k] = double(u32_as_f32(ld32(S + 0x38 + 4 * k)));
+            rel[k] = pok ? double(u32_as_f32(ld32(S + 8 + 4 * k))) - double(u32_as_f32(ld32(pos + 4 * k))) : 0.0;
+        }
+    }
+    const double dotBH = g_front.have ? g_front.body[0] * g_front.head[0] + g_front.body[1] * g_front.head[1] + g_front.body[2] * g_front.head[2] : 0.0;
+    LOG("[ct lamp] s14e: body yaw %.1f deg (matrix %s), head yaw %.1f deg%s; FlashRange sensor %s (0x%08X), local offset (%.1f, %.1f, %.1f), sensor position minus player position (%.1f, %.1f, %.1f), "
+        "wanted world offset (%.1f, %.1f, %.1f), offset %s; last second: sensor writes %u, skipped: head %u, near-vertical %u, not found %u, matrix odd %u, matrix mismatch %u; "
+        "front-vector queries (0233B11C) LR 020B5198: %u (player actor %u, replaced %u), LR 020B5B44: %u (%u, %u), LR 020B57E8: %u (%u, %u); last replaced: game front (%.3f, %.3f, %.3f), head front (%.3f, %.3f, %.3f), "
+        "dot %.3f (the direction to the Boo is made after the call: not readable here)",
+        bodyYaw, haveR ? "ok" : "unreadable", headYaw, headOk ? "" : " (NOT valid)", S ? "found" : "NOT found", S, loc[0], loc[1], loc[2], rel[0], rel[1], rel[2], f.want[0], f.want[1], f.want[2],
+        f.written ? "ours" : "the game's", f.writes, f.headBad, f.flatBad, f.notFound, f.matrixOdd, f.mismatch,
+        g_front.calls[0], g_front.mine[0], g_front.over[0], g_front.calls[1], g_front.mine[1], g_front.over[1], g_front.calls[2], g_front.mine[2], g_front.over[2],
+        g_front.body[0], g_front.body[1], g_front.body[2], g_front.head[0], g_front.head[1], g_front.head[2], dotBH);
+    f.writes = f.headBad = f.flatBad = f.notFound = f.matrixOdd = f.mismatch = 0;
+    for (int k = 0; k < 3; ++k) g_front.calls[k] = g_front.mine[k] = g_front.over[k] = 0;
+}
+
+// s14d: the blow button for the microphone lifts (CT_VR_MIC_BUTTON, CT_VR_MIC_POWER; runtime/ct_xr_host.cpp holds the button, D-pad down in a course).
+// 02451C54 (r3 the microphone object; returns the breath power in f1; LiftMike, through 021A8500: a lift starts above 80, speed grows with the power, max 35) and
+// 02451C2C (r3 -> the breath flag in r3; LiftMikeSlide, LiftMikeBlockRail). The byte at object+0x10 is set when the game has the microphone enabled in play;
+// when it is 0 nothing is changed (logged). Words at +0x10 and +0x14 are logged.
+extern "C" __attribute__((weak)) void f_02451C2C_orig(Cpu* c);
+extern "C" __attribute__((weak)) void f_02451C54_orig(Cpu* c);
+__attribute__((weak)) bool ct_vr_mic_blow(unsigned* id);   // ct_xr_host.cpp
+__attribute__((weak)) int ct_vr_mic_power();               // ct_xr_host.cpp
+namespace {
+struct MicLog {
+    int lines = 0;
+    unsigned hold = ~0u;             // the hold the counters belong to
+    bool seen[2] = {false, false};   // each getter logged in this hold
+    unsigned answered[2] = {0, 0}, unchanged[2] = {0, 0};
+    PbClock::time_point last{};
+} g_mic;
+// k: 0 = flag (02451C2C), 1 = power (02451C54). obj: r3 at entry. own: the game's own value. ret: what would be returned. True: replace the value.
+bool mic_handle(int k, uint32_t obj, unsigned id, double own, double ret) {
+    const auto now = PbClock::now();
+    if (g_mic.hold != id) {   // a new press
+        g_mic.hold = id;
+        g_mic.seen[0] = g_mic.seen[1] = false;
+        g_mic.answered[0] = g_mic.answered[1] = g_mic.unchanged[0] = g_mic.unchanged[1] = 0;
+        g_mic.last = now;
+    }
+    const bool ok = pb_guest(obj) && pb_guest(obj + 0x18);
+    const unsigned b10 = ok ? unsigned(ld8(obj + 0x10)) : 0u, w10 = ok ? ld32(obj + 0x10) : 0u, w14 = ok ? ld32(obj + 0x14) : 0u;
+    const bool en = ok && b10 != 0 && w14 != 0;   // s14e: the originals also need the pointer [r3+0x14]
+    if (en) ++g_mic.answered[k]; else ++g_mic.unchanged[k];
+    if (!g_mic.seen[k] && g_mic.lines < 150) {
+        g_mic.seen[k] = true;
+        ++g_mic.lines;
+        LOG("[ct mic] hold %u, first %s call: r3 0x%08X, byte +0x10 = %u, word +0x10 = 0x%08X, word +0x14 = 0x%08X, game's own value %.3f, %s %.3f", id,
+            k ? "power (02451C54)" : "flag (02451C2C)", obj, b10, w10, w14, own, en ? "returned" : "enable byte 0, [r3+0x14] 0 or r3 unreadable: UNCHANGED, would have returned", ret);
+    }
+    if (now - g_mic.last >= std::chrono::seconds(1) && g_mic.lines < 150) {
+        ++g_mic.lines;
+        LOG("[ct mic] hold %u, last second: flag getter answered %u (left unchanged %u), power getter answered %u (left unchanged %u)", id, g_mic.answered[0],
+            g_mic.unchanged[0], g_mic.answered[1], g_mic.unchanged[1]);
+        g_mic.answered[0] = g_mic.answered[1] = g_mic.unchanged[0] = g_mic.unchanged[1] = 0;
+        g_mic.last = now;
+    }
+    return en;
+}
+}  // namespace
+extern "C" void hook_02451C2C(Cpu* c) {
+    const uint32_t obj = c->r[3];
+    if (f_02451C2C_orig) f_02451C2C_orig(c);
+    unsigned id = 0;
+    if (!ct_vr_mic_blow || !ct_vr_mic_blow(&id)) return;
+    const double own = double(c->r[3] & 0xFFu);
+    if (mic_handle(0, obj, id, own, 1.0)) c->r[3] = 1;
+}
+extern "C" void hook_02451C54(Cpu* c) {
+    const uint32_t obj = c->r[3];
+    if (f_02451C54_orig) f_02451C54_orig(c);
+    unsigned id = 0;
+    if (!ct_vr_mic_blow || !ct_vr_mic_blow(&id)) return;
+    const double own = c->f[1].ps0, power = ct_vr_mic_power ? double(ct_vr_mic_power()) : 0.0;
+    if (mic_handle(1, obj, id, own, double(float(power)))) { c->f[1].ps0 = double(float(power)); c->f[1].ps1 = c->f[1].ps0; }
+}
+
 // s12r: screen wipes (course start circle, clear, miss, fades). Pane::CalculateMtx (EUR v16 024CC1EC, r3 pane) runs for every
 // drawn pane every frame: after the original, a pane named WinCircle00/01, WinCircle, WinCircleDemo, WinMiss (window panes) or
 // PicWipeFade (the full-screen fade picture) has its 4 corners in layout space recorded (global matrix 3x4 row-major at +0x48 applied
@@ -1591,6 +2220,7 @@ extern "C" void hook_021D01E0(Cpu* c) {
 // Of the wipe panes drawn in one game frame the one with the largest area is kept; the render side (ct_xr_host.cpp) fills each eye
 // outside its quad. CT_VR_WIPE_FILL=0 off (also off without CT_VR=1). The hook's cost: a range check, one 4-byte read and a compare
 // per pane; only the 3 first-letter patterns read on.
+__attribute__((weak)) int ct_vr_flat_picture();   // s14a: ct_xr_host.cpp; 1 flat, 0 tracked, -1 not known yet
 extern "C" __attribute__((weak)) void f_024CC1EC_orig(Cpu* c);
 namespace {
 struct WipeRec {
@@ -1603,10 +2233,135 @@ struct WipeRec {
 };
 std::mutex g_wipe_mu;
 WipeRec g_wipe_cur, g_wipe_pub;  // cur: the game frame being drawn; pub: the last complete game frame's
+// s14a: VR only; CT_VR_WIPE_FADE_SCALE (default 20, 1 = off): PicWipeFade's own scale, written before CalculateMtx (absolute value each call)
+bool wl_vr() {
+    static const bool v = [] { const char* e = std::getenv("CT_VR"); return e && e[0] == '1'; }();
+    return v;
+}
+float wl_fade_scale() {
+    static const float s = [] {
+        const char* e = std::getenv("CT_VR_WIPE_FADE_SCALE");
+        const float v = e && *e ? float(std::atof(e)) : 20.0f;
+        return std::isfinite(v) && v > 0.0f ? v : 20.0f;
+    }();
+    return s;
+}
+// s14a: the log of the wipe panes (log only; nothing here feeds the fill). Game thread only (hook_024CC1EC, hook_02420F10), under a mutex anyway.
+struct WlPane {
+    const char* name;
+    bool active = false, seen = false;
+    unsigned long long last = 0, start = 0, lastLog = 0;
+    int alpha = 0, logs = 0, frames = 0;
+    float m3 = 0, lastLogM3 = 0;
+};
+constexpr int kWlDetail = 4;   // the first four are logged in detail; the window panes only say whether they are live
+std::mutex g_wl_mu;
+WlPane g_wl[9] = {{"PicCurtainBase"}, {"PicFilterT"}, {"PicFilterB"}, {"PicWipeFade"}, {"WinCircle00"}, {"WinCircle01"}, {"WinCircle"}, {"WinCircleDemo"}, {"WinMiss"}};
+int g_wl_flat = -1;   // the picture kind at the last log line while a detail pane was live
+bool wl_log_on() {
+    static const bool v = wl_vr() && !([] { const char* e = std::getenv("CT_VR_WIPE_LOG"); return e && e[0] == '0'; }());
+    return v;
+}
+int wl_flat_now() { return ct_vr_flat_picture ? ct_vr_flat_picture() : -1; }
+const char* wl_flat_str(int f) { return f == 1 ? "flat" : f == 0 ? "tracked" : "unknown"; }
+bool wl_live(const WlPane& e, unsigned long long f) { return e.seen && f - e.last < 10; }
+void wl_others(char* buf, size_t n, int self, unsigned long long f) {
+    buf[0] = 0;
+    size_t len = 0;
+    for (int j = 0; j < 9; ++j) {
+        if (j == self || !wl_live(g_wl[j], f)) continue;
+        const int w = std::snprintf(buf + len, n - len, "%s%s", len ? "," : "", g_wl[j].name);
+        if (w < 0 || size_t(w) >= n - len) break;
+        len += size_t(w);
+    }
+    if (!len) std::snprintf(buf, n, "none");
+}
+void wl_pane(uint32_t pane) {
+    char name[24];
+    for (int i = 0; i < 23; ++i) name[i] = char(ld8(pane + 0x80 + i));
+    name[23] = 0;
+    int idx = -1;
+    for (int j = 0; j < 9; ++j) if (std::strcmp(g_wl[j].name, name) == 0) { idx = j; break; }
+    if (idx < 0) return;
+    const unsigned long long f = g_ct_lens_frame;
+    std::lock_guard<std::mutex> lock(g_wl_mu);
+    WlPane& e = g_wl[idx];
+    if (idx >= kWlDetail) { e.seen = true; e.last = f; return; }
+    const int alpha = ld8(pane + 0x46);
+    const float m3 = u32_as_f32(ld32(pane + 0x48 + 4 * 3)), m7 = u32_as_f32(ld32(pane + 0x48 + 4 * 7));
+    const bool start = !e.active;
+    if (start || (idx == 0 && f - e.lastLog >= 10 && std::fabs(m3 - e.lastLogM3) > 0.001f && e.logs < 10)) {
+        const int flat = wl_flat_now();
+        char others[160];
+        wl_others(others, sizeof others, idx, f);
+        if (start) {
+            const uint32_t mat = ld32(pane + 0xA4);
+            char mb[40] = "n/a";
+            if (pb_guest(mat))
+                std::snprintf(mb, sizeof mb, "%02X%02X%02X%02X/%02X%02X%02X%02X", ld8(mat), ld8(mat + 1), ld8(mat + 2), ld8(mat + 3),
+                              ld8(mat + 4), ld8(mat + 5), ld8(mat + 6), ld8(mat + 7));
+            LOG("[ct wipelog] START %s frame %llu picture %s alpha %d origin 0x%02X m[3] %.2f m[7] %.2f size %.1f x %.1f material +0/+4 %s; other wipe panes live: %s",
+                name, f, wl_flat_str(flat), alpha, ld8(pane + 0x47), double(m3), double(m7), double(u32_as_f32(ld32(pane + 0x3C))),
+                double(u32_as_f32(ld32(pane + 0x40))), mb, others);
+            e.active = true; e.start = f; e.logs = 0; e.frames = 0;
+            if (g_wl_flat == -1) g_wl_flat = flat;
+        } else {
+            LOG("[ct wipelog] MOVE %s frame %llu picture %s alpha %d m[3] %.2f (was %.2f) m[7] %.2f", name, f, wl_flat_str(flat), alpha, double(m3),
+                double(e.lastLogM3), double(m7));
+            ++e.logs;
+        }
+        e.lastLog = f; e.lastLogM3 = m3;
+    }
+    if (!e.seen || e.last != f) ++e.frames;
+    e.seen = true; e.last = f; e.alpha = alpha; e.m3 = m3;
+}
+// every game frame (hook_02420F10, after the frame counter moved): the END lines and the flat / tracked change line
+void wl_tick() {
+    if (!wl_log_on()) return;
+    const unsigned long long f = g_ct_lens_frame;
+    std::lock_guard<std::mutex> lock(g_wl_mu);
+    bool any = false;
+    for (int j = 0; j < kWlDetail; ++j) {
+        WlPane& e = g_wl[j];
+        if (!e.active) continue;
+        if (f - e.last >= 10) {
+            e.active = false;
+            LOG("[ct wipelog] END %s: last frame %llu, last alpha %d, last m[3] %.2f, %d game frames seen, picture now %s", e.name, e.last, e.alpha,
+                double(e.m3), e.frames, wl_flat_str(wl_flat_now()));
+        } else {
+            any = true;
+        }
+    }
+    if (!any) { g_wl_flat = -1; return; }
+    const int flat = wl_flat_now();
+    if (flat < 0 || flat == g_wl_flat) return;
+    char others[160];
+    wl_others(others, sizeof others, -1, f);
+    if (g_wl_flat != -1) LOG("[ct wipelog] picture changed: %s -> %s at frame %llu (wipe panes live: %s)", wl_flat_str(g_wl_flat), wl_flat_str(flat), f, others);
+    g_wl_flat = flat;
+}
 }  // namespace
+void ct_wipelog_tick() { wl_tick(); }
 extern "C" void hook_024CC1EC(Cpu* c) {
     const uint32_t pane = c->r[3];
+    // s14a: cheap test first (first 4 characters of the name: "PicW", "PicC", "PicF", "WinC", "WinM"); only VR
+    uint32_t w0pre = 0;
+    if (wl_vr() && pb_guest(pane)) {
+        w0pre = ld32(pane + 0x80);
+        if (w0pre == 0x50696357u) {   // "PicW": PicWipeFade exactly -> scale it before the game computes its matrix
+            static const char want[12] = {'P', 'i', 'c', 'W', 'i', 'p', 'e', 'F', 'a', 'd', 'e', 0};
+            bool is = true;
+            for (int i = 4; i < 12 && is; ++i) is = ld8(pane + 0x80 + i) == uint8_t(want[i]);
+            const float s = wl_fade_scale();
+            if (is && s != 1.0f) {
+                st32(pane + 0x34, f32_as_u32(s));
+                st32(pane + 0x38, f32_as_u32(s));
+                st8(pane + 0x44, uint8_t(ld8(pane + 0x44) | 0x10));   // dirty: CalculateMtx recomputes (024CC4C8: bit 0x10 cleared, scale read from +0x34/+0x38)
+            }
+        }
+    }
     if (f_024CC1EC_orig) f_024CC1EC_orig(c);
+    if ((w0pre == 0x50696357u || w0pre == 0x50696343u || w0pre == 0x50696346u || w0pre == 0x57696E43u || w0pre == 0x57696E4Du) && wl_log_on()) wl_pane(pane);   // s14a: log only
     (void)pb_menu_seed();
     const bool on = g_wipeOn.load(std::memory_order_relaxed);  // s13e: live
     if (!on || !pb_guest(pane)) return;
@@ -1637,11 +2392,16 @@ extern "C" void hook_024CC1EC(Cpu* c) {
     for (int k = 0; k < 4; ++k) a2 += r.cr[2 * k] * r.cr[2 * ((k + 1) & 3) + 1] - r.cr[2 * ((k + 1) & 3)] * r.cr[2 * k + 1];
     r.area = std::fabs(a2);
     if (w0 == 0x50696357u) {  // the fade picture
-        static const unsigned rgb = [] {
-            const char* e = std::getenv("CT_VR_WIPE_PIC_COLOR");
-            return e && *e ? unsigned(std::strtoul(e, nullptr, 16)) : 0u;
-        }();
-        r.col[0] = int(rgb >> 16 & 255); r.col[1] = int(rgb >> 8 & 255); r.col[2] = int(rgb & 255);
+        // s14a: live colour from the picture's material ([pane+0xA4] -> +4 RGB); CT_VR_WIPE_PIC_COLOR overrides; a bad pointer: black
+        static const char* const envRgb = [] { const char* e = std::getenv("CT_VR_WIPE_PIC_COLOR"); return e && *e ? e : nullptr; }();
+        if (envRgb) {
+            const unsigned rgb = unsigned(std::strtoul(envRgb, nullptr, 16));
+            r.col[0] = int(rgb >> 16 & 255); r.col[1] = int(rgb >> 8 & 255); r.col[2] = int(rgb & 255);
+        } else {
+            const uint32_t mat = ld32(pane + 0xA4);
+            if (pb_guest(mat))
+                for (int k = 0; k < 3; ++k) r.col[k] = ld8(mat + 4 + k);
+        }
     } else {
         const uint32_t fr = ld32(pane + 0xD0);
         const uint32_t mat = pb_guest(fr) ? ld32(fr + 4) : 0;
@@ -1841,10 +2601,13 @@ extern "C" void hook_02297CCC(Cpu* c) {
     g_pb_outer = 0;
 }
 
+void ct_wipelog_tick();   // s14a: defined with hook_024CC1EC
 extern "C" void hook_02420F10(Cpu* c) {
     ct_planb_frame();  // plan B, build 1: the Insert key and the 3-second line
     if (ct_xr_game_frame) ct_xr_game_frame();  // the eyes for this game frame's camera
     ++g_ct_lens_frame;
+    ct_wipelog_tick();   // s14a: END lines of the wipe log (log only)
+    ct_lamp_tick();      // s14e: FlashRange offset restore + proof line
     if ((g_ct_lens_wanted[0] > 0 || g_ct_lens_saved[0].object || g_ct_lens_saved[1].object) &&
         g_ct_lens_frame - g_ct_lens_driven > 30)
         ct_lens_restore("no camera driven by the headset for 30 frames", true);

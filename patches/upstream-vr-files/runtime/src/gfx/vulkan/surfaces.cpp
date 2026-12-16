@@ -28,6 +28,7 @@
 #include "gx2_texture_regs.h"
 #include "runtime.h"
 #include "dynres.h"
+#include "texpack.h"  // s14r
 #include "../display_modes.h"
 #include <algorithm>
 #include <array>
@@ -842,6 +843,7 @@ void create_surface_image(Surface* s, bool forRendering, VkExtent3D explicitExte
 }
 void destroy_surface_image(Surface* s) {
     if (!s) return;
+    texpack_released(s);  // s14r: its pending read and its replacement
     s->nonInvalidateArm = true;  // s11m
     if (s->mipChain) { destroy_surface_image(s->mipChain.get()); s->mipChain.reset(); }
     if (!s->spares.empty()) release_spares(s);
@@ -875,6 +877,7 @@ VkImageView layer_view(Surface* s,uint32_t layer) {
 }
 VkImageView sampled_texture_view(Surface* s,const uint32_t* texWords) {
     if(!s||!s->image||!texWords)exception_report::raise("Vulkan sampled view requires a surface and texture descriptor");
+    if(g_texpack_use&&s->replacement&&s->replacement->image&&!s->gpuWritten)s=s->replacement.get();  // s14r: same type, layers and format; its own image, mips and views
     Latte::LATTE_SQ_TEX_RESOURCE_WORD0_N w0;Latte::LATTE_SQ_TEX_RESOURCE_WORD4_N w4;
     memcpy(&w0,texWords,4);memcpy(&w4,texWords+4,4);
     auto dim=w0.get_DIM();VkImageViewType type;
@@ -1711,6 +1714,7 @@ void upload_surface(Surface* s) {
     }
     transition_image(s,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     s->contentHash=hash;s->writeSeq=next_write_seq();s->dirty=false;s->nonInvalidateArm=false;++g_stat_uploads;++g_surface_epoch;  // s11m
+    texpack_uploaded(s,ranges[0].first,ranges[0].second);  // s14r: drops an old replacement; looks the new content up in the pack
     if (ut.on) { ut.uploaded = true; s->lastUploadFrame = R.frame; }  // s11l
 }
 void clear_color(const uint32_t*,uint32_t cb,const float rgba[4]) {

@@ -59,6 +59,8 @@ struct Surface {
  // images of other recent scales kept for the next change (only their image fields are used; surfaces.cpp)
  float dyn=1;
  std::vector<std::shared_ptr<Surface>> spares;
+ // s14r (texpack.h): a larger picture from the texture pack that stands in for this texture when it is sampled
+ std::shared_ptr<Surface> replacement; uint64_t packKey=0;
 };
 struct SurfaceDesc { uint32_t addr=0,mipAddr=0,width=0,height=0,slices=1,pitch=0,mips=1,format=0,dim=1,tileMode=0,swizzle=0; bool isDepth=false; };
 struct Screen {

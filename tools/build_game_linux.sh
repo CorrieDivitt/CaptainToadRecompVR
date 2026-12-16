@@ -14,7 +14,8 @@
 # Environment:
 #   CT_GEN       generated game code (default: build/gen, from tools/recompile.py)
 #   CT_DEPS      optional folder holding glslang-src, sdl3-src, zlib-src and lz4-src (git checkouts of the
-#                versions upstream/cmake pins); empty downloads the pinned sources
+#                versions upstream/cmake pins), and zstd-src and ct_openxr_sdk-src when present (the OpenXR
+#                loader is built on Linux too since s14l); empty downloads the pinned sources
 #   JOBS, PYTHON
 set -eu
 task_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -32,7 +33,8 @@ done
 # Strict HLE stops at the first missing import; foreign-guest mode keeps Wind Waker HD addresses out.
 task_flags='-DCT_DIAGNOSTIC_STRICT_HLE=1 -DCT_FOREIGN_GUEST=1'
 task_extra=
-for task_source in fast_mutex.cpp mcp.cpp reference_hle.cpp ct_frame.cpp ct_prompts.cpp; do
+# s14l: the same list as build_game_windows.ps1 (ct_uniform_dump, ct_stereo and ct_xr_host are the VR host)
+for task_source in fast_mutex.cpp mcp.cpp reference_hle.cpp ct_frame.cpp ct_prompts.cpp ct_uniform_dump.cpp ct_stereo.cpp ct_xr_host.cpp; do
     task_extra="$task_extra${task_extra:+;}$task_root/runtime/$task_source"
 done
 set -- -S "$task_root/upstream" -B "$task_build" -G Ninja \
@@ -42,6 +44,9 @@ set -- -S "$task_root/upstream" -B "$task_build" -G Ninja \
 if [ -n "${CT_DEPS:-}" ]; then
     set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_GLSLANG=$CT_DEPS/glslang-src" "-DFETCHCONTENT_SOURCE_DIR_SDL3=$CT_DEPS/sdl3-src" \
         "-DFETCHCONTENT_SOURCE_DIR_ZLIB=$CT_DEPS/zlib-src" "-DFETCHCONTENT_SOURCE_DIR_LZ4=$CT_DEPS/lz4-src"
+    [ -d "$CT_DEPS/zstd-src" ] && set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_ZSTD=$CT_DEPS/zstd-src"
+    [ -d "$CT_DEPS/ct_openxr_sdk-src" ] && set -- "$@" "-DFETCHCONTENT_SOURCE_DIR_CT_OPENXR_SDK=$CT_DEPS/ct_openxr_sdk-src"
+    :
 fi
 cmake "$@"
 cmake --build "$task_build" --target wwhd --parallel "$jobs"

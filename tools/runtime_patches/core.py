@@ -75,7 +75,8 @@ REPLACEMENTS['../CMakeLists.txt'] = [
     # same pinned OpenXR-SDK release the reference fetches for its Quest host (cmake/OpenXR.cmake)
     ('target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n',
      'target_sources(wwhd PRIVATE ${CT_EXTRA_SOURCES})\n'
-     'if(WIN32 AND NOT ANDROID)\n'
+     '# s14l: Windows and desktop Linux (the Steam Frame is arm64 Linux); Android has its own host (cmake/OpenXR.cmake)\n'
+     'if((WIN32 OR (UNIX AND NOT APPLE)) AND NOT ANDROID)\n'
      '  include(FetchContent)\n'
      '  set(BUILD_TESTS OFF CACHE BOOL "" FORCE)\n'
      '  set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)\n'

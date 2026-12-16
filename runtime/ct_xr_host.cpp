@@ -40,6 +40,10 @@
 #include "overlay/hostui.h"        // s13b
 #include "overlay/extensions.h"    // s13c
 #include "overlay/widgets.h"       // s13c
+#include "dynres.h"                // s14j
+#include "render_prof.h"           // s14j: thread_cpu_ns
+namespace gfxvk { void ct_set_texpack(bool on); bool ct_texpack_on(); bool ct_texpack_present(); }  // s14s: texpack.cpp
+namespace gfxvk { void ct_set_feedback_budget_mb(unsigned mb); }  // s14j: draw.cpp (0 = back to the start value)
 #include <functional>
 #include <string>
 __attribute__((weak)) void ct_frame_set_shake(bool);  // s13c: ct_frame.cpp
@@ -48,7 +52,9 @@ __attribute__((weak)) void ct_frame_set_tips(bool);  // s13e: ct_frame.cpp
 __attribute__((weak)) void ct_frame_set_wipe(bool);
 __attribute__((weak)) void ct_frame_set_hud(float, float);
 __attribute__((weak)) void ct_frame_set_wide(float);
+__attribute__((weak)) void ct_frame_set_dof(bool);  // s14o: ct_frame.cpp
 #include "input.h"                  // s13b: host_controller_values
+#include "rumble.h"                 // s14b: host_level (thread-safe)
 #define XR_USE_GRAPHICS_API_VULKAN
 #include <vulkan/vulkan.h>
 #include <openxr/openxr.h>
@@ -348,8 +354,12 @@ namespace {
 // Both eyes as the runtime reports them (poses in the seated space) and the frustum each is drawn with.
 struct EyeView {
     XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}};
-    XrFovf fov{};
+    XrFovf fov{};      // the frustum the picture was DRAWN with (the game's lens)
+    XrFovf ofov{};     // s14k: the frustum of the image the output pass made (the cropped part of the picture); valid when hasO
+    bool hasO = false;
 };
+// s14k: the field of view an eye image is submitted with and every pixel position in it is worked out with (the drawn one unless the output pass cropped)
+inline const XrFovf& out_fov(const EyeView& e) { return e.hasO ? e.ofov : e.fov; }
 struct ViewSet {
     bool valid = false;
     EyeView eye[2];
@@ -374,6 +384,10 @@ struct Host {
     std::vector<XrSwapchainImageVulkan2KHR> images[2];
     uint32_t width = 1920, height = 1080;
     uint32_t pictureWidth = 0, pictureHeight = 0;  // the game picture's size the eye images were made for
+    bool outActive = false;                         // s14k: the eye images were made at the output pass's size (not the picture's)
+    XrSwapchain shownSwap[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};  // s14q: the swapchains and size of the picture the frame loop shows (ct_xr_submitted sets them with g.shown)
+    uint32_t shownW = 0, shownH = 0;
+    double cropUV[2][4] = {{0, 0, 1, 1}, {0, 0, 1, 1}};  // s14k: the part of each eye's picture in its image: u0, v0, u1, v1 (0..1); written per picture before the extras
     VkFormat format = VK_FORMAT_UNDEFINED;
     bool swapchainsFailed = false;
     bool acquired[2]{false, false};        // render thread: an image waits for its release
@@ -429,6 +443,20 @@ bool env_off(const char* name) {
 }
 const bool g_headTracking = !env_off("CT_VR_HEAD");
 const bool g_vrMenu = !env_off("CT_VR_MENU");            // s13a: 0: no Minus tap, no pause, no panel (all as before)
+// s14j CT_VR_LENS_MARGIN: how much wider than the headset's own view (the shared frustum, current_frame) the game draws; 1.1 = a tenth
+// more, as before. Range 1.0 .. 1.2. Everything else (the eyes' frustum of a picture, the wipe fills, the hands, the touch picking)
+// reads the lens that is built from it, so this is the only place that holds the number.
+double lens_margin() {
+    static const double m = [] {
+        const char* e = std::getenv("CT_VR_LENS_MARGIN");
+        if (!e || !*e) return 1.1;
+        const double v = std::atof(e);
+        const double c = std::isfinite(v) ? std::min(1.2, std::max(1.0, v)) : 1.1;
+        vr_logf("[ct vr] CT_VR_LENS_MARGIN=%s: the game draws %.3f times the headset's view%s", e, c, c != v ? " (limited to 1.0 .. 1.2)" : "");
+        return c;
+    }();
+    return m;
+}
 const bool g_menuPanel = !env_off("CT_VR_MENU_PANEL");   // s13a: 0: Minus tap pauses and unpauses, but no panel is drawn or shown
 constexpr uint32_t kMenuW = 1280, kMenuH = 720;          // s13a
 // s13b: the menu panel's distance in metres (game thread writes, XR frame thread reads), 0.5..4.0
@@ -1123,6 +1151,88 @@ bool grab_step(const float* grip, float* v, XrTime t) {
     return true;
 }
 
+// ---- s14b: the game's rumble in the VR controllers. CT_VR_HAPTICS (default 1; 0: no action, nothing suggested), CT_VR_HAPTICS_STRENGTH (default 1.0, 0..1).
+const bool g_hapWanted = !env_off("CT_VR_HAPTICS");
+std::atomic<float> g_hapStrength{[] {
+    const char* e = std::getenv("CT_VR_HAPTICS_STRENGTH");
+    const float v = e && *e ? float(std::atof(e)) : 1.0f;
+    return std::isfinite(v) ? std::fmin(std::fmax(v, 0.0f), 1.0f) : 1.0f;
+}()};
+XrAction g_hapAct = XR_NULL_HANDLE;   // vibration output, subaction paths left + right
+bool g_hapBound = false;              // at least one profile accepted the haptic bindings
+struct HapState {   // XR thread (frame loop); hap_stop may also run at shutdown, after the frame thread
+    bool on = false;
+    float last = 0, peak = 0;
+    std::chrono::steady_clock::time_point start{}, lastSend{};
+    int logs = 0, errs = 0;
+} g_hap;
+void hap_log_end(const char* why) {
+    if (g_hap.logs >= 40) return;
+    ++g_hap.logs;
+    vr_logf("[ct haptics] end after %.0f ms, peak %.2f (%s)", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_hap.start).count(), double(g_hap.peak), why);
+}
+void hap_stop(const char* why) {
+    if (!g_hap.on) return;
+    g_hap.on = false;
+    if (g_hapAct && g.session) {
+        for (int h = 0; h < 2; ++h) {
+            XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+            hi.action = g_hapAct;
+            hi.subactionPath = g_handPath[h];
+            const XrResult r = xrStopHapticFeedback(g.session, &hi);
+            if (XR_FAILED(r) && g_hap.errs++ < 5) vr_logf("[ct haptics] xrStopHapticFeedback failed: %s", result_text(r));
+        }
+    }
+    hap_log_end(why);
+}
+// s14q: the A/B comparison's feedback: 1 pulse = ON, 2 short pulses = OFF (both hands). The game thread asks (g_abPulse), the XR thread (hap_step) sends.
+std::atomic<int> g_abPulse{0};
+void ab_pulse_step() {
+    const int req = g_abPulse.exchange(0);   // s14t: 1 = ON: right controller, 2 = OFF: left controller
+    if (!req) return;
+    const float s = g_hapStrength.load(std::memory_order_relaxed);
+    if (!(s > 0.001f)) return;   // strength 0 = vibration off
+    {
+        const int h = req == 1 ? 1 : 0;   // g_handPath: 0 left, 1 right
+        XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+        hi.action = g_hapAct;
+        hi.subactionPath = g_handPath[h];
+        XrHapticVibration hv{XR_TYPE_HAPTIC_VIBRATION};
+        hv.duration = 200000000;   // 200 ms
+        hv.frequency = XR_FREQUENCY_UNSPECIFIED;
+        hv.amplitude = std::fmax(0.6f, s);
+        const XrResult r = xrApplyHapticFeedback(g.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&hv));
+        if (XR_FAILED(r) && g_hap.errs++ < 5) vr_logf("[ct haptics] xrApplyHapticFeedback(ab pulse, %s) failed: %s", h ? "right" : "left", result_text(r));
+    }
+}
+// once per XR frame, after a good xrSyncActions while FOCUSED
+void hap_step() {
+    if (!g_hapAct || !g_hapBound) return;
+    ab_pulse_step();   // s14q
+    float lvl = rumble::host_level(1000000 / 60) * g_hapStrength.load(std::memory_order_relaxed);
+    lvl = std::isfinite(lvl) ? std::fmin(std::fmax(lvl, 0.0f), 1.0f) : 0.0f;
+    const auto now = std::chrono::steady_clock::now();
+    if (lvl <= 0.001f) { hap_stop("level 0"); return; }
+    if (!g_hap.on) {
+        g_hap.on = true; g_hap.start = now; g_hap.peak = lvl; g_hap.last = -1.0f;
+        if (g_hap.logs < 40) { ++g_hap.logs; vr_logf("[ct haptics] start, level %.2f", double(lvl)); }
+    }
+    g_hap.peak = std::fmax(g_hap.peak, lvl);
+    if (std::fabs(lvl - g_hap.last) <= 0.02f && now - g_hap.lastSend < std::chrono::milliseconds(25)) return;
+    g_hap.last = lvl; g_hap.lastSend = now;
+    for (int h = 0; h < 2; ++h) {
+        XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+        hi.action = g_hapAct;
+        hi.subactionPath = g_handPath[h];
+        XrHapticVibration hv{XR_TYPE_HAPTIC_VIBRATION};
+        hv.duration = 50000000;   // 50 ms: never outlasts the request by much
+        hv.frequency = XR_FREQUENCY_UNSPECIFIED;
+        hv.amplitude = lvl;
+        const XrResult r = xrApplyHapticFeedback(g.session, &hi, reinterpret_cast<const XrHapticBaseHeader*>(&hv));
+        if (XR_FAILED(r) && g_hap.errs++ < 5) vr_logf("[ct haptics] xrApplyHapticFeedback(%s) failed: %s", h ? "right" : "left", result_text(r));
+    }
+}
+
 void laser_clear(const char* why) {   // XR thread
     if (g_lasDown.load()) vr_logf("[ct laser] trigger touch up (%s)", why);
     if (g_lasShow) vr_logf("[ct laser] grip hide (%s)", why);
@@ -1141,6 +1251,7 @@ void xrpad_clear() {
     g_padShared.live = false;
     laser_clear("input lost");  // s13g
     grab_end("input lost");  // s13l
+    hap_stop("input lost / focus lost");  // s14b
 }
 const char* xrpad_pad_name(int p) {
     for (const auto& a : g_pa) if (a.pad == p) return a.id;
@@ -1174,7 +1285,7 @@ std::vector<std::pair<std::string, std::string>> xrpad_bindings(int kind) {  // 
     }
     return v;
 }
-XrResult xrpad_suggest1(const char* profile, int kind, bool withAim) {   // s13g: withAim adds right aim/pose
+XrResult xrpad_suggest1(const char* profile, int kind, bool withAim, bool withHap) {   // s13g: withAim adds right aim/pose; s14b: withHap adds the haptic outputs
     XrPath pp = XR_NULL_PATH;
     XrResult r = xrStringToPath(g.instance, profile, &pp);
     if (XR_FAILED(r)) return r;
@@ -1195,17 +1306,33 @@ XrResult xrpad_suggest1(const char* profile, int kind, bool withAim) {   // s13g
         XrPath ap = XR_NULL_PATH;
         if (XR_SUCCEEDED(xrStringToPath(g.instance, "/user/hand/left/input/aim/pose", &ap))) sb.push_back({g_aimActL, ap});
     }
+    if (withHap && g_hapAct) {   // s14b
+        for (int h = 0; h < 2; ++h) {
+            XrPath hp = XR_NULL_PATH;
+            if (XR_SUCCEEDED(xrStringToPath(g.instance, h ? "/user/hand/right/output/haptic" : "/user/hand/left/output/haptic", &hp))) sb.push_back({g_hapAct, hp});
+        }
+    }
     XrInteractionProfileSuggestedBinding s{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
     s.interactionProfile = pp;
     s.countSuggestedBindings = uint32_t(sb.size());
     s.suggestedBindings = sb.data();
     return xrSuggestInteractionProfileBindings(g.instance, &s);
 }
-XrResult xrpad_suggest(const char* profile, int kind) {   // s13g
-    XrResult r = xrpad_suggest1(profile, kind, g_aimAct != XR_NULL_HANDLE);
-    if (XR_FAILED(r) && g_aimAct) {
-        vr_logf("[ct laser] %s rejected with the aim pose (%s): retrying without it (no laser on this profile)", profile, result_text(r));
-        r = xrpad_suggest1(profile, kind, false);
+XrResult xrpad_suggest(const char* profile, int kind) {   // s13g; s14b: fallback chain aim+haptic, aim only, haptic only, neither
+    const bool aim = g_aimAct != XR_NULL_HANDLE, hap = g_hapAct != XR_NULL_HANDLE;
+    std::vector<std::pair<bool, bool>> vs;   // (withAim, withHap)
+    vs.emplace_back(aim, hap);
+    if (aim && hap) { vs.emplace_back(true, false); vs.emplace_back(false, true); }
+    if (aim || hap) vs.emplace_back(false, false);
+    XrResult r = XR_SUCCESS;
+    for (size_t i = 0; i < vs.size(); ++i) {
+        r = xrpad_suggest1(profile, kind, vs[i].first, vs[i].second);
+        if (XR_SUCCEEDED(r)) {
+            if (vs[i].second) g_hapBound = true;
+            if (hap || (aim && !vs[i].first)) vr_logf("[ct haptics] %s accepted with aim=%d haptics=%d", profile, vs[i].first ? 1 : 0, vs[i].second ? 1 : 0);
+            return r;
+        }
+        if (i + 1 < vs.size()) vr_logf("[ct haptics] %s rejected with aim=%d haptics=%d (%s): retrying with fewer bindings", profile, vs[i].first ? 1 : 0, vs[i].second ? 1 : 0, result_text(r));
     }
     return r;
 }
@@ -1238,6 +1365,16 @@ void xrpad_setup() {
         std::strncpy(ai.localizedActionName, "Aim left", XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
         r = xrCreateAction(g_padSet, &ai, &g_aimActL);
         if (XR_FAILED(r)) { vr_logf("[ct laser] xrCreateAction(aim_l) failed: %s (no left-hand laser)", result_text(r)); g_aimActL = XR_NULL_HANDLE; }
+    }
+    if (g_hapWanted) {   // s14b: one vibration action, subaction paths left + right
+        XrActionCreateInfo hai{XR_TYPE_ACTION_CREATE_INFO};
+        hai.actionType = XR_ACTION_TYPE_VIBRATION_OUTPUT;
+        std::strncpy(hai.actionName, "haptic", XR_MAX_ACTION_NAME_SIZE - 1);
+        std::strncpy(hai.localizedActionName, "Vibration", XR_MAX_LOCALIZED_ACTION_NAME_SIZE - 1);
+        hai.countSubactionPaths = 2;
+        hai.subactionPaths = g_handPath;
+        r = xrCreateAction(g_padSet, &hai, &g_hapAct);
+        if (XR_FAILED(r)) { vr_logf("[ct haptics] xrCreateAction(haptic) failed: %s (no vibration)", result_text(r)); g_hapAct = XR_NULL_HANDLE; }
     }
     vr_logf("[ct laser] CT_VR_LASER=%d: right grip shows the pointer, right trigger touches (and is not RT then)%s", g_laserOn ? 1 : 0, g_laserOn && !g_aimAct ? " [aim action not created]" : "");
     int accepted = 0;
@@ -1279,6 +1416,7 @@ void xrpad_setup() {
         else vr_logf("[ct laser] left aim action space created");
     }
     vr_logf("[ct xrpad] action set \"pad\" attached (%d profile(s) accepted); input only while the session is FOCUSED", accepted);
+    vr_logf("[ct haptics] CT_VR_HAPTICS=%d strength %.2f: action %s, bindings %s", g_hapWanted ? 1 : 0, double(g_hapStrength.load()), g_hapAct ? "created" : "not created", g_hapBound ? "accepted" : "none accepted");   // s14b
 }
 void xrpad_state(XrSessionState st) {   // frame loop, every session state change
     const bool f = st == XR_SESSION_STATE_FOCUSED;
@@ -1435,6 +1573,7 @@ void xrpad_sync(XrTime t) {
         return;
     }
     float v[input_map::kPadCount] = {};
+    hap_step();   // s14b: the game's rumble in the controllers (after a good sync, FOCUSED)
     float grip[2] = {0, 0};
     for (const auto& a : g_pa) {
         if (a.type == XR_ACTION_TYPE_VECTOR2F_INPUT) {
@@ -1859,6 +1998,230 @@ void hands_step(XrTime t) {
     }
 }
 
+// ---- s14j: performance presets for a standalone headset, the headset's refresh rate, the "[ct perf]" line ----
+// CT_VR_PRESET = 0 (default: off, nothing below changes anything), 72, 90 or 120; also a choice in the VR tab ("Standalone preset",
+// ct_vr_preset in settings.ini); the variable wins over the setting. A preset sets, and each value yields to its own variable:
+//   internal resolution (WWHD_RES_SCALE), the lowest dynamic resolution (WWHD_DYNRES_MIN), the dynamic resolution's target pictures
+//   per second and GPU budget per picture (CT_VR_DYNRES_FPS / CT_VR_DYNRES_MS), the picture-copy memory (CT_VR_FEEDBACK_MB), and the
+//   headset's refresh rate (XR_FB_display_refresh_rate, when the runtime offers it).
+// The saved internal resolution in settings.ini is never overwritten: Off, or choosing a resolution yourself, brings yours back
+// (ct_xr_res_to_save, called from overlay_sdl.cpp graphics_changed).
+struct PresetRow {
+    int hz;               // the headset refresh rate to ask for
+    float scale;          // internal resolution (WWHD_RES_SCALE)
+    float dynFloor;       // lowest dynamic-resolution factor
+    double dynFps;        // dynamic resolution: pictures per second the game should reach
+    double budgetMs;      // dynamic resolution: GPU time per picture (ms) that is still acceptable; more steps the resolution down
+    unsigned feedbackMB;  // picture-copy memory (CT_VR_FEEDBACK_MB)
+};
+// THE NUMBERS BELOW ARE ESTIMATES, NOT MEASURED (session 14, tools\s14\f3\notes.md): the budgets come from the 4090 timings scaled to a
+// standalone chip by guess, the scales from the eye image density. Measure with run_s14j.ps1 (the "[ct perf]" lines) and change them here.
+constexpr PresetRow kPresetRows[] = {
+    //  Hz  scale  floor  fps   ms    MiB
+    {  72, 1.25f, 0.75f, 60.0, 13.0, 256},
+    {  90, 1.10f, 0.75f, 60.0, 12.5, 256},
+    { 120, 1.00f, 0.75f, 60.0, 12.0, 256},
+};
+bool preset_valid(int p) { return p == 0 || p == 72 || p == 90 || p == 120; }
+const PresetRow* preset_row(int p) {
+    for (const auto& r : kPresetRows) if (r.hz == p) return &r;
+    return nullptr;
+}
+bool var_set(const char* n) {
+    const char* e = std::getenv(n);
+    return e && *e;
+}
+std::atomic<int> g_preset{0};
+std::atomic<float> g_presetApplied{0.0f};  // the internal resolution the preset set (0: it holds none)
+std::atomic<float> g_presetOwner{0.0f};    // the owner's own internal resolution at that moment (what Off brings back)
+std::atomic<int> g_wantHz{0};              // the refresh rate the preset wants (0: none)
+std::atomic<bool> g_opLite{false};         // s14k: a standalone preset is on: the output pass uses plain bilinear (+ crop) and no sharpening unless their variables are set
+uint32_t g_opRecW[2]{}, g_opRecH[2]{}, g_opMaxW = 0, g_opMaxH = 0;   // s14k: the runtime's recommended / largest image (start_instance)
+bool perf_on() {
+    static const bool env = [] { const char* v = std::getenv("CT_VR_PERF_LOG"); return v && v[0] == '1'; }();
+    return env || g_preset.load(std::memory_order_relaxed) != 0;
+}
+// the game's main thread (menu, settings.ini load) or the settings init; every part is an atomic or a setter that any thread may call
+void apply_preset(int p) {
+    if (!preset_valid(p)) p = 0;
+    const PresetRow* row = preset_row(p);
+    const int before = g_preset.exchange(p);
+    g_opLite.store(row != nullptr);  // s14k: the costly downfilter and the sharpening off while a preset is on
+    if (row) {
+        char sc[96];
+        if (var_set("WWHD_RES_SCALE")) {
+            std::snprintf(sc, sizeof sc, "internal resolution left to WWHD_RES_SCALE");
+        } else {
+            if (g_presetApplied.load() <= 0.0f) g_presetOwner.store(hostui::res_scale());  // the first take-over remembers the owner's
+            g_presetApplied.store(row->scale);
+            hostui::set_res_scale(row->scale);
+            std::snprintf(sc, sizeof sc, "internal resolution %gx (yours, %gx, is kept)", double(row->scale), double(g_presetOwner.load()));
+        }
+        dynres::set_preset(row->dynFloor, row->dynFps, row->budgetMs);
+        if (!var_set("CT_VR_FEEDBACK_MB")) gfxvk::ct_set_feedback_budget_mb(row->feedbackMB);
+        g_wantHz.store(row->hz);
+        vr_logf("[ct perf] preset %d on (was %d): %s; dynamic resolution floor %gx, target %g pictures/s, GPU budget %g ms (each unless its "
+                "own variable is set); picture copies %u MiB%s; headset rate %d Hz asked for", p, before, sc, double(row->dynFloor), row->dynFps,
+                row->budgetMs, row->feedbackMB, var_set("CT_VR_FEEDBACK_MB") ? " (CT_VR_FEEDBACK_MB set: left alone)" : "", row->hz);
+    } else {
+        const float applied = g_presetApplied.exchange(0.0f);
+        if (applied > 0.0f && hostui::res_scale() == applied) hostui::set_res_scale(g_presetOwner.load());  // the owner's own comes back
+        dynres::clear_preset();
+        gfxvk::ct_set_feedback_budget_mb(0);
+        g_wantHz.store(0);
+        if (before != 0) vr_logf("[ct perf] preset off (was %d): your internal resolution (%gx), dynamic resolution and picture-copy memory are back; "
+                                 "the headset's rate goes back to the system's choice", before, double(hostui::res_scale()));
+    }
+}
+// settings init: CT_VR_PRESET from the environment
+void preset_env_apply() {
+    const char* e = std::getenv("CT_VR_PRESET");
+    if (!e || !*e) return;
+    char* end = nullptr;
+    const long v = std::strtol(e, &end, 10);
+    if (end && !*end && preset_valid(int(v))) {
+        vr_logf("[ct perf] CT_VR_PRESET=%s (from the environment; the VR tab's choice is then fixed)", e);
+        apply_preset(int(v));
+    } else {
+        vr_logf("[ct perf] CT_VR_PRESET=\"%s\" is not 0, 72, 90 or 120: no preset", e);
+    }
+}
+// the headset's refresh rate: XR_FB_display_refresh_rate
+bool g_rateExt = false;  // the runtime lists it (set in start_instance; false again if a function is missing)
+PFN_xrEnumerateDisplayRefreshRatesFB g_xrEnumRates = nullptr;
+PFN_xrRequestDisplayRefreshRateFB g_xrRequestRate = nullptr;
+PFN_xrGetDisplayRefreshRateFB g_xrGetRate = nullptr;
+std::vector<float> g_rates;  // frame thread
+bool g_ratesRead = false, g_rateEverAsked = false, g_rateFailTold = false, g_rateNoExtTold = false;
+int g_rateAsked = 0;         // the rate last acted on (0: none)
+void rate_load_procs() {     // start_instance, after xrCreateInstance
+    if (!g_rateExt) return;
+    if (!(hproc("xrEnumerateDisplayRefreshRatesFB", g_xrEnumRates) && hproc("xrRequestDisplayRefreshRateFB", g_xrRequestRate) &&
+          hproc("xrGetDisplayRefreshRateFB", g_xrGetRate))) {
+        g_rateExt = false;
+        vr_logf("[ct perf] %s: a function is missing, no rate is requested", XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    }
+}
+void rate_session_ready() {  // frame thread, when the session starts running: the list and the current rate, once
+    if (!g_rateExt || g_ratesRead) return;
+    g_ratesRead = true;
+    uint32_t n = 0;
+    if (!XR_SUCCEEDED(g_xrEnumRates(g.session, 0, &n, nullptr)) || !n) {
+        vr_logf("[ct perf] the runtime listed no display refresh rates");
+        return;
+    }
+    g_rates.assign(n, 0.0f);
+    if (!XR_SUCCEEDED(g_xrEnumRates(g.session, n, &n, g_rates.data()))) {
+        g_rates.clear();
+        vr_logf("[ct perf] listing the display refresh rates failed");
+        return;
+    }
+    g_rates.resize(n);
+    std::string list;
+    for (float r : g_rates) {
+        char b[24];
+        std::snprintf(b, sizeof b, "%s%g", list.empty() ? "" : ", ", double(r));
+        list += b;
+    }
+    float cur = 0.0f;
+    if (g_xrGetRate && XR_SUCCEEDED(g_xrGetRate(g.session, &cur))) vr_logf("[ct perf] headset refresh rates offered: %s Hz; now %g Hz", list.c_str(), double(cur));
+    else vr_logf("[ct perf] headset refresh rates offered: %s Hz; the current one could not be read", list.c_str());
+}
+void rate_step() {  // frame thread, every frame: a cheap compare; acts only when the preset's rate changed
+    const int want = g_wantHz.load(std::memory_order_relaxed);
+    if (want == g_rateAsked) return;
+    if (!g_rateExt) {
+        g_rateAsked = want;
+        if (want > 0 && !g_rateNoExtTold) {
+            g_rateNoExtTold = true;
+            vr_logf("[ct perf] the preset wants %d Hz but the runtime has no %s: the headset's rate is left alone", want, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+        }
+        return;
+    }
+    if (!g_ratesRead || g_rates.empty()) return;  // the session is not running yet: try again next frame
+    g_rateAsked = want;
+    float ask = 0.0f;
+    if (want > 0) {
+        for (float r : g_rates) if (std::fabs(r - float(want)) < 0.5f) ask = r;
+        if (ask <= 0.0f) {
+            vr_logf("[ct perf] the preset wants %d Hz, which the headset does not list: no request", want);
+            return;
+        }
+    } else if (!g_rateEverAsked) {
+        return;  // never asked: nothing to undo
+    }
+    const XrResult r = g_xrRequestRate(g.session, ask);
+    if (XR_SUCCEEDED(r)) {
+        if (want > 0) g_rateEverAsked = true;
+        vr_logf("[ct perf] asked the headset for %g Hz (%s)", double(ask), want > 0 ? "the preset" : "0 = back to the system's choice");
+    } else if (!g_rateFailTold) {
+        g_rateFailTold = true;
+        vr_logf("[ct perf] asking for %g Hz failed: %s (later failures are not logged)", double(ask), result_text(r));
+    }
+}
+// the "[ct perf]" line every 3 s: render thread counts pictures (perf_picture), the frame thread prints (perf_line)
+std::atomic<unsigned> g_perfPics{0};
+std::atomic<unsigned long long> g_perfCpuNs{0}, g_perfCpuMaxNs{0}, g_perfGapMaxNs{0};
+std::atomic<unsigned> g_perfRealW{0}, g_perfRealH{0};  // the right eye's scan image as it is (dynamic resolution makes it smaller than the nominal picture)
+void perf_picture() {  // render thread, once per picture (ct_xr_record)
+    if (!perf_on()) return;
+    static xrt::clk::time_point lastT{};
+    static unsigned long long lastCpu = 0;
+    const auto now = xrt::clk::now();
+    const unsigned long long cpu = rprof::thread_cpu_ns();
+    if (lastT != xrt::clk::time_point{}) {
+        const unsigned long long gap = (unsigned long long)std::chrono::duration_cast<std::chrono::nanoseconds>(now - lastT).count();
+        if (gap < 2000000000ull) {  // a longer gap is the line having been off, not a picture
+            g_perfPics.fetch_add(1, std::memory_order_relaxed);
+            if (gap > g_perfGapMaxNs.load(std::memory_order_relaxed)) g_perfGapMaxNs.store(gap, std::memory_order_relaxed);
+            if (cpu && lastCpu && cpu >= lastCpu) {
+                const unsigned long long d = cpu - lastCpu;  // this thread's CPU time since the previous picture = the cost of this picture
+                g_perfCpuNs.fetch_add(d, std::memory_order_relaxed);
+                if (d > g_perfCpuMaxNs.load(std::memory_order_relaxed)) g_perfCpuMaxNs.store(d, std::memory_order_relaxed);
+            }
+        }
+    }
+    lastT = now;
+    lastCpu = cpu;
+}
+void perf_line(long long periodNs) {  // frame thread, every headset frame
+    static xrt::clk::time_point last{};
+    static bool primed = false;
+    static unsigned long long lastXr = 0;
+    static dynres::GpuTotals lastGpu;
+    if (!perf_on()) { primed = false; return; }
+    const auto now = xrt::clk::now();
+    if (!primed) {
+        primed = true;
+        last = now;
+        lastXr = g.xrFrames.load();
+        lastGpu = dynres::gpu_totals();
+        g_perfPics = 0; g_perfCpuNs = 0; g_perfCpuMaxNs = 0; g_perfGapMaxNs = 0;
+        return;
+    }
+    if (now - last < std::chrono::seconds(3)) return;
+    const double secs = std::chrono::duration<double>(now - last).count();
+    last = now;
+    const unsigned pics = g_perfPics.exchange(0);
+    const unsigned long long cpuSum = g_perfCpuNs.exchange(0), cpuMax = g_perfCpuMaxNs.exchange(0), gapMax = g_perfGapMaxNs.exchange(0);
+    const unsigned long long xr = g.xrFrames.load(), xrNew = xr - lastXr;
+    lastXr = xr;
+    const dynres::GpuTotals gt = dynres::gpu_totals();
+    const double gpuPics = double(gt.frames - lastGpu.frames), gpuMs = gt.busyMs - lastGpu.busyMs;
+    lastGpu = gt;
+    char cpu[64], gpu[96];
+    if (pics && cpuSum) std::snprintf(cpu, sizeof cpu, "avg %.2f max %.2f", double(cpuSum) / 1e6 / pics, double(cpuMax) / 1e6);
+    else std::snprintf(cpu, sizeof cpu, "n/a");
+    if (gpuPics > 0 && gpuMs > 0) std::snprintf(gpu, sizeof gpu, "%.2f ms per picture (%.0f pictures timed)", gpuMs / gpuPics, gpuPics);
+    else std::snprintf(gpu, sizeof gpu, "n/a (no GPU time stamps in this window)");
+    vr_logf("[ct perf] %.1f s: preset %d, headset %.1f Hz, game pictures %u (%.1f/s), headset frames %llu, scale %.3gx, picture %ux%u "
+            "(scan image %ux%u), dynres %s level %.3gx (floor %.3gx, target %.0f/s, budget %.1f ms), render thread CPU ms per picture %s, "
+            "longest gap between pictures %.1f ms, GPU busy %s",
+            secs, g_preset.load(), periodNs > 0 ? 1e9 / double(periodNs) : 0.0, pics, pics / secs, xrNew, double(hostui::res_scale()),
+            g.pictureWidth, g.pictureHeight, g_perfRealW.load(), g_perfRealH.load(), dynres::on() ? "on" : "off", double(dynres::factor()),
+            double(dynres::min_factor()), dynres::effective_target_fps(), dynres::effective_budget_ms(), cpu, double(gapMax) / 1e6, gpu);
+}
+
 // The OpenXR instance and the headset (once, at the renderer's first Vulkan call). False: run flat.
 bool start_instance() {
     if (g_tried) return g.instance != XR_NULL_HANDLE;
@@ -1910,7 +2273,12 @@ bool start_instance() {
         g_handsOn = g_handsWanted && eu && em && ei;
         if (g_handsWanted && !g_handsOn) vr_logf("[ct hands] not all three offered: no controller models will be drawn");
     }
+    // s14j: the headset's refresh rate (Quest and others), optional: only when the runtime lists it
+    g_rateExt = false;
+    for (const auto& e : extensions) g_rateExt |= !std::strcmp(e.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    vr_logf("[ct perf] runtime offers %s: %s", XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME, g_rateExt ? "yes (enabled)" : "no (no rate is requested)");
     std::vector<const char*> enabled = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    if (g_rateExt) enabled.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (g_xrpadExt) enabled.push_back("XR_VALVE_frame_controller_interaction");
     if (g_handsOn) {
         enabled.push_back("XR_EXT_uuid");
@@ -1927,6 +2295,7 @@ bool start_instance() {
     ci.enabledExtensionNames = enabled.data();
     if (!ok(xrCreateInstance(&ci, &g.instance), "creating the OpenXR instance")) return false;
     hands_load_procs();   // s13i
+    rate_load_procs();    // s14j
     XrInstanceProperties ip{XR_TYPE_INSTANCE_PROPERTIES};
     if (XR_SUCCEEDED(xrGetInstanceProperties(g.instance, &ip))) {
         {   // s11e: case-insensitive "SteamVR" in the runtime name
@@ -1945,6 +2314,10 @@ bool start_instance() {
         return false;
     }
     XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+    if (XR_SUCCEEDED(xrGetSystemProperties(g.instance, g.system, &sp))) {  // s14k: the largest image the headset takes
+        g_opMaxW = sp.graphicsProperties.maxSwapchainImageWidth;
+        g_opMaxH = sp.graphicsProperties.maxSwapchainImageHeight;
+    }
     if (XR_SUCCEEDED(xrGetSystemProperties(g.instance, g.system, &sp)))
         vr_logf("[ct vr] headset: %s (vendor %u), largest image %ux%u, position tracking %s", sp.systemName, sp.vendorId,
             sp.graphicsProperties.maxSwapchainImageWidth, sp.graphicsProperties.maxSwapchainImageHeight,
@@ -1958,6 +2331,12 @@ bool start_instance() {
             vr_logf("[ct vr] eye %u: recommended image %ux%u (largest %ux%u), %u samples", i, vc[i].recommendedImageRectWidth,
                 vc[i].recommendedImageRectHeight, vc[i].maxImageRectWidth, vc[i].maxImageRectHeight,
                 vc[i].recommendedSwapchainSampleCount);
+    for (uint32_t i = 0; i < views && i < 2; ++i) {  // s14k: for the output pass's image size
+        g_opRecW[i] = vc[i].recommendedImageRectWidth;
+        g_opRecH[i] = vc[i].recommendedImageRectHeight;
+        if (vc[i].maxImageRectWidth) g_opMaxW = g_opMaxW ? std::min(g_opMaxW, vc[i].maxImageRectWidth) : vc[i].maxImageRectWidth;
+        if (vc[i].maxImageRectHeight) g_opMaxH = g_opMaxH ? std::min(g_opMaxH, vc[i].maxImageRectHeight) : vc[i].maxImageRectHeight;
+    }
     if (!proc("xrGetVulkanGraphicsRequirements2KHR", g.requirements) ||
         !proc("xrCreateVulkanInstanceKHR", g.createInstance) ||
         !proc("xrGetVulkanGraphicsDevice2KHR", g.graphicsDevice) ||
@@ -2006,6 +2385,7 @@ void frame_loop() {
                         stereo::set_mode(stereo::FullSBS);  // both eyes' pictures (ct_stereo.cpp)
                         if (stereo::requestedDepth.load() < 0.05f) stereo::set_depth(1.0f);  // 0 would leave both eyes alike
                         vr_logf("[ct vr] VR session running; 3D output set to Full SBS for the headset");
+                        rate_session_ready();  // s14j
                     }
                 } else if (changed.state == XR_SESSION_STATE_STOPPING) {
                     running = false;
@@ -2020,6 +2400,9 @@ void frame_loop() {
                     vr_logf("[ct vr] the runtime closed the session; the game continues flat");
                     return;
                 }
+            } else if (event.type == XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB) {  // s14j
+                const auto& rc = *reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB*>(&event);
+                vr_logf("[ct perf] the headset's refresh rate changed: %g -> %g Hz", double(rc.fromDisplayRefreshRate), double(rc.toDisplayRefreshRate));
             } else if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_RENDER_MODELS_CHANGED_EXT) {
                 vr_logf("[ct hands] interaction render models changed: enumerating again");   // s13i
                 g_handsDirty = true;
@@ -2098,6 +2481,8 @@ void frame_loop() {
             loggedRate = true;
             vr_logf("[ct vr] headset refresh %.1f Hz", 1e9 / double(fs.predictedDisplayPeriod));
         }
+        rate_step();                                          // s14j: no preset = never a request
+        perf_line((long long)fs.predictedDisplayPeriod);      // s14j: only while a preset is on or CT_VR_PERF_LOG=1
         {
             const auto t8 = xrt::clk::now();
             CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: frame loop, before xrBeginFrame", "queue lock held: frame loop, xrBeginFrame",
@@ -2252,9 +2637,9 @@ void frame_loop() {
             const ViewSet& shownViews = flatAsProj ? flatViews : g.shown;
             for (int eye = 0; eye < 2; ++eye) {
                 eyes[eye].pose = shownViews.eye[eye].pose;
-                eyes[eye].fov = shownViews.eye[eye].fov;
-                eyes[eye].subImage.swapchain = g.swapchain[eye];
-                eyes[eye].subImage.imageRect = {{0, 0}, {int32_t(g.width), int32_t(g.height)}};
+                eyes[eye].fov = out_fov(shownViews.eye[eye]);  // s14k: the image's field of view (the drawn one unless the output pass cropped)
+                eyes[eye].subImage.swapchain = g.shownSwap[eye];   // s14q
+                eyes[eye].subImage.imageRect = {{0, 0}, {int32_t(g.shownW), int32_t(g.shownH)}};
             }
             projection.space = g.local;
             projection.viewCount = 2;
@@ -2267,8 +2652,8 @@ void frame_loop() {
                 auto& q = quad[eye];
                 q.space = g.local;
                 q.eyeVisibility = eye ? XR_EYE_VISIBILITY_RIGHT : XR_EYE_VISIBILITY_LEFT;
-                q.subImage.swapchain = g.swapchain[eye];
-                q.subImage.imageRect = {{0, 0}, {int32_t(g.width), int32_t(g.height)}};
+                q.subImage.swapchain = g.shownSwap[eye];   // s14q
+                q.subImage.imageRect = {{0, 0}, {int32_t(g.shownW), int32_t(g.shownH)}};
                 // session 8j: turned and placed like the course: straight ahead is the direction faced at the last recentre
                 {
                     const double yaw = std::atan2(g.refSin, g.refCos);
@@ -2356,7 +2741,7 @@ void frame_loop() {
             }
             vr_logf("[ct vr] first layered frame: %u quad layers, %u projection layers, swapchain image indices left %u right %u "
                 "(last acquired and released), picture %s, eye images %ux%u", quads, projs, g.keptIndex[0], g.keptIndex[1],
-                g.shownTracked ? "head-tracked" : "flat", g.width, g.height);
+                g.shownTracked ? "head-tracked" : "flat", g.shownW, g.shownH);
         }
         const auto t8ef = xrt::clk::now();
         XrResult ref8;
@@ -2588,6 +2973,122 @@ bool make_menu_chain(const std::vector<int64_t>& formats) {
     vr_logf("[ct menu] menu swapchain created: %ux%u, Vulkan format %d (%s), %u images", kMenuW, kMenuH, int(f), srgb(f) ? "sRGB" : "not sRGB", count);
     return true;
 }
+// ---- s14k: our own output pass (instead of the plain blit from the game's eye picture to the headset's image) ----
+// CT_VR_OUTPASS=1 (default 0; also the VR tab, ct_vr_outpass; the variable wins): one full-screen draw per eye samples the game's picture and writes the
+// eye image: Catmull-Rom (a good low-pass when the picture has more pixels than the image), contrast-adaptive sharpening, a small fixed dither.
+//   CT_VR_OUTPASS_CROP   (default 1) only the part of the picture inside the eye's REAL field of view (xrLocateViews) plus CT_VR_OUTPASS_MARGIN
+//                        (default 0.02 of its width / height on every side) goes into the image, and the layer is submitted with that field of view.
+//   CT_VR_OUTPASS_SIZE   (default 1.2, 0.5 .. 2) the image's size = the runtime's recommended size times this, within the runtime's largest image.
+//   CT_VR_OUTPASS_FILTER (0 plain bilinear, 1 the good filter; default 1, 0 while a standalone preset is on)
+//   CT_VR_SHARPEN        (0 .. 1, default 0.3; the VR tab's slider; 0 while a standalone preset is on unless the variable is set)
+//   CT_VR_DITHER         (default 1) +-half a step of 8 bits, a fixed pattern (the same in every frame: an animated one would shimmer at 90 Hz and, being
+//                        reprojected by the compositor, buys nothing)
+// The fields of view: EyeView.fov is what the game DREW with (its lens; the wipe's matrices, the touch ray and ct_xr_frame_aspect read that);
+// EyeView.ofov (out_fov) is what the IMAGE holds: the submitted layer, the hands' projection, and the pixel of the wipe fill / cursor / laser read that.
+double op_env_num(const char* n, double def, double lo, double hi) {
+    const char* e = std::getenv(n);
+    if (!e || !*e) return def;
+    const double v = std::atof(e);
+    return std::isfinite(v) ? std::min(hi, std::max(lo, v)) : def;
+}
+bool op_env_has(const char* n) { const char* e = std::getenv(n); return e && *e; }
+std::atomic<bool> g_opOn{[] { const char* e = std::getenv("CT_VR_OUTPASS"); return e && e[0] == '1'; }()};
+std::atomic<float> g_opSharpenUi{float(op_env_num("CT_VR_SHARPEN", 0.3, 0.0, 1.0))};
+std::atomic<bool> g_abSharpOff{false};   // s14q: the sharpening comparison's OFF state: the pass sharpens 0 (the menu's value is not touched)
+std::atomic<bool> g_abDual{false};       // s14q: the comparison 'picture' is on: both sets of eye images are kept
+int g_opForce = -1;                      // s14q: render thread only: while the second set of eye images is made, 1 / 0 = the output pass is taken as on / off
+bool g_opBroken = false;   // the pass could not be created: the plain blit and the game's lens
+bool op_crop_on() { static const bool v = !env_off("CT_VR_OUTPASS_CROP"); return v; }
+double op_margin() { static const double v = op_env_num("CT_VR_OUTPASS_MARGIN", 0.02, 0.0, 0.2); return v; }
+double op_size() { static const double v = op_env_num("CT_VR_OUTPASS_SIZE", 1.2, 0.5, 2.0); return v; }
+bool op_dither() { static const bool v = !env_off("CT_VR_DITHER"); return v; }
+bool op_filter_good() {
+    static const int e = [] { const char* v = std::getenv("CT_VR_OUTPASS_FILTER"); return v && *v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    return e >= 0 ? e != 0 : !g_opLite.load(std::memory_order_relaxed);
+}
+float op_sharpen() {
+    if (g_abSharpOff.load(std::memory_order_relaxed)) return 0.0f;   // s14q
+    static const bool envSet = op_env_has("CT_VR_SHARPEN");
+    return (envSet || !g_opLite.load(std::memory_order_relaxed)) ? g_opSharpenUi.load(std::memory_order_relaxed) : 0.0f;
+}
+// The eye images' size when the pass is on: the runtime's recommended size times CT_VR_OUTPASS_SIZE, both sides scaled together if the largest image is smaller.
+// False: the pass is off (or cannot be used): the images keep the game picture's size, as before.
+bool op_target(uint32_t* w, uint32_t* h, bool ignoreOn = false) {   // s14q: ignoreOn
+    const bool opOn = g_opForce >= 0 ? g_opForce != 0 : g_opOn.load(std::memory_order_relaxed);
+    if ((!ignoreOn && !opOn) || g_opBroken || !g_opRecW[0] || !g_opRecH[0]) return false;
+    double W = double(g_opRecW[0]) * op_size(), H = double(g_opRecH[0]) * op_size();
+    const double mw = g_opMaxW ? double(g_opMaxW) : 16384.0, mh = g_opMaxH ? double(g_opMaxH) : 16384.0;
+    const double f = std::min(1.0, std::min(mw / W, mh / H));
+    *w = uint32_t(std::max(64.0, std::floor(W * f + 0.5)));
+    *h = uint32_t(std::max(64.0, std::floor(H * f + 0.5)));
+    return true;
+}
+// The crop, per session: the view wanted per eye (tangents of left, right, up, down) = the real field of view plus the margin, and the real field of
+// view (degrees) it was made from. It is replaced only when a real angle has moved by more than half a degree; the images are NOT rebuilt for it
+// (their size does not depend on it): the next picture simply holds another part and says so in its own fov.
+struct OpCropState {
+    bool have = false;
+    double want[2][4] = {};
+    double realDeg[2][4] = {};
+};
+OpCropState g_opCrop;
+// Render thread, per tracked picture (rec = g.recorded): sets g.cropUV and rec.eye[e].ofov / hasO. The part of the picture is worked out in tangent space
+// from the picture's own (drawn) field of view, so it is right whatever lens the game drew with; where the wanted view does not fit in the picture it is cut
+// to the picture (the submitted fov then is that smaller one: nothing is invented).
+void op_crop_views(ViewSet& rec) {
+    for (int e = 0; e < 2; ++e) rec.eye[e].hasO = false;
+    if (!op_crop_on() || !rec.valid) return;
+    ViewSet lat;
+    { std::lock_guard<std::mutex> lock(g.poseMutex); lat = g.latest; }
+    if (lat.valid) {
+        double want[2][4], real[2][4];
+        const bool first = !g_opCrop.have;
+        bool sane = true, change = first;
+        const double m = op_margin();
+        for (int e = 0; e < 2 && sane; ++e) {
+            const XrFovf& f = lat.eye[e].fov;
+            const double l = std::tan(f.angleLeft), r = std::tan(f.angleRight), u = std::tan(f.angleUp), d = std::tan(f.angleDown);
+            if (!(std::isfinite(l + r + u + d) && r - l > 0.1 && u - d > 0.1)) { sane = false; break; }
+            want[e][0] = l - m * (r - l);
+            want[e][1] = r + m * (r - l);
+            want[e][2] = u + m * (u - d);
+            want[e][3] = d - m * (u - d);
+            real[e][0] = degrees(f.angleLeft);
+            real[e][1] = degrees(f.angleRight);
+            real[e][2] = degrees(f.angleUp);
+            real[e][3] = degrees(f.angleDown);
+            if (g_opCrop.have)
+                for (int k = 0; k < 4; ++k)
+                    if (std::fabs(real[e][k] - g_opCrop.realDeg[e][k]) > 0.5) change = true;
+        }
+        if (sane && change) {
+            std::memcpy(g_opCrop.want, want, sizeof want);
+            std::memcpy(g_opCrop.realDeg, real, sizeof real);
+            g_opCrop.have = true;
+            vr_logf("[ct outpass] crop %s: real field of view (deg left/right/up/down) eye0 %.1f %.1f %.1f %.1f, eye1 %.1f %.1f %.1f %.1f, plus %.0f%% a side",
+                    first ? "set" : "changed (more than 0.5 deg)", real[0][0], real[0][1], real[0][2], real[0][3], real[1][0], real[1][1], real[1][2], real[1][3], 100.0 * m);
+        }
+    }
+    if (!g_opCrop.have) return;
+    for (int e = 0; e < 2; ++e) {
+        const XrFovf& f = rec.eye[e].fov;
+        const double tl = std::tan(f.angleLeft), tr = std::tan(f.angleRight), tu = std::tan(f.angleUp), td = std::tan(f.angleDown);
+        if (!(std::isfinite(tl + tr + tu + td) && tr - tl > 0.1 && tu - td > 0.1)) continue;
+        const double* c = g_opCrop.want[e];
+        double u0 = (c[0] - tl) / (tr - tl), u1 = (c[1] - tl) / (tr - tl);
+        double v0 = (tu - c[2]) / (tu - td), v1 = (tu - c[3]) / (tu - td);
+        u0 = std::min(1.0, std::max(0.0, u0)); u1 = std::min(1.0, std::max(0.0, u1));
+        v0 = std::min(1.0, std::max(0.0, v0)); v1 = std::min(1.0, std::max(0.0, v1));
+        if (!(u1 - u0 > 0.2 && v1 - v0 > 0.2)) continue;
+        g.cropUV[e][0] = u0; g.cropUV[e][1] = v0; g.cropUV[e][2] = u1; g.cropUV[e][3] = v1;
+        XrFovf& o = rec.eye[e].ofov;
+        o.angleLeft = float(std::atan(tl + u0 * (tr - tl)));
+        o.angleRight = float(std::atan(tl + u1 * (tr - tl)));
+        o.angleUp = float(std::atan(tu - v0 * (tu - td)));
+        o.angleDown = float(std::atan(tu - v1 * (tu - td)));
+        rec.eye[e].hasO = true;
+    }
+}
 // The eyes' swapchains, made at the first picture: an sRGB format when the game's picture is sRGB (a blit
 // then keeps its colours), otherwise an 8-bit UNORM one.
 bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
@@ -2601,6 +3102,11 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
     if (g.width > 4096) {
         g.height = uint32_t(uint64_t(g.height) * 4096 / g.width);
         g.width = 4096;
+    }
+    g.outActive = false;
+    {   // s14k: the output pass's own size (not the picture's)
+        uint32_t ow = 0, oh = 0;
+        if (op_target(&ow, &oh)) { g.width = ow; g.height = oh; g.outActive = true; }
     }
     g.swapchainsFailed = true;  // until this succeeds
     uint32_t n = 0;
@@ -2646,6 +3152,9 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
     g.swapMadeNs = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     vr_logf("[ct vr] eye images %ux%u, Vulkan format %d (game picture format %d, %s values)", g.width, g.height,
         int(g.format), int(source), linearValues ? "linear" : "display-encoded");
+    if (g.outActive)
+        vr_logf("[ct outpass] eye images made at the output size %ux%u (runtime recommends %ux%u, CT_VR_OUTPASS_SIZE %.2f, largest %ux%u); the game picture is %ux%u",
+                g.width, g.height, g_opRecW[0], g_opRecH[0], op_size(), g_opMaxW, g_opMaxH, unsigned(picture.width), unsigned(picture.height));
     return true;
 }
 }  // namespace
@@ -2660,6 +3169,7 @@ bool make_swapchains(VkFormat source, bool linearValues, VkExtent3D picture) {
 // s12s: CT_VR_WIPE_BAND rows per band (default 8, at most 64); an sRGB eye image gets the colour sRGB-encoded (the buffer copy writes raw bytes).
 bool ct_wipe_get(char* name, float* cr, int* alpha, int* col, unsigned long long* frame);  // ct_frame.cpp
 namespace {
+std::atomic<int> g_flatLast{-1};   // s14a: the last picture's kind (1 flat, 0 tracked, -1 none yet), set where flatPicture is decided; ct_vr_flat_picture()
 std::atomic<bool> g_wipeFill{!env_off("CT_VR_WIPE_FILL")};  // s13e: atomic, the VR menu sets it (and ct_frame.cpp's recorder)
 constexpr int kWipeBlockW = 4096, kWipeBlockH = 64;  // the staging block of one colour
 constexpr VkDeviceSize kWipeBlock = VkDeviceSize(kWipeBlockW) * kWipeBlockH * 4;
@@ -2733,7 +3243,10 @@ bool wipe_plan(std::vector<VkBufferImageCopy>* regs, uint8_t* rgb, const CtVrFra
         double pyMin = 1e300, pyMax = -1e300, pxMin = 1e300, pxMax = -1e300;
         for (const P3& q : cut) {
             double nx = q.x / q.w, ny = q.y / q.w;
-            double px = (nx * 0.5 + 0.5) * W, py = (flipY ? (ny * 0.5 + 0.5) : (0.5 - ny * 0.5)) * H;
+            // s14k: (pu, pv) is the point in the GAME's picture; the image holds the part cropUV of it (the whole picture unless the output pass cropped)
+            const double* cu = g.cropUV[e];
+            const double pu = nx * 0.5 + 0.5, pv = flipY ? (ny * 0.5 + 0.5) : (0.5 - ny * 0.5);
+            double px = (pu - cu[0]) / (cu[2] - cu[0]) * W, py = (pv - cu[1]) / (cu[3] - cu[1]) * H;
             px = std::min(1e7, std::max(-1e7, px)); py = std::min(1e7, std::max(-1e7, py));
             p.push_back({px, py});
             pxMin = std::min(pxMin, px); pxMax = std::max(pxMax, px);
@@ -2799,13 +3312,19 @@ void cursor_pixels(bool flat, bool* ok, long* px, long* py) {
     const ViewSet& rec = g.recorded;
     if (!flat && rec.valid) {
         double tl[2], tr[2], tu[2], td[2], m[2][9], p[2][3];
+        double fl[2], fr[2], fu[2], fd[2];   // s14k: the field of view of the IMAGE (where the pixel is); tl.. stay the game's lens (the touch's own ray)
         bool good = true;
         for (int e = 0; e < 2; ++e) {
             tl[e] = std::tan(rec.eye[e].fov.angleLeft);
             tr[e] = std::tan(rec.eye[e].fov.angleRight);
             tu[e] = std::tan(rec.eye[e].fov.angleUp);
             td[e] = std::tan(rec.eye[e].fov.angleDown);
-            good = good && tr[e] - tl[e] > 0.1 && tu[e] - td[e] > 0.1;
+            const XrFovf& of = out_fov(rec.eye[e]);
+            fl[e] = std::tan(of.angleLeft);
+            fr[e] = std::tan(of.angleRight);
+            fu[e] = std::tan(of.angleUp);
+            fd[e] = std::tan(of.angleDown);
+            good = good && tr[e] - tl[e] > 0.1 && tu[e] - td[e] > 0.1 && fr[e] - fl[e] > 0.1 && fu[e] - fd[e] > 0.1;
             rotation(rec.eye[e].pose.orientation, m[e]);
             p[e][0] = rec.eye[e].pose.position.x;
             p[e][1] = rec.eye[e].pose.position.y;
@@ -2826,8 +3345,8 @@ void cursor_pixels(bool flat, bool* ok, long* px, long* py) {
                 for (int i = 0; i < 3; ++i) ve[i] = m[e][i] * w[0] + m[e][3 + i] * w[1] + m[e][6 + i] * w[2];  // M^T w
                 if (!(ve[2] < -0.05)) { both = false; break; }
                 const double tx = ve[0] / -ve[2], ty = ve[1] / -ve[2];
-                qx[e] = std::lround((tx - tl[e]) / (tr[e] - tl[e]) * W);
-                qy[e] = std::lround((tu[e] - ty) / (tu[e] - td[e]) * H);
+                qx[e] = std::lround((tx - fl[e]) / (fr[e] - fl[e]) * W);   // s14k: the image's field of view (was tl/tr/tu/td)
+                qy[e] = std::lround((fu[e] - ty) / (fu[e] - fd[e]) * H);
             }
             if (both) {
                 for (int e = 0; e < 2; ++e) { ok[e] = true; px[e] = qx[e]; py[e] = qy[e]; }
@@ -2894,8 +3413,9 @@ void laser_pixels(bool flat, bool* ok, long* px, long* py, bool* bok, double (*b
         double bq[2][4] = {};
         bool bokq[2] = {false, false};
         for (int e = 0; e < 2 && both; ++e) {
-            const double tl = std::tan(rec.eye[e].fov.angleLeft), tr = std::tan(rec.eye[e].fov.angleRight);
-            const double tu = std::tan(rec.eye[e].fov.angleUp), td = std::tan(rec.eye[e].fov.angleDown);
+            const XrFovf& of = out_fov(rec.eye[e]);   // s14k: where the pixel is in the IMAGE (was rec.eye[e].fov)
+            const double tl = std::tan(of.angleLeft), tr = std::tan(of.angleRight);
+            const double tu = std::tan(of.angleUp), td = std::tan(of.angleDown);
             if (!(tr - tl > 0.1 && tu - td > 0.1)) { both = false; break; }
             double m[9];
             rotation(rec.eye[e].pose.orientation, m);
@@ -3556,11 +4076,498 @@ void hands_draw_eye(VkCommandBuffer cmd, int eye, uint32_t idx, const HandPoseS*
 }
 }  // namespace
 
+// ---- s14k, render thread: the output pass's GPU side ----
+namespace {
+const char* kOpVs = R"glsl(#version 450
+void main() {
+ vec2 q = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+ gl_Position = vec4(q * 2.0 - 1.0, 0.0, 1.0);
+}
+)glsl";
+const char* kOpFs = R"glsl(#version 450
+// Captain Toad VR s14k output pass (written for this project; no third-party shader code).
+// One draw per eye (and a second one when sharpening). mode 0: the good filter into a float image; mode 1: the good filter straight into
+// the eye image; mode 2: sharpen the float image into the eye image.  All filtering is done on linear light.
+layout(set = 0, binding = 0) uniform sampler2D tex;
+layout(push_constant) uniform P {
+ vec2 srcSize;   // the source picture's real size in texels
+ vec2 uv0;       // the part of the source that fills the output: top left (0..1 of the source)
+ vec2 uv1;       // ... bottom right
+ vec2 outSize;   // the output image's size in pixels
+ vec2 ratio;     // source texels per output pixel (the shader takes 1 .. 2.5)
+ float sharpen;  // 0..1 (mode 2)
+ int mode;
+ int flags;      // 1: values are display-encoded (decode on reading, encode on writing: a target that is not sRGB); 2: plain bilinear; 4: dither
+} p;
+layout(location = 0) out vec4 o;
+
+vec3 toLin(vec3 c) {
+ bvec3 lo = lessThanEqual(c, vec3(0.04045));
+ return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, lo);
+}
+vec3 toEnc(vec3 c) {
+ c = clamp(c, 0.0, 1.0);
+ bvec3 lo = lessThanEqual(c, vec3(0.0031308));
+ return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lo);
+}
+vec3 fetchTexel(ivec2 q) {
+ q = clamp(q, ivec2(0), ivec2(p.srcSize) - 1);
+ vec3 c = texelFetch(tex, q, 0).rgb;
+ return (p.flags & 1) != 0 ? toLin(c) : c;
+}
+// Catmull-Rom (support 2)
+float cr(float x) {
+ x = abs(x);
+ if (x < 1.0) return (1.5 * x - 2.5) * x * x + 1.0;
+ if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;
+ return 0.0;
+}
+// pos: source texel coordinates (texel i covers i .. i+1). Upscaling: the 4x4 Catmull-Rom taps. Downscaling: the same kernel stretched by the
+// ratio (so 4 x ratio taps a side), which is a proper low-pass for the pixel it makes. The result is held between the smallest and the
+// largest texel nearest to the point (no ringing past the local range).
+vec3 filtered(vec2 pos) {
+ vec2 s = clamp(p.ratio, vec2(1.0), vec2(2.5));
+ ivec2 a = ivec2(ceil(pos - 2.0 * s - 0.5));
+ ivec2 b = ivec2(floor(pos + 2.0 * s - 0.5));
+ vec3 sum = vec3(0.0);
+ float wsum = 0.0;
+ vec3 mn = vec3(1e9);
+ vec3 mx = vec3(-1e9);
+ for (int y = a.y; y <= b.y; ++y) {
+  float dy = (float(y) + 0.5 - pos.y) / s.y;
+  float wy = cr(dy);
+  for (int x = a.x; x <= b.x; ++x) {
+   float dx = (float(x) + 0.5 - pos.x) / s.x;
+   float w = cr(dx) * wy;
+   vec3 c = fetchTexel(ivec2(x, y));
+   sum += w * c;
+   wsum += w;
+   if (abs(dx) <= 1.0 && abs(dy) <= 1.0) {
+    mn = min(mn, c);
+    mx = max(mx, c);
+   }
+  }
+ }
+ vec3 r = sum / max(wsum, 1e-5);
+ return clamp(r, mn, mx);
+}
+vec3 bilinear(vec2 suv) {
+ vec3 c = texture(tex, suv).rgb;
+ return (p.flags & 1) != 0 ? toLin(c) : c;
+}
+// Contrast-adaptive sharpening in the style of the well-known technique, written here from the idea: a Laplacian boost whose strength
+// follows the room the neighbourhood leaves to the darkest / brightest end (flat mid tones get the most, values near black or white little),
+// worked on the square root of the light (about what the eye sees as equal steps).
+vec3 sharpened(ivec2 q) {
+ ivec2 hi = ivec2(p.outSize) - 1;
+ vec3 c = sqrt(max(texelFetch(tex, q, 0).rgb, 0.0));
+ vec3 n = sqrt(max(texelFetch(tex, clamp(q + ivec2(0, -1), ivec2(0), hi), 0).rgb, 0.0));
+ vec3 s = sqrt(max(texelFetch(tex, clamp(q + ivec2(0, 1), ivec2(0), hi), 0).rgb, 0.0));
+ vec3 w = sqrt(max(texelFetch(tex, clamp(q + ivec2(-1, 0), ivec2(0), hi), 0).rgb, 0.0));
+ vec3 e = sqrt(max(texelFetch(tex, clamp(q + ivec2(1, 0), ivec2(0), hi), 0).rgb, 0.0));
+ vec3 mn = min(min(n, s), min(min(w, e), c));
+ vec3 mx = max(max(n, s), max(max(w, e), c));
+ vec3 room = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 0.001), 0.0, 1.0));
+ vec3 detail = c - 0.25 * (n + s + w + e);
+ vec3 r = clamp(c + (p.sharpen * 1.6) * room * detail, 0.0, 1.0);
+ return r * r;
+}
+// interleaved gradient noise: a fixed pattern (the same in every frame), high-frequency weighted, blue-noise-like
+float noise(vec2 f) {
+ return fract(52.9829189 * fract(dot(f, vec2(0.06711056, 0.00583715))));
+}
+// linear light -> what the target stores. An sRGB target encodes on writing, so the dither (added to the ENCODED value, +-half a step of 8 bits)
+// goes through encode, add, decode and the hardware encodes it again.
+vec3 finish(vec3 lin) {
+ bool enc = (p.flags & 1) != 0;
+ bool dit = (p.flags & 4) != 0;
+ if (!enc && !dit) return clamp(lin, 0.0, 1.0);
+ vec3 e = toEnc(lin);
+ if (dit) e += (noise(floor(gl_FragCoord.xy)) - 0.5) / 255.0;
+ e = clamp(e, 0.0, 1.0);
+ return enc ? e : toLin(e);
+}
+void main() {
+ vec3 lin;
+ if (p.mode == 2) {
+  lin = sharpened(ivec2(gl_FragCoord.xy));
+ } else {
+  vec2 suv = mix(p.uv0, p.uv1, gl_FragCoord.xy / p.outSize);
+  lin = ((p.flags & 2) != 0) ? bilinear(suv) : filtered(suv * p.srcSize);
+ }
+ if (p.mode == 0) {
+  o = vec4(lin, 1.0);
+  return;
+ }
+ o = vec4(finish(lin), 1.0);
+}
+)glsl";
+struct OpPush {
+    float srcSize[2], uv0[2], uv1[2], outSize[2], ratio[2];
+    float sharpen;
+    int32_t mode, flags;
+};
+static_assert(sizeof(OpPush) == 52, "push constants");
+constexpr VkFormat kOpInterFmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+VkDescriptorSetLayout g_opSetLayout = VK_NULL_HANDLE;
+VkPipelineLayout g_opLayout = VK_NULL_HANDLE;
+VkSampler g_opSampler = VK_NULL_HANDLE;
+VkPipeline g_opPipeFinal = VK_NULL_HANDLE, g_opPipeInter = VK_NULL_HANDLE;
+VkFormat g_opPipeFmt = VK_FORMAT_UNDEFINED;
+// the float image of the first draw when sharpening (one per eye, the output size); its layout is tracked here (only this code uses it)
+struct OpInter { VkImage img = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; VkImageView view = VK_NULL_HANDLE; uint32_t w = 0, h = 0; VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED; };
+OpInter g_opInter[2];
+
+VkPipeline op_pipeline(VkShaderModule vs, VkShaderModule fs, VkFormat fmt) {
+    using namespace gfxvk;
+    VkPipelineShaderStageCreateInfo st[2]{};
+    for (int i = 0; i < 2; ++i) {
+        st[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+        st[i].module = i ? fs : vs;
+        st[i].pName = "main";
+    }
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = 15;
+    VkPipelineColorBlendStateCreateInfo bs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    bs.attachmentCount = 1;
+    bs.pAttachments = &blend;
+    VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = states;
+    VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    rendering.colorAttachmentCount = 1;
+    rendering.pColorAttachmentFormats = &fmt;
+    VkGraphicsPipelineCreateInfo ci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pipeline_targets(ci, rendering);
+    ci.stageCount = 2;
+    ci.pStages = st;
+    ci.pVertexInputState = &vi;
+    ci.pInputAssemblyState = &ia;
+    ci.pViewportState = &vp;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &bs;
+    ci.pDynamicState = &dyn;
+    ci.layout = g_opLayout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    vk_check(vkCreateGraphicsPipelines(R.device, R.pipelineCache, 1, &ci, nullptr, &pipe), "output pass pipeline");
+    return pipe;
+}
+// Once per eye-image format: layouts, sampler, shaders, the two pipelines. False (and g_opBroken): it cannot be made; the plain blit and the game's lens are used.
+bool op_ready() {
+    using namespace gfxvk;
+    if (g_opBroken) return false;
+    if (g_opPipeFinal && g_opPipeFmt == g.format) return true;
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    try {
+        if (!g_opSetLayout) {
+            VkDescriptorSetLayoutBinding b{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            li.bindingCount = 1;
+            li.pBindings = &b;
+            vk_check(vkCreateDescriptorSetLayout(R.device, &li, nullptr, &g_opSetLayout), "output pass set layout");
+        }
+        if (!g_opLayout) {
+            VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(OpPush)};
+            VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            li.setLayoutCount = 1;
+            li.pSetLayouts = &g_opSetLayout;
+            li.pushConstantRangeCount = 1;
+            li.pPushConstantRanges = &pc;
+            vk_check(vkCreatePipelineLayout(R.device, &li, nullptr, &g_opLayout), "output pass pipeline layout");
+        }
+        if (!g_opSampler) {
+            VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.maxLod = 0.0f;
+            vk_check(vkCreateSampler(R.device, &si, nullptr, &g_opSampler), "output pass sampler");
+        }
+        vs = hand_module(kOpVs, true);
+        fs = hand_module(kOpFs, false);
+        if (!g_opPipeInter) g_opPipeInter = op_pipeline(vs, fs, kOpInterFmt);
+        g_opPipeFinal = op_pipeline(vs, fs, g.format);   // an older pipeline (another eye format, never seen so far) is simply left
+        g_opPipeFmt = g.format;
+        vkDestroyShaderModule(R.device, vs, nullptr);
+        vkDestroyShaderModule(R.device, fs, nullptr);
+        vr_logf("[ct outpass] output pass ready: eye image format %d (%s)", int(g.format), srgb(g.format) ? "sRGB: the hardware encodes what the pass writes" : "not sRGB: the pass encodes itself");
+        return true;
+    } catch (const std::exception& e) {
+        if (vs) vkDestroyShaderModule(R.device, vs, nullptr);
+        if (fs) vkDestroyShaderModule(R.device, fs, nullptr);
+        g_opBroken = true;
+        vr_logf("[ct outpass] the output pass could not be created (%s): the plain blit and the game's own field of view are used", e.what());
+    } catch (...) {
+        if (vs) vkDestroyShaderModule(R.device, vs, nullptr);
+        if (fs) vkDestroyShaderModule(R.device, fs, nullptr);
+        g_opBroken = true;
+        vr_logf("[ct outpass] the output pass could not be created (unknown error): the plain blit and the game's own field of view are used");
+    }
+    return false;
+}
+bool op_inter_ensure(int eye) {
+    using namespace gfxvk;
+    OpInter& t = g_opInter[eye];
+    if (t.img && t.w == g.width && t.h == g.height) return true;
+    if (t.img) defer_surface_image(t.img, t.mem, std::vector<VkImageView>{t.view});   // freed when the GPU is done with this frame; its framebuffers go with it
+    t = OpInter();
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = kOpInterFmt;
+    ci.extent = {g.width, g.height, 1};
+    ci.mipLevels = ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    try {
+        vk_check(vkCreateImage(R.device, &ci, nullptr, &img), "output pass image");
+        VkMemoryRequirements req;
+        vkGetImageMemoryRequirements(R.device, img, &req);
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        vk_check(vkAllocateMemory(R.device, &ai, nullptr, &mem), "output pass image memory");
+        vk_check(vkBindImageMemory(R.device, img, mem, 0), "output pass image bind");
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = img;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = kOpInterFmt;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vk_check(vkCreateImageView(R.device, &vi, nullptr, &view), "output pass image view");
+    } catch (const std::exception& e) {
+        if (view) vkDestroyImageView(R.device, view, nullptr);
+        if (img) vkDestroyImage(R.device, img, nullptr);
+        if (mem) vkFreeMemory(R.device, mem, nullptr);
+        static bool told = false;
+        if (!told) { told = true; vr_logf("[ct outpass] the sharpening image could not be made (%s): this picture goes without sharpening", e.what()); }
+        return false;
+    }
+    t.img = img; t.mem = mem; t.view = view; t.w = g.width; t.h = g.height;
+    t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    vr_logf("[ct outpass] sharpening image for eye %d: %ux%u, 16-bit float", eye, t.w, t.h);
+    return true;
+}
+void op_barrier(VkCommandBuffer cmd, VkImage img, VkImageLayout from, VkImageLayout to, VkPipelineStageFlags s0, VkAccessFlags a0, VkPipelineStageFlags s1, VkAccessFlags a1) {
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = from;
+    b.newLayout = to;
+    b.srcAccessMask = a0;
+    b.dstAccessMask = a1;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = img;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    gfxvk::record::vkCmdPipelineBarrier(cmd, s0, s1, 0, 0, nullptr, 0, nullptr, 1, &b);
+}
+// one full-screen draw into view (a colour attachment already in COLOR_ATTACHMENT_OPTIMAL), sampling the image in `set`
+void op_pass(VkCommandBuffer cmd, VkImageView view, VkFormat fmt, uint32_t w, uint32_t h, VkPipeline pipe, VkDescriptorSet set, const OpPush& pc) {
+    using namespace gfxvk;
+    VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    ca.imageView = view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;   // every pixel is written; LOAD is what the hand pass does too
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    const VkExtent2D extent{w, h};
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea.extent = extent;
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    begin_pass(cmd, ri, [&] { return color_pass(fmt, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL); });
+    R.rendering = true;
+    R.passTracked = false;
+    const VkViewport vp{0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, extent};
+    record::vkCmdSetViewport(cmd, 0, 1, &vp);
+    record::vkCmdSetScissor(cmd, 0, 1, &sc);
+    record::vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    record::vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_opLayout, 0, 1, &set, 0, nullptr);
+    record::vkCmdPushConstants(cmd, g_opLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(OpPush), &pc);
+    record::vkCmdDraw(cmd, 3, 1, 0, 0);
+    end_pass(cmd);
+    R.rendering = false;
+    R.passTracked = false;
+}
+// "[ct outpass]": once, and at every change of what is printed (at most 80 lines)
+void op_log_eye(int eye, uint32_t SW, uint32_t SH, const double* uv, double rx, double ry, bool good, float sharp) {
+    static std::string last[2];
+    static int lines = 0;
+    const EyeView& ev = g.recorded.eye[eye];
+    const XrFovf& o = out_fov(ev);
+    char buf[900];
+    std::snprintf(buf, sizeof buf,
+        "eye %d: source %ux%u, crop rect %.0f,%.0f..%.0f,%.0f px (u %.3f..%.3f v %.3f..%.3f, %.0f%% of the picture), output %ux%u, %.2f x %.2f source texels per pixel, "
+        "filter %s, sharpen %.2f, dither %s; fov drawn L %.1f R %.1f U %.1f D %.1f, submitted L %.1f R %.1f U %.1f D %.1f deg%s",
+        eye, SW, SH, uv[0] * SW, uv[1] * SH, uv[2] * SW, uv[3] * SH, uv[0], uv[2], uv[1], uv[3], 100.0 * (uv[2] - uv[0]) * (uv[3] - uv[1]), g.width, g.height, rx, ry,
+        good ? (rx > 1.0 || ry > 1.0 ? "Catmull-Rom, widened to the ratio" : "Catmull-Rom") : "bilinear", double(sharp), op_dither() ? "on" : "off",
+        degrees(ev.fov.angleLeft), degrees(ev.fov.angleRight), degrees(ev.fov.angleUp), degrees(ev.fov.angleDown),
+        degrees(o.angleLeft), degrees(o.angleRight), degrees(o.angleUp), degrees(o.angleDown), ev.hasO ? " (cropped)" : " (not cropped)");
+    if (last[eye] == buf) return;
+    last[eye] = buf;
+    if (++lines <= 80) vr_logf("[ct outpass] %s", buf);
+    else if (lines == 81) vr_logf("[ct outpass] (80 lines logged; no more)");
+}
+// The picture into the eye image, in the renderer's command buffer. True: recorded, the image is left in TRANSFER_DST_OPTIMAL (as after the blit).
+// False: nothing was recorded (a resource could not be had): the caller does the plain blit. Every resource is made BEFORE the first command.
+bool op_eye_draw(VkCommandBuffer cmd, int eye, uint32_t idx, gfxvk::Surface* src) {
+    using namespace gfxvk;
+    if (!src || !src->image || !src->view || !src->extent.width || !src->extent.height) return false;
+    const VkImageView cv = hand_eye_view(eye, idx);
+    if (!cv) return false;
+    const float sharp = op_sharpen();
+    bool cas = sharp > 0.001f;
+    if (cas && !op_inter_ensure(eye)) cas = false;
+    VkDescriptorSet setSrc = VK_NULL_HANDLE, setInter = VK_NULL_HANDLE;
+    {
+        VkDescriptorSetAllocateInfo da{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        da.descriptorPool = R.descriptorPool;   // the submission's own pool: reset when its commands are done (descriptor sets are rebuilt every use, as the overlay does)
+        da.descriptorSetCount = 1;
+        da.pSetLayouts = &g_opSetLayout;
+        try {
+            vk_check(vkAllocateDescriptorSets(R.device, &da, &setSrc), "output pass descriptor set");
+            if (cas) vk_check(vkAllocateDescriptorSets(R.device, &da, &setInter), "output pass descriptor set");
+        } catch (const std::exception& e) {
+            static bool told = false;
+            if (!told) { told = true; vr_logf("[ct outpass] no descriptor set (%s): the plain blit this picture", e.what()); }
+            return false;
+        }
+        VkDescriptorImageInfo ii[2] = {{g_opSampler, src->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                       {g_opSampler, cas ? g_opInter[eye].view : VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        for (int k = 0; k < 2; ++k) {
+            w[k].dstSet = k ? setInter : setSrc;
+            w[k].descriptorCount = 1;
+            w[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            w[k].pImageInfo = &ii[k];
+        }
+        vkUpdateDescriptorSets(R.device, cas ? 2 : 1, w, 0, nullptr);
+    }
+    const double* uv = g.cropUV[eye];
+    const uint32_t SW = src->extent.width, SH = src->extent.height;   // the image's real size (dynamic resolution makes it smaller than the nominal one)
+    const bool good = op_filter_good();
+    const double rx = std::max(0.01, (uv[2] - uv[0]) * double(SW) / double(g.width)), ry = std::max(0.01, (uv[3] - uv[1]) * double(SH) / double(g.height));
+    const bool encodes = !srgb(g.format);   // a target that is not sRGB: the values are display-encoded (make_swapchains), the pass decodes and encodes itself
+    OpPush pc{};
+    pc.srcSize[0] = float(SW); pc.srcSize[1] = float(SH);
+    pc.uv0[0] = float(uv[0]); pc.uv0[1] = float(uv[1]);
+    pc.uv1[0] = float(uv[2]); pc.uv1[1] = float(uv[3]);
+    pc.outSize[0] = float(g.width); pc.outSize[1] = float(g.height);
+    pc.ratio[0] = float(std::min(rx, 2.5)); pc.ratio[1] = float(std::min(ry, 2.5));
+    pc.sharpen = sharp;
+    const int32_t baseFlags = (encodes ? 1 : 0) | (good ? 0 : 2);
+    op_log_eye(eye, SW, SH, uv, rx, ry, good, cas ? sharp : 0.0f);
+    // ---- recording
+    end_encoder();   // nothing of the game's passes may be open
+    transition_image(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    const VkImage img = g.images[eye][idx].image;
+    if (cas) {
+        OpInter& t = g_opInter[eye];
+        const bool fresh = t.layout == VK_IMAGE_LAYOUT_UNDEFINED;
+        op_barrier(cmd, t.img, t.layout, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+        pc.mode = 0;
+        pc.flags = baseFlags;
+        op_pass(cmd, t.view, kOpInterFmt, t.w, t.h, g_opPipeInter, setSrc, pc);
+        op_barrier(cmd, t.img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        t.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        pc.mode = 2;
+    } else {
+        pc.mode = 1;
+    }
+    pc.flags = baseFlags | (op_dither() ? 4 : 0);
+    // the runtime hands the image over in COLOR_ATTACHMENT_OPTIMAL: make its earlier writes visible to ours (same layout)
+    op_barrier(cmd, img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    op_pass(cmd, cv, g.format, g.width, g.height, g_opPipeFinal, cas ? setInter : setSrc, pc);
+    // what the wipe fill, the hands and the dot / beam copies expect
+    op_barrier(cmd, img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    return true;
+}
+}  // namespace
+
+// ---- s14q: the second set of eye images (only while the A/B comparison 'picture' is on) ----
+// The set the render thread records into is g.swapchain / g.images / g.width / g.height / g.pictureWidth / g.pictureHeight / g.outActive; the other kind
+// (output pass 2976x2976 or plain copy at the game picture's size) waits in g_altSet. A flip swaps the two (ct_xr_record, nothing acquired). What the frame loop
+// submits is g.shownSwap / shownW / shownH, set by ct_xr_submitted together with g.shown, so the old set keeps showing its last picture until the new one is released.
+namespace {
+struct SwapSet {
+    XrSwapchain sc[2]{XR_NULL_HANDLE, XR_NULL_HANDLE};
+    std::vector<XrSwapchainImageVulkan2KHR> images[2];
+    uint32_t w = 0, h = 0, pw = 0, ph = 0;
+    bool outActive = false;
+    bool have() const { return sc[0] != XR_NULL_HANDLE; }
+};
+SwapSet g_altSet;
+bool g_altFailed = false;   // the second set could not be made: flips fall back to the rebuild (until the comparison is switched off and on)
+void set_swap(SwapSet& s) {   // exchanges the render thread's set with s
+    for (int e = 0; e < 2; ++e) { std::swap(g.swapchain[e], s.sc[e]); g.images[e].swap(s.images[e]); }
+    std::swap(g.width, s.w); std::swap(g.height, s.h);
+    std::swap(g.pictureWidth, s.pw); std::swap(g.pictureHeight, s.ph);
+    std::swap(g.outActive, s.outActive);
+}
+void alt_destroy(const char* why) {   // under the queue lock (both); the set is not the one on show
+    if (!g_altSet.sc[0] && !g_altSet.sc[1]) { g_altSet = SwapSet(); return; }
+    for (auto& sc : g_altSet.sc)
+        if (sc) { CtWdScope wd("xrDestroySwapchain"); xrDestroySwapchain(sc); sc = XR_NULL_HANDLE; }
+    vr_logf("[ct ab] the second set of eye images (%s, %ux%u) is freed (%s)", g_altSet.outActive ? "output pass" : "plain", g_altSet.w, g_altSet.h, why);
+    g_altSet = SwapSet();
+}
+bool make_alt_set(VkFormat source, bool linearValues, VkExtent3D picture) {   // under the queue lock (both); the primary set exists
+    const bool wantOut = !g.outActive;
+    SwapSet prim;
+    set_swap(prim);   // g is empty now
+    const long long madeNs = g.swapMadeNs.load();
+    const unsigned dframes = g.delayFrames.load();
+    const bool dended = g.delayEnded.load();
+    g_opForce = wantOut ? 1 : 0;
+    bool ok2 = false;
+    try { ok2 = make_swapchains(source, linearValues, picture); } catch (...) { ok2 = false; }
+    g_opForce = -1;
+    g.swapMadeNs.store(madeNs); g.delayFrames.store(dframes); g.delayEnded.store(dended);   // the first-layer delay belongs to the primary set
+    g.swapchainsFailed = false;
+    if (ok2 && g.outActive != wantOut) ok2 = false;
+    SwapSet made;
+    set_swap(made);   // the new set out of g (g empty again)
+    set_swap(prim);   // the primary set back
+    if (ok2) {
+        g_altSet = std::move(made);
+        vr_logf("[ct ab] second set of eye images made: %s %ux%u (the first set is %s %ux%u): a flip is instant now", g_altSet.outActive ? "output pass" : "plain", g_altSet.w, g_altSet.h,
+                g.outActive ? "output pass" : "plain", g.width, g.height);
+        return true;
+    }
+    for (auto& sc : made.sc)
+        if (sc) { xrDestroySwapchain(sc); sc = XR_NULL_HANDLE; }
+    g_altFailed = true;
+    vr_logf("[ct ab] the second set of eye images could not be made: a flip rebuilds the eye images (a short pause) instead");
+    return false;
+}
+}  // namespace
+
 // backend.cpp present(), TV screen, after its composition is recorded (render thread): blit each eye's
 // finished picture into that eye's swapchain image, in the renderer's command buffer.
 void ct_xr_record() {
     using namespace gfxvk;
     ct_vr_wd_thread("render");
+    perf_picture();  // s14j: only while a preset is on or CT_VR_PERF_LOG=1
     g.frameSkipped = false;
     static const bool swapSkip = [] { const char* e = std::getenv("CT_VR_SWAP_TIMEOUT_SKIP"); return e && e[0] == '1'; }();
     const unsigned trackedDraws = ct_stereo_take_tracked();  // every frame: the count is per frame
@@ -3575,17 +4582,47 @@ void ct_xr_record() {
         // outside the lock, the first headset picture lost the device once, 2026-12-05)
         const auto t8 = xrt::clk::now();
         // s11g: with the XR queue, the game lock is added only when swapchains are made or destroyed (queue-wide calls)
-        const bool changing = !g.swapchain[0] || extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight;
+        // s14k: with the output pass the eye images have the output size and the game picture's size does not matter; without it, as before
+        uint32_t opW = 0, opH = 0;
+        const bool opWant = op_target(&opW, &opH);
+        // s14q: the second set of eye images. A flip (the output pass wanted or not changed) swaps the two sets at once instead of rebuilding.
+        const bool noAcq = !g.acquired[0] && !g.acquired[1];
+        bool altStale = false;
+        if (g_altSet.have()) {
+            uint32_t aw = 0, ah = 0;
+            altStale = g_altSet.outActive ? !(op_target(&aw, &ah, true) && g_altSet.w == aw && g_altSet.h == ah)
+                                          : (extent[0].width != g_altSet.pw || extent[0].height != g_altSet.ph);
+        }
+        if (g.swapchain[0] && g_altSet.have() && !altStale && noAcq && g.outActive != opWant && g_altSet.outActive == opWant) {
+            set_swap(g_altSet);
+            static int flips = 0;
+            if (flips < 60) { ++flips; vr_logf("[ct ab] eye images switched at once to the %s set (%ux%u); no rebuild", g.outActive ? "output pass" : "plain", g.width, g.height); }
+        }
+        const bool opSize = g.swapchain[0] && (opWant ? (!g.outActive || g.width != opW || g.height != opH) : g.outActive);
+        const bool pictSize = g.swapchain[0] && !opWant && !g.outActive && (extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight);
+        const bool sizeChange = opSize || pictSize;
+        // the set that is on show is not freed until the next picture has replaced it
+        const bool altShown = g.hasPicture && g_altSet.have() && g.shownSwap[0] == g_altSet.sc[0];
+        const bool wantRetire = g_altSet.have() && !sizeChange && noAcq && !altShown && (!g_abDual.load(std::memory_order_relaxed) || altStale);
+        uint32_t altW = 0, altH = 0;
+        const bool wantAlt = g_abDual.load(std::memory_order_relaxed) && !g_altFailed && !g_altSet.have() && g.swapchain[0] && !sizeChange && noAcq &&
+                             (g.outActive || op_target(&altW, &altH, true));
+        const bool changing = !g.swapchain[0] || sizeChange || wantRetire || wantAlt;
         CtXrSite queue(changing ? CtXrSite::Both : CtXrSite::XrOnly,
                        "queue lock wait: render thread, recording the eye images", "queue lock held: render thread, acquiring and waiting for the eye images",
                        changing ? "xr mutex wait: render thread, recording the eye images (swapchain change, both locks)" : "xr mutex wait: render thread, recording the eye images",
                        changing ? "xr mutex held: render thread, acquiring and waiting for the eye images (swapchain change, both locks)" : "xr mutex held: render thread, acquiring and waiting for the eye images");
         { std::lock_guard<std::mutex> l8(xrt::m); xrt::recordLock.add(xrt::ms(xrt::clk::now() - t8), 4.0); }
         bool ctRebuilt = false;  // s13e
-        if (g.swapchain[0] && (extent[0].width != g.pictureWidth || extent[0].height != g.pictureHeight)) {
+        if (g.swapchain[0] && sizeChange) {
             ctRebuilt = true;
-            vr_logf("[ct menu] picture size changed %ux%u -> %ux%u: destroying the eye swapchains", unsigned(g.pictureWidth), unsigned(g.pictureHeight),
-                    unsigned(extent[0].width), unsigned(extent[0].height));
+            if (opSize)
+                vr_logf("[ct outpass] the output pass was switched or its size changed (eye images %ux%u, %s -> %ux%u, %s): destroying the eye swapchains",
+                        g.width, g.height, g.outActive ? "output pass" : "plain", opWant ? opW : unsigned(extent[0].width), opWant ? opH : unsigned(extent[0].height),
+                        opWant ? "output pass" : "plain");
+            else
+                vr_logf("[ct menu] picture size changed %ux%u -> %ux%u: destroying the eye swapchains", unsigned(g.pictureWidth), unsigned(g.pictureHeight),
+                        unsigned(extent[0].width), unsigned(extent[0].height));
             // the game picture changed size (resolution setting, or the eye-shaped targets coming on):
             // new eye images. Nothing is acquired here, and the frame loop reads them under this lock.
             for (auto& sc : g.swapchain) {
@@ -3595,10 +4632,13 @@ void ct_xr_record() {
             g.acquired[0] = g.acquired[1] = g.ready[0] = g.ready[1] = false;  // s11b: nothing stays acquired on destroyed chains
             g.hasPicture = false;
             g.format = VK_FORMAT_UNDEFINED;
+            alt_destroy("the first set is rebuilt");   // s14q
             hands_reset_eye_views();  // s13i
         }
         if (!make_swapchains(source[0]->fmt.pixel, R.tv.scanSrgb, extent[0])) { if (ctRebuilt) vr_logf("[ct menu] eye swapchains rebuild FAILED"); return; }
         if (ctRebuilt) vr_logf("[ct menu] eye swapchains rebuilt at %ux%u", unsigned(extent[0].width), unsigned(extent[0].height));  // s13e
+        if (wantRetire) { alt_destroy(g_abDual.load() ? "its size is out of date" : "the comparison is off"); hands_reset_eye_views(); }   // s14q
+        if (wantAlt && g.swapchain[0] && !ctRebuilt) make_alt_set(source[0]->fmt.pixel, R.tv.scanSrgb, extent[0]);   // s14q
         for (int eye = 0; eye < 2; ++eye) {
             if (swapSkip && g.acquired[eye]) {
                 index[eye] = g.keptIndex[eye];  // s11b: the image kept from a frame whose wait timed out
@@ -3686,6 +4726,7 @@ void ct_xr_record() {
     // the right eye's image, which holds the game's finished TV picture in every kind of frame (leaving a
     // course, the left one kept the old course: local-reports\s7f)
     const bool flatPicture = !g.recordedTracked;
+    g_flatLast.store(flatPicture ? 1 : 0, std::memory_order_relaxed);   // s14a
     {
         static int told = 0;
         static int last = -1;
@@ -3699,6 +4740,12 @@ void ct_xr_record() {
         source[0] = source[1];
         extent[0] = extent[1];
     }
+    g_perfRealW.store(source[1]->extent.width, std::memory_order_relaxed);   // s14j: for the [ct perf] line
+    g_perfRealH.store(source[1]->extent.height, std::memory_order_relaxed);
+    // s14k: the output pass (the eye images were made for it, it can be created) and the part of each picture it will hold; the extras below read cropUV / out_fov
+    const bool opUse = g.outActive && op_ready();
+    for (int e = 0; e < 2; ++e) { g.cropUV[e][0] = 0.0; g.cropUV[e][1] = 0.0; g.cropUV[e][2] = 1.0; g.cropUV[e][3] = 1.0; }
+    if (opUse && !flatPicture) op_crop_views(g.recorded);   // a flat picture (menus) is not cropped
     // s11o: the touch cursor, drawn into the eye images after the blit (staging buffer: a block of black and a block of yellow pixels)
     bool curOk[2]{false, false};
     bool bmOk[2]{false, false};   // s13h: the laser beam
@@ -3774,7 +4821,10 @@ void ct_xr_record() {
         }
     }
     for (int eye = 0; eye < 2; ++eye) {
-        transition_image(source[eye], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        // s14k: the output pass instead of the blit; it leaves the image in TRANSFER_DST_OPTIMAL like the blit. If it cannot record, the blit below does it.
+        bool opDone = false;
+        if (opUse) opDone = op_eye_draw(cmd, eye, index[eye], source[eye]);
+        if (!opDone) transition_image(source[eye], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
                          VK_ACCESS_TRANSFER_READ_BIT);
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;  // as the runtime hands it over
@@ -3784,14 +4834,16 @@ void ct_xr_record() {
         b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         b.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        if (!opDone) record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                      0, 0, nullptr, 0, nullptr, 1, &b);
         VkImageBlit blit{};
         blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        blit.srcOffsets[1] = {int32_t(extent[eye].width), int32_t(extent[eye].height), 1};
+        // s14j: the image's real size. extent[] is the nominal size (the size of the picture before dynamic resolution stepped down);
+        // after a step the scan image is smaller and the nominal size read past it. A full-size image gives the same numbers as before.
+        blit.srcOffsets[1] = {int32_t(source[eye]->extent.width), int32_t(source[eye]->extent.height), 1};
         blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         blit.dstOffsets[1] = {int32_t(g.width), int32_t(g.height), 1};
-        record::vkCmdBlitImage(cmd, source[eye]->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.image,
+        if (!opDone) record::vkCmdBlitImage(cmd, source[eye]->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
         if (!wipeRegs[eye].empty()) {  // s12r: the wipe's colour outside its quad
             VkImageMemoryBarrier w = b;
@@ -3802,7 +4854,11 @@ void ct_xr_record() {
             record::vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &w);
             record::vkCmdCopyBufferToImage(cmd, wipeBuf.buffer, b.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, uint32_t(wipeRegs[eye].size()), wipeRegs[eye].data());
         }
-        if (handsDraw) hands_draw_eye(cmd, eye, index[eye], handPose, g.recorded.eye[eye]);  // s13i: under the dot and beam
+        if (handsDraw) {  // s13i: under the dot and beam
+            EyeView hv = g.recorded.eye[eye];
+            hv.fov = out_fov(hv);   // s14k: projected into the image: its field of view
+            hands_draw_eye(cmd, eye, index[eye], handPose, hv);
+        }
         if (curOk[eye]) {
             // s11o: black outline first, then the yellow reticle on it (a barrier between each write to the same pixels)
             const int W = int(g.width), Hh = int(g.height);
@@ -3970,6 +5026,8 @@ void ct_xr_submitted() {
         { std::lock_guard<std::mutex> l8(xrt::m); ++xrt::fresh; }
         g.shown = g.recorded;
         g.shownTracked = g.recordedTracked;
+        for (int e = 0; e < 2; ++e) g.shownSwap[e] = g.swapchain[e];   // s14q: the image, its size and its field of view (g.shown) go out together
+        g.shownW = g.width; g.shownH = g.height;
     }
     if (both && !g.hasPicture.exchange(true)) vr_logf("[ct vr] first picture sent to the headset");
 }
@@ -3978,6 +5036,10 @@ void ct_xr_submitted() {
 // s13a: the VR menu. Tick: draw the upstream Settings overlay into the menu swapchain (run with the render thread idle, g_exec_mutex held,
 // by gx2::ct_with_render_idle from ct_xr_menu_pause). Pause: the game's main thread stays in here while the overlay is open.
 namespace gx2 { void ct_with_render_idle(void (*fn)()); }
+bool ct_nfp_enabled();       // s14i: reference_hle.cpp, the amiibo request API
+bool ct_nfp_detecting();
+bool ct_nfp_tap(int kind);   // 1 Toad, 2 other
+void ct_nfp_menu_closed();
 namespace {
 bool g_menuBroken = false;
 void menu_tick() {
@@ -4062,7 +5124,7 @@ void menu_tick() {
 // ---- s13c: the "VR" tab of the settings overlay (stage 2, chunk A: View & comfort) ----
 // Value priority: env var (item greyed out, "set by CT_...") > settings.ini (ct_vr_* key) > default. The tab draws on the game main thread
 // while the game is parked (ct_xr_menu_pause), so a change is applied at once (atomics) and written to settings.ini when the menu closes.
-enum class OptKind { Bool, Int, Float, Choice, Choice3, Res, Hand };   // s13h: Hand
+enum class OptKind { Bool, Int, Float, Choice, Choice3, Res, Hand, Preset, ChoiceN };   // s13h: Hand; s14j: Preset
 void fp_eye_change(double delta);  // s13d
 void fp_eye_save();
 struct VrOpt {
@@ -4087,6 +5149,7 @@ struct VrOpt {
     bool noReset = false;         // s13e: Reset leaves it alone
     const char* after = nullptr;  // s13e: grey text under the item
     const char* ch[3] = {nullptr, nullptr, nullptr};  // s13d: Choice3 labels for 0, 1, 2
+    std::vector<const char*> chv;                     // s14q: ChoiceN labels for 0, 1, 2 ...
     std::function<bool(const std::string&, double&)> parse;  // s13d: settings.ini text -> value (default: a number)
     std::function<std::string(double)> toIni;                // s13d: value -> settings.ini text (default: %g)
 };
@@ -4102,6 +5165,80 @@ double g_vrWideUi = [] {
     const double w = e && *e ? std::atof(e) : 3.2;
     return w >= 1.2 && w <= 3.9 ? w : 0.0;
 }();
+bool g_vrDofUi = [] { const char* e = std::getenv("CT_VR_DOF"); return e && e[0] == '1'; }();  // s14o: menu-side copy (ct_frame.cpp seeds its own the same way)
+// ---- s14q: A/B comparison with a button (VR tab "Compare with a button", ct_vr_ab / CT_VR_AB = off | picture | sharpen | blur) ----
+// In play, Minus (Frame: left View button) held + a click of the right stick (R3) flips the chosen setting between ON and OFF at once. R3 alone is the game's own
+// camera reset, so it stays the game's; with the comparison chosen R3 is hidden from the game while Minus is held, and that Minus hold does not open the menu.
+// The flip only sets the live value: nothing is written to settings.ini, and leaving the comparison puts back what was set before. A setting forced by an
+// environment variable (the menu greys it out) is flipped all the same. One row per comparison: add shadows or textures as one line each.
+struct AbItem {
+    const char* name;         // the log's "[ct ab] <name> ON/OFF" and the menu
+    bool (*get)();            // ON now?
+    void (*set)(bool);
+    bool dual;                // keep both sets of eye images so that the flip has no pause
+    bool needsOut;            // only means something with the output pass on (then it is switched on while comparing)
+};
+bool ab_get_pic() { return g_opOn.load(); }
+void ab_set_pic(bool on) { g_opOn.store(on); }
+bool ab_get_sharp() { return !g_abSharpOff.load(); }
+void ab_set_sharp(bool on) { g_abSharpOff.store(!on); }
+bool ab_get_blur() { return g_vrDofUi; }
+void ab_set_blur(bool on) { g_vrDofUi = on; if (ct_frame_set_dof) ct_frame_set_dof(on); }
+const AbItem kAbItems[] = {
+    {"Sharper picture (output pass)", ab_get_pic, ab_set_pic, true, false},
+    {"Sharpening", ab_get_sharp, ab_set_sharp, false, true},
+    {"Background blur", ab_get_blur, ab_set_blur, false, false},
+    {"Sharper textures", gfxvk::ct_texpack_on, gfxvk::ct_set_texpack, false, false},   // s14s
+};
+constexpr int kAbCount = int(sizeof(kAbItems) / sizeof(kAbItems[0]));
+int ab_parse(const char* s) {   // -1: not a choice
+    std::string t = s ? s : "";
+    for (auto& c : t) if (c >= 'A' && c <= 'Z') c = char(c + 32);
+    if (t.empty() || t == "0" || t == "off" || t == "no") return 0;
+    if (t == "1" || t == "picture") return 1;
+    if (t == "2" || t == "sharpen" || t == "sharpening") return 2;
+    if (t == "3" || t == "blur") return 3;
+    if (t == "4" || t == "textures") return 4;   // s14s
+    return -1;
+}
+std::atomic<int> g_abWant{[] { const char* e = std::getenv("CT_VR_AB"); const int v = e && *e ? ab_parse(e) : 0; return v < 0 ? 0 : v; }()};   // the chosen comparison, 0 = off
+int g_abCur = 0;            // the one in force (game thread)
+bool g_abSaved = false;     // its state before the comparison
+bool g_abOutWas = false;    // the output pass before the comparison (switched on for 'sharpen')
+bool g_abReady = false;     // the VR settings are loaded
+bool g_abCombo = false;     // this Minus hold flipped: it does not open the menu
+void ab_tick() {            // game thread (the menu's setter, ct_xr_pad): enter / leave a comparison
+    if (!g_abReady) return;
+    const int want = g_abWant.load();
+    if (want == g_abCur) return;
+    if (g_abCur > 0 && g_abCur <= kAbCount) {
+        const AbItem& it = kAbItems[g_abCur - 1];
+        it.set(g_abSaved);
+        if (it.needsOut) g_opOn.store(g_abOutWas);
+        g_abDual.store(false);
+        LOG("[ct ab] comparison '%s' off: back to %s", it.name, g_abSaved ? "ON" : "OFF");
+    }
+    g_abCur = want > 0 && want <= kAbCount ? want : 0;
+    if (g_abCur) {
+        const AbItem& it = kAbItems[g_abCur - 1];
+        g_abSaved = it.get();
+        g_abOutWas = g_opOn.load();
+        if (it.needsOut) g_opOn.store(true);
+        it.set(true);
+        g_altFailed = false;
+        g_abDual.store(it.dual);
+        LOG("[ct ab] comparison '%s' on (starts ON; before it was %s). Click the right stick (R3) to flip. Right buzz = ON, left buzz = OFF. Nothing is saved.", it.name, g_abSaved ? "ON" : "OFF");
+    }
+}
+void ab_flip() {            // game thread
+    if (g_abCur <= 0 || g_abCur > kAbCount) return;
+    const AbItem& it = kAbItems[g_abCur - 1];
+    const bool now = !it.get();
+    it.set(now);
+    g_abCombo = true;
+    g_abPulse.store(now ? 1 : 2);
+    LOG("[ct ab] %s %s", it.name, now ? "ON" : "OFF");
+}
 bool env_set(const char* n) {
     const char* e = std::getenv(n);
     return e && *e;
@@ -4289,6 +5426,15 @@ void vr_opts_build() {
     o.toIni = [](double x) { return std::string(x > 0.5 ? "right" : "left"); };
     v.push_back(o);
 
+    o = VrOpt{OptKind::Int, "haptics", "ct_vr_haptics", "CT_VR_HAPTICS_STRENGTH", "Controller vibration", "%d %%"};   // s14b
+    o.help = "The game's rumble in the VR controllers. 0 = off. The Rumble option in the Controls tab still switches all rumble off.";
+    o.def = 100; o.lo = 0; o.hi = 100;
+    o.get = [] { return double(std::lround(g_hapStrength.load() * 100.0f)); };
+    o.set = [](double x) { g_hapStrength.store(float(std::fmin(std::fmax(x, 0.0), 100.0) / 100.0)); };
+    o.off = [] { return !g_hapAct; };
+    o.offNote = "off: CT_VR_HAPTICS=0 or the headset gave no vibration action";
+    v.push_back(o);
+
     o = VrOpt{OptKind::Choice3, "cart_aim", "ct_vr_cart_aim", "CT_VR_CART_AIM", "Throw aim"};   // s13n
     o.group = "Mine cart";
     o.help = "Where a turnip goes in the mine-cart ride. Game: the game's own aim. Gaze: where you look. Pointer: where the right controller points (a beam shows; the Frame's right trigger throws).";
@@ -4306,8 +5452,72 @@ void vr_opts_build() {
     o.toIni = [](double x) { return std::string(x > 1.5 ? "pointer" : x > 0.5 ? "gaze" : "game"); };
     v.push_back(o);
 
-    o = VrOpt{OptKind::Res, "resolution", nullptr, "WWHD_RES_SCALE", "Internal resolution"};
+    o = VrOpt{OptKind::Bool, "outpass", "ct_vr_outpass", "CT_VR_OUTPASS", "Own output pass (sharper image)"};   // s14k
+    o.group = "Picture";
+    o.help = "Our own picture pass instead of the plain copy to the headset: a better filter, only the part of the picture you can actually see, light sharpening and "
+             "a little dither. Costs some GPU time. Off: the plain copy, as before.";
+    o.after = "Applies when the next picture is made: the eye images are rebuilt once (a short pause).";
+    o.def = 0;
+    o.get = [] { return g_opOn.load() ? 1.0 : 0.0; };
+    o.set = [](double x) { g_opOn.store(x > 0.5); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Float, "sharpen", "ct_vr_sharpen", "CT_VR_SHARPEN", "Sharpening", "%.2f"};   // s14k
+    o.help = "Light contrast-adaptive sharpening in the output pass (0 = none). While a standalone preset is on it is off (set CT_VR_SHARPEN to override).";
+    o.def = 0.3; o.lo = 0; o.hi = 1;
+    o.get = [] { return double(g_opSharpenUi.load()); };
+    o.set = [](double x) { g_opSharpenUi.store(float(std::fmin(std::fmax(x, 0.0), 1.0))); };
+    o.off = [] { return !g_opOn.load(); };
+    o.offNote = "off: the output pass is off";
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "dof", "ct_vr_dof", "CT_VR_DOF", "Background blur"};   // s14o
+    o.help = "The game blurs the distance behind the toad (depth of field). Off: the distance stays sharp; colours, tint and haze are kept. "
+             "In a few courses the screen edges also lose a slight softness.";
+    o.after = "Applies at once.";
+    o.def = 0;
+    o.get = [] { return g_vrDofUi ? 1.0 : 0.0; };
+    o.set = [](double x) { g_vrDofUi = x > 0.5; if (ct_frame_set_dof) ct_frame_set_dof(g_vrDofUi); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Bool, "textures", "ct_vr_textures", "CT_VR_TEXPACK_ON", "Sharper textures"};   // s14s
+    o.help = "Uses enlarged, sharper copies of the game's textures where a texture pack has them (CT_VR_TEXPACK names its folder). Without a pack this does nothing.";
+    o.after = "Applies at once.";
+    o.def = 1;
+    o.get = [] { return gfxvk::ct_texpack_on() ? 1.0 : 0.0; };
+    o.set = [](double x) { gfxvk::ct_set_texpack(x > 0.5); };
+    v.push_back(o);
+    o = VrOpt{OptKind::ChoiceN, "ab", "ct_vr_ab", "CT_VR_AB", "Compare with a button"};   // s14q
+    o.help = "A live before/after test. Choose what to compare; in play, click the right stick (R3) to flip that setting at once: "
+             "the right controller buzzes = ON, the left one = OFF. The game does not see R3 while a comparison is chosen. The flip is not saved; Off puts back what was set before. "
+             "Sharper picture keeps both sets of eye images so the flip has no pause. Off: nothing changes.";
+    o.after = "Applies at once. Needs the Controller vibration setting above 0 for the buzz.";
+    o.def = 0; o.lo = 0; o.hi = 4;
+    o.chv = {"Off", "Sharper picture (output pass)", "Sharpening (0 against the set value)", "Background blur", "Sharper textures"};
+    o.get = [] { return double(g_abWant.load()); };
+    o.set = [](double x) { g_abWant.store(int(std::lround(x))); ab_tick(); };
+    o.parse = [](const std::string& s, double& x) { const int k = ab_parse(s.c_str()); if (k < 0) return false; x = k; return true; };
+    o.toIni = [](double x) { return std::string(x > 3.5 ? "textures" : x > 2.5 ? "blur" : x > 1.5 ? "sharpen" : x > 0.5 ? "picture" : "off"); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Preset, "preset", "ct_vr_preset", "CT_VR_PRESET", "Standalone preset"};   // s14j
     o.group = "Picture & speed";
+    o.help = "For a standalone headset (Quest class): sets the headset's refresh rate (if it offers a choice), the internal resolution, the lowest dynamic "
+             "resolution, a GPU time limit per picture and the memory for picture copies. The numbers are estimates, not measured yet. Off: your own "
+             "settings are back.";
+    o.after = "Applies at once, except: the internal resolution changes when the menu closes (the eye images are rebuilt); picture copies already kept "
+              "are freed as the game replaces them (fully after a restart). Your saved resolution is not touched; choosing a resolution below overrides "
+              "the preset's. While a preset is on, its dynamic resolution settings are used instead of the Graphics tab's.";
+    o.def = 0; o.lo = 0; o.hi = 120;
+    o.get = [] { return double(g_preset.load()); };
+    o.set = [](double x) { apply_preset(int(std::lround(x))); };
+    o.parse = [](const std::string& s, double& x) {
+        if (s == "0" || s == "off") x = 0;
+        else if (s == "72") x = 72;
+        else if (s == "90") x = 90;
+        else if (s == "120") x = 120;
+        else return false;
+        return true;
+    };
+    o.toIni = [](double x) { return std::to_string(int(std::lround(x))); };
+    v.push_back(o);
+    o = VrOpt{OptKind::Res, "resolution", nullptr, "WWHD_RES_SCALE", "Internal resolution"};
     o.help = "Same as Graphics > Internal resolution (that tab saves it). The eye images are as sharp as this. Higher costs speed.";
     o.after = "Applies when the menu closes (the eye images are rebuilt). Reset leaves it alone.";
     o.noReset = true;
@@ -4354,6 +5564,7 @@ void vr_opts_load() {
         line += buf;
     }
     vr_logf("[ct menu] VR settings at start: %s", line.c_str());
+    g_abReady = true;   // s14q: a chosen comparison starts at the first pad read
 }
 void vr_opts_snapshot() {  // menu opened
     for (auto& o : g_vrOpts) o.before = o.get();
@@ -4407,6 +5618,19 @@ void vr_tab_draw() {
             nv = f;
             break;
         }
+        case OptKind::Preset: {  // s14j
+            ImGui::TextUnformatted(o.label);
+            static const int pv[4] = {0, 72, 90, 120};
+            static const char* const pn[4] = {"Off", "72 Hz", "90 Hz", "120 Hz"};
+            for (int k = 0; k < 4; ++k) {
+                ImGui::SameLine();
+                char id[32];
+                std::snprintf(id, sizeof id, "%s##preset%d", pn[k], k);
+                const bool cur = int(std::lround(nv)) == pv[k];
+                if (ImGui::RadioButton(id, cur) && !cur) { changed = true; nv = pv[k]; }
+            }
+            break;
+        }
         case OptKind::Res: {  // s13e: the Graphics tab's resolution radios
             ImGui::TextUnformatted(o.label);
             static const float sc[4] = {1.0f, 1.5f, 2.0f, 3.0f};
@@ -4427,6 +5651,16 @@ void vr_tab_draw() {
                 ImGui::SameLine();
                 char id[40];
                 std::snprintf(id, sizeof id, "%s##%s%d", o.ch[k], o.name, k);
+                if (ImGui::RadioButton(id, cur == k) && cur != k) { changed = true; nv = k; }
+            }
+            break;
+        }
+        case OptKind::ChoiceN: {  // s14q
+            ImGui::TextUnformatted(o.label);
+            const int cur = int(std::lround(nv));
+            for (int k = 0; k < int(o.chv.size()); ++k) {
+                char id[96];
+                std::snprintf(id, sizeof id, "%s##%s%d", o.chv[k], o.name, k);
                 if (ImGui::RadioButton(id, cur == k) && cur != k) { changed = true; nv = k; }
             }
             break;
@@ -4484,6 +5718,20 @@ void vr_tab_draw() {
         }
     }
     W::help("Puts the settings of this tab back to their defaults (items set by an environment variable are left alone; the internal resolution stays with the Graphics tab). Saved when the menu closes.");
+    if (ct_nfp_enabled()) {  // s14i: make the game believe an amiibo was tapped (CT_VR_AMIIBO=0 removes this)
+        ImGui::Spacing();
+        ImGui::SeparatorText("amiibo");
+        const bool det = ct_nfp_detecting();
+        ImGui::BeginDisabled(!det);
+        if (ImGui::Button("Tap Toad amiibo") && ct_nfp_tap(1)) overlay::set_open(false, overlay::OpenReason::CloseButton);
+        ImGui::SameLine();
+        if (ImGui::Button("Tap other amiibo") && ct_nfp_tap(2)) overlay::set_open(false, overlay::OpenReason::CloseButton);
+        ImGui::EndDisabled();
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", det ? "Use on the course-select screen. Toad needs a cleared course."
+                                     : "Use on the course-select screen. Toad needs a cleared course. (The game is not looking for an amiibo now.)");
+        ImGui::PopStyleColor();
+    }
 }
 }  // namespace
 
@@ -4524,6 +5772,7 @@ bool ct_xr_menu_pause() {
         std::this_thread::sleep_for(std::chrono::milliseconds(16));
     }
     vr_opts_close();  // s13c: log what changed, save once
+    ct_nfp_menu_closed();  // s14i: a queued amiibo tap starts its 3 s now
     {  // s13b: remember the distance
         const float d = g_menuDist.load();
         vr_logf("[ct menu] distance %.2f m", d);
@@ -4537,11 +5786,23 @@ bool ct_xr_menu_pause() {
 // backend.cpp, right after hostui::load_saved_options() (main thread, before the overlay's first frame): s13c, the VR tab.
 // CT_VR_MENU_TAB=0: no tab and no settings.ini values (as s13b).
 void ct_xr_settings_init() {
-    if (!wanted() || !g_vrMenu || env_off("CT_VR_MENU_TAB")) return;
+    if (!wanted()) return;
+    preset_env_apply();  // s14j: CT_VR_PRESET works without the tab too, and before the tab reads settings.ini (its choice is then fixed)
+    if (!g_vrMenu || env_off("CT_VR_MENU_TAB")) return;
     vr_opts_build();
     vr_opts_load();
     overlay::ext::add_tab(overlay::ext::Tab{"vr", "VR", vr_tab_draw, nullptr, nullptr}, "saves");
     vr_logf("[ct menu] VR tab registered (before Saves; CT_VR_MENU_TAB=0 removes it)");
+}
+
+// s14j: overlay_sdl.cpp graphics_changed (weak call), the internal resolution it is about to save to settings.ini. A preset's own
+// resolution is not saved: the owner's stays in the file. Picking another resolution while a preset is on makes that the owner's.
+float ct_xr_res_to_save(float requested) {
+    const float applied = g_presetApplied.load();
+    if (applied <= 0.0f) return requested;
+    if (requested == applied) return g_presetOwner.load();
+    g_presetApplied.store(0.0f);  // the owner chose another one: theirs now, the preset no longer holds the resolution
+    return requested;
 }
 
 // vulkan/stereo.cpp stereo_latch, the frame boundary (render thread): the newest eye poses become the eyes
@@ -4968,6 +6229,7 @@ static double g_fpHeadFwd[3];                          // g_drivenMutex
 static unsigned long long g_fpHeadFwdFrame = ~0ull;    // g_drivenMutex: g_gameFrames of the last write
 struct CartAimFrame { double out[12] = {}, rot[9] = {}, head[3] = {}, units = 0.0; } g_cartAimFrame;   // s13n: g_drivenMutex, written with g_fpHeadFwd
 bool ct_vr_fp_on() { return g_fpOn.load(std::memory_order_relaxed); }
+int ct_vr_flat_picture() { return g_flatLast.load(std::memory_order_relaxed); }   // s14a: 1 flat, 0 tracked, -1 not known yet
 bool ct_vr_cart_cam_on() { return g_cartOn.load(std::memory_order_relaxed); }  // s12m
 bool ct_vr_fp_head_forward(double* fwd) {
     if (!fwd || !g_fpOn.load(std::memory_order_relaxed)) return false;   // s13o: first person only (the cart camera keeps the game's aim)
@@ -5630,8 +6892,8 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
         if (!std::memcmp(g_lastHeadView, out, sizeof out)) {
             std::memcpy(view, out, sizeof out);
             if (mode == 2 && lens && f.eye[0].tanRight > 0) {
-                lens[0] = float(1.1 * std::fmax(f.eye[0].tanRight, -f.eye[0].tanLeft));
-                lens[1] = float(1.1 * std::fmax(f.eye[0].tanUp, -f.eye[0].tanDown));
+                lens[0] = float(lens_margin() * std::fmax(f.eye[0].tanRight, -f.eye[0].tanLeft));  // s14j: was 1.1
+                lens[1] = float(lens_margin() * std::fmax(f.eye[0].tanUp, -f.eye[0].tanDown));
                 return 3;
             }
             return 1;
@@ -5719,8 +6981,8 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
     if (mode == 2 && lens) {
         // the headset's frustum and a tenth more: the game culls with its lens, and each eye stands a
         // little to the side of the head's middle
-        const double across = 1.1 * std::fmax(f.eye[0].tanRight, -f.eye[0].tanLeft);
-        const double up = 1.1 * std::fmax(f.eye[0].tanUp, -f.eye[0].tanDown);
+        const double across = lens_margin() * std::fmax(f.eye[0].tanRight, -f.eye[0].tanLeft);  // s14j: was 1.1
+        const double up = lens_margin() * std::fmax(f.eye[0].tanUp, -f.eye[0].tanDown);
         if (across > 0.1 && up > 0.1) {
             lens[0] = float(across);  // tangents of the half angles the game should use
             lens[1] = float(up);
@@ -5780,6 +7042,8 @@ void ct_xr_shutdown() {
                    "xr mutex wait: shutdown", "xr mutex held: shutdown");
     for (auto& sc : g.swapchain)
         if (sc) xrDestroySwapchain(sc);
+    for (auto& sc : g_altSet.sc)   // s14q
+        if (sc) { xrDestroySwapchain(sc); sc = XR_NULL_HANDLE; }
     if (xrq::on) {  // s11g: the ordering objects (the session still exists; the XR batch, if any, only waits for the already signalled semaphore)
         using namespace gfxvk;
         if (xrq::pending) vkWaitForFences(R.device, 1, &xrq::fence, VK_TRUE, 2000000000ull);
@@ -5794,6 +7058,7 @@ void ct_xr_shutdown() {
         g_floorSpace = XR_NULL_HANDLE;
     }
     if (g.local) xrDestroySpace(g.local);
+    hap_stop("shutdown");   // s14b: while the session still exists
     if (g.session) xrDestroySession(g.session);
     xrDestroyInstance(g.instance);
     g.local = XR_NULL_HANDLE;
@@ -5837,6 +7102,39 @@ float ct_xr_frame_aspect() {
 }
 }  // namespace gfxvk
 
+// s14d: the microphone lifts (LiftMike, LiftMikeSlide, LiftMikeBlockRail) ask the game's microphone object whether somebody blows. D-pad down (kDown 0x0100:
+// the Frame controllers' D-pad and the Xbox pad both arrive in ct_xr_pad as p.buttons) stands for the blow while a course is shown (g_showingCourse, as the L2
+// toggle) and our VR menu is closed; there the game does not see D-pad down. CT_VR_MIC_BUTTON=0: nothing changes. The hooks 02451C2C / 02451C54
+// (runtime/ct_frame.cpp) ask ct_vr_mic_blow / ct_vr_mic_power. CT_VR_MIC_POWER (default 2000, 0..10000) is the breath power the lifts get.
+namespace {
+struct MicCfg { bool on; int power; };
+const MicCfg& mic_cfg() {
+    static const MicCfg cfg = [] {
+        MicCfg m{!env_off("CT_VR_MIC_BUTTON"), 2000};
+        const char* e = std::getenv("CT_VR_MIC_POWER");
+        if (e && *e) {
+            char* end = nullptr;
+            const long v = std::strtol(e, &end, 10);
+            if (end != e) m.power = int(v < 0 ? 0 : v > 10000 ? 10000 : v);
+        }
+        LOG("[ct mic] CT_VR_MIC_BUTTON=%d (%s), CT_VR_MIC_POWER=%d (0..10000; the lifts start above 80); button = D-pad down, hidden from the game while a course is shown",
+            m.on ? 1 : 0, m.on ? "on" : "off: pad and getters unchanged", m.power);
+        return m;
+    }();
+    return cfg;
+}
+std::atomic<bool> g_micHeld{false};      // the blow button is held in a course (written by ct_xr_pad, read by the hooks)
+std::atomic<unsigned> g_micHoldId{0};    // +1 at every press
+}  // namespace
+bool ct_vr_mic_blow(unsigned* id) {
+    if (!g_micHeld.load(std::memory_order_relaxed)) return false;
+    if (id) *id = g_micHoldId.load(std::memory_order_relaxed);
+    return true;
+}
+int ct_vr_mic_power() { return mic_cfg().power; }
+
+__attribute__((weak)) bool ct_vr_game_paused();   // s14e (ct_frame.cpp): the plan B pause detection (a per-eye frame without a 3D view)
+
 // hle/system_stubs.cpp VPADRead (game thread), the GamePad as the game is about to see it. In the headset
 // the right stick's up/down belongs to the player's size controls, not to the game camera's tilt (which
 // swings the model's ground under a seated player); pressed in, the whole stick does. Left/right still
@@ -5845,25 +7143,40 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
     if (!g.running) {
         g_stickY = 0.0f;
         g_stickPressed = false;
+        g_micHeld = false;  // s14d
         g_curOn = false;  // s11o
         g_curDown = false;
         if (g_fpOn.load()) fp_leave("VR is not running");
         if (g_cartOn.exchange(false)) LOG("[ct cart] camera off: VR is not running");
         return;
     }
+    ab_tick();   // s14q
     if (g_vrMenu) {  // s13a: a quick tap of Minus (under 0.4 s) opens the Settings overlay; the game never sees Minus (input.h kMinus 0x0004)
         static bool was = false;
         static std::chrono::steady_clock::time_point t0;
         const bool down = (*buttons & 0x0004u) != 0;
+        {   // s14q: Minus held + R3 (input.h kStickR 0x00020000) flips the chosen comparison; R3 is hidden from the game while Minus is held
+            static bool wasR3 = false;
+            const bool r3 = (*buttons & 0x00020000u) != 0;
+            if (g_abCur != 0 && !overlay::is_open()) {   // s14t: R3 alone, no Minus
+                if (r3 && !wasR3) ab_flip();
+                *buttons &= ~0x00020000u;
+            }
+            wasR3 = r3;
+        }
         if (overlay::is_open()) {
             was = false;
+            g_abCombo = false;
         } else if (down && !was) {
             was = true;
+            g_abCombo = false;   // s14t: a flip made without Minus must not swallow the next Minus tap
             t0 = std::chrono::steady_clock::now();
         } else if (!down && was) {
             was = false;
             const double held = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (held < 0.4) {
+            const bool abUsed = g_abCombo;   // s14q
+            g_abCombo = false;
+            if (held < 0.4 && !abUsed) {
                 vr_logf("[ct menu] Minus tap (%.2f s): opening Settings", held);
                 overlay::set_open(true);
             }
@@ -6024,6 +7337,29 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
             was = false;
         }
         fp_tick();
+    }
+    {  // s14d: D-pad down (kDown 0x0100) = blowing into the microphone, while a course is shown and our VR menu is closed; the game does not see it there
+        const MicCfg& mc = mic_cfg();
+        // s14e: not while the game is paused (the pause menu after a course view still counts as "showing a course": layout-only frames are head-tracked): D-pad down reaches the game unchanged there
+        const bool paused = ct_vr_game_paused && ct_vr_game_paused();
+        const bool course = g_showingCourse.load() && !overlay::is_open() && !paused;
+        {
+            static bool wasPaused = false;
+            static int plines = 0;
+            const bool pausedShown = paused && g_showingCourse.load();
+            if (pausedShown != wasPaused) {
+                wasPaused = pausedShown;
+                if (plines < 10) { ++plines; LOG("[ct mic] game %s while a course picture is up: D-pad down %s", pausedShown ? "paused" : "running again", pausedShown ? "goes to the game" : "is the blow button again"); }
+            }
+        }
+        const bool held = mc.on && course && (*buttons & 0x0100u) != 0;
+        if (mc.on && course) *buttons &= ~0x0100u;
+        static int lines = 0;
+        if (held != g_micHeld.load(std::memory_order_relaxed)) {
+            if (held) g_micHoldId.fetch_add(1);
+            g_micHeld = held;
+            if (lines < 40) { ++lines; LOG("[ct mic] blow button (D-pad down) %s (hold %u)", held ? "DOWN" : "UP", g_micHoldId.load()); }
+        }
     }
     {  // s10d/s11n: R1 (kR 0x10) raises the viewpoint (the course goes down), L1 (kL 0x20) lowers it (the course goes up) while held; the game does not see them (only while the course is shown). The saved offset is the course's.
         static auto last = std::chrono::steady_clock::now();

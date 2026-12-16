@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>  // s14l: mem::init reports errno
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -177,13 +178,25 @@ void init() {
 #else
     // Never replace existing mappings: requesting a hint and checking the result is safe on
     // systems whose headers lack MAP_FIXED_NOREPLACE.
+    // phones and headsets have little RAM and strict commit accounting (vm.overcommit_memory=2 refuses a 4 GiB writable
+    // mapping up front): pages are committed on first touch. s14l: the same on every Linux; CT_MMAP_RESERVE=1 = the old, counted mapping.
+    int map_flags = MAP_PRIVATE|MAP_ANONYMOUS;
 #ifdef __ANDROID__
-    // phones have little RAM and strict commit accounting: pages are committed on first touch
-    void* p = mmap(PPC_MEM_BASE,0x100000000ull,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0);
+    map_flags |= MAP_NORESERVE;
 #else
-    void* p = mmap(PPC_MEM_BASE,0x100000000ull,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    { const char* e = getenv("CT_MMAP_RESERVE"); if(!(e && *e && *e!='0')) map_flags |= MAP_NORESERVE; }
 #endif
-    if(p != PPC_MEM_BASE) { if(p!=MAP_FAILED)munmap(p,0x100000000ull); fatal("cannot reserve guest address space at %p",PPC_MEM_BASE); }
+    void* p = mmap(PPC_MEM_BASE,0x100000000ull,PROT_READ|PROT_WRITE,map_flags,-1,0);
+    const int map_errno = errno;
+    if(p != PPC_MEM_BASE) {
+        if(p==MAP_FAILED) fatal("cannot reserve guest address space: mmap of 4 GiB at %p failed, errno=%d (%s); "
+                                "a build with CT_LOW_MEM_BASE uses a base of 64 GiB, for a 39-bit address space (CT_MMAP_RESERVE=%d)",
+                                (void*)PPC_MEM_BASE, map_errno, strerror(map_errno), (map_flags & MAP_NORESERVE) ? 0 : 1);
+        munmap(p,0x100000000ull);
+        fatal("cannot reserve guest address space at %p: the kernel gave %p instead (the range is in use or beyond this "
+              "process's address space; a 39-bit address space ends at 0x8000000000, the base here needs CT_LOW_MEM_BASE or an arm64 build)",
+              (void*)PPC_MEM_BASE, p);
+    }
     if(mprotect(PPC_MEM_BASE,0x10000,PROT_NONE))fatal("cannot protect guest null page");
 #endif
     // texture change detection (write_watch.h): after the crash handler, which it chains to
