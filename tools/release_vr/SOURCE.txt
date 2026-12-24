@@ -1,0 +1,43 @@
+SOURCE CODE
+
+Parts of the program in this package are under the Mozilla Public License 2.0
+(ZeldaWWHDRecomp, the code taken from Cemu, and this project's own runtime and
+tools). Their source code, exactly as built, is in
+
+    TreasureTrackerVR-0.9-source.zip
+
+offered on the same page as this package, at no charge. If you cannot find it
+there, ask the person or the page you got the package from. The licence text is
+in LICENSE.txt and in the folder "licences" (https://mozilla.org/MPL/2.0/).
+
+Upstream project: https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp
+(commit 59aa6ddeadd08b557a17743834a2d89a1d2dfc11, with the changes that are in
+the source zip).
+
+Third-party libraries used unchanged, built from these releases:
+    SDL 3.4.18              https://github.com/libsdl-org/SDL
+    OpenXR-SDK 1.1.63       https://github.com/KhronosGroup/OpenXR-SDK
+    glslang 16.0.0          https://github.com/KhronosGroup/glslang
+    zlib 1.3.1              https://github.com/madler/zlib
+    LZ4 1.10.0              https://github.com/lz4/lz4
+    Zstandard 1.5.7         https://github.com/facebook/zstd
+    Vulkan headers 1.4.363  https://github.com/KhronosGroup/Vulkan-Headers
+Compiler in the package:
+    llvm-mingw 20261202     https://github.com/mstorsjo/llvm-mingw
+Python in the package:
+    Python 3.14.8 (embeddable)  https://www.python.org/
+
+To build the package from the source zip (on Windows, with Visual Studio 2022
+Build Tools for CMake and Ninja, the Vulkan SDK headers, and the sources of the
+libraries above unpacked as <name>-src folders: glslang-src, sdl3-src,
+zlib-src, lz4-src, zstd-src, ct_openxr_sdk-src). The build also needs one
+translation of your own game in build\gen (tools\recompile.py): it only
+counts the files.
+
+
+    tools\release_vr\build_kit.ps1 -DependencySources <folder with the -src folders>
+    tools\release_vr\make_package.ps1
+    tools\release_vr\make_source.ps1
+
+The game code is not part of the source or of the package: it is translated on
+your own PC from your own copy of the game.

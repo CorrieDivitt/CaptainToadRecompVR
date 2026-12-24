@@ -19,3 +19,7 @@ __pycache__/
 *.wua
 *.log
 /save/
+# hand models dumped from SteamVR, capture pictures, release output
+*.glb
+/captures/
+/release-out/

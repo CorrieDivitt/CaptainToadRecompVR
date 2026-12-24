@@ -617,6 +617,11 @@ void ct_frame_set_shake(bool on) {  // s13c: VR menu; any thread
     (void)pb_shake_both();  // seed first, so the env value cannot overwrite this later
     g_shakeBoth.store(on);
 }
+// s15b/s15c: CT_VR_FP_HIDE_SILHOUETTE (default 1; 0 off): in first person also hide Toad's see-through-walls silhouettes.
+// Only while 'Hide Toad in first person' is on: a shown Toad keeps his silhouette.
+std::atomic<bool> g_fpHideSil{[] { const char* e = std::getenv("CT_VR_FP_HIDE_SILHOUETTE"); return !(e && e[0] == '0'); }()};
+void ct_frame_set_silhouette(bool on) { g_fpHideSil.store(on); }
+bool ct_frame_silhouette() { return g_fpHideSil.load(); }
 std::atomic<bool> g_fpHideModel{true};  // s13d: run-time value (the VR menu); seeded from CT_VR_FP_HIDE_MODEL
 bool pb_fp_hide_seed() {
     static const bool v = [] { const char* e = std::getenv("CT_VR_FP_HIDE_MODEL"); const bool b = !(e && e[0] == '0'); g_fpHideModel.store(b); return b; }();
@@ -728,6 +733,7 @@ extern "C" void hook_02290CD0(Cpu* c) {
 // target (not the headset's), so a short walk shows how well the camera target follows Toad.
 namespace {
 uint32_t g_toad_holder = 0, g_toad_kit = 0;
+uint32_t g_stage_scene = 0;  // s15c: the StageScene last drawn (the course id is read live through it, never kept)
 uint32_t g_toad_pick_actor = 0;  // s12c: the actor the game's own code picks as the current player (0: none known: entry 0)
 unsigned long long g_toad_frame = ~0ull;
 int g_toad_lines = 0, g_toad_notes = 0;
@@ -997,12 +1003,21 @@ bool ct_toad_turn_report(char* buf, size_t cap) {
         std::fabs(now[0] - g_turn_wrote[0]) + std::fabs(now[2] - g_turn_wrote[2]) < 0.01f ? " [kept]" : " [changed by the game]");
     return true;
 }
+// s15c: which course scene (its actor kit) and which player: a change means another course or another picked player. False: not readable.
+bool ct_toad_ids(uint32_t* kit, uint32_t* actor) {
+    if (!pb_guest(g_toad_holder) || !toad_holder_ok(g_toad_holder) || ld32(g_toad_holder + 8) < 1) return false;
+    const uint32_t entries = ld32(g_toad_holder);
+    *kit = g_toad_kit;
+    *actor = ld32(entries + 0xC * toad_pick_index(entries, ld32(g_toad_holder + 8)));
+    return true;
+}
 // s10d: true while the course scene is being drawn (ct_toad_probe runs from StageScene::drawMain, at most 2 game frames ago)
 bool ct_toad_scene_active() { return g_toad_frame != ~0ull && g_ct_lens_frame <= g_toad_frame + 2; }
 void ct_toad_probe(Cpu* c) {
     if (g_toad_frame == g_ct_lens_frame) return;  // once a game frame (plan B draws the scene twice)
     g_toad_frame = g_ct_lens_frame;
     const uint32_t scene = c->r[3];
+    g_stage_scene = scene;  // s15c
     const uint32_t kit = pb_guest(scene) ? ld32(scene + 0x68) : 0;
     if (!pb_guest(kit)) return;
     {  // session 8g: once per kit, what [kit+0x28] holds
@@ -1209,6 +1224,128 @@ void ct_toad_probe(Cpu* c) {
             LOG("[ct fp] showed player model (mode %d): actor 0x%08X, holder 0x%08X, 0x1D=%u", mode, hiddenActor, enteredH, unsigned(ld8(enteredH + 0x1D)));
             enteredH = hiddenH = hiddenA = hiddenM = 0;
         }
+        {   // s15b: the see-through-walls silhouettes are sub-actors (own class, vtable 100AB274) without IsSyncHide, so al::hideModel
+            // on M leaves them drawn. The sub-actor keeper is [actor+0x74]: count +8, pointer array +0xC, an entry's actor at +0.
+            constexpr int kMaxSil = 16, kMaxWalk = 64, kMaxDepth = 4;
+            static uint32_t silKit = 0, silOwner[kMaxSil], silList[kMaxSil];  // the ones hidden by us, and the model each belongs to
+            static int silN = 0;
+            auto walk = [&](uint32_t root, uint32_t* out, int* walked) -> int {
+                uint32_t stack[kMaxWalk];
+                int depth[kMaxWalk], top = 0, seenActors = 0, n = 0;
+                stack[top] = root, depth[top] = 0, ++top;
+                while (top > 0) {
+                    --top;
+                    const uint32_t a = stack[top];
+                    const int d = depth[top];
+                    const uint32_t keeper = ld32(a + 0x74);
+                    if (d >= kMaxDepth || !pb_guest(keeper)) continue;
+                    const uint32_t count = ld32(keeper + 8), arr = ld32(keeper + 0xC);
+                    if (count == 0 || count > 32 || !pb_guest(arr)) continue;
+                    for (uint32_t i = 0; i < count && seenActors < kMaxWalk; ++i) {
+                        const uint32_t e = ld32(arr + 4 * i);
+                        if (!pb_guest(e)) continue;
+                        const uint32_t child = ld32(e);
+                        if (!pb_guest(child)) continue;
+                        ++seenActors;
+                        if (ld32(child) == 0x100AB274u && n < kMaxSil) {
+                            bool dup = false;
+                            for (int k = 0; k < n; ++k) dup |= out[k] == child;
+                            if (!dup) out[n++] = child;
+                        }
+                        if (top < kMaxWalk) stack[top] = child, depth[top] = d + 1, ++top;
+                    }
+                }
+                if (walked) *walked = seenActors;
+                return n;
+            };
+            const bool hideSil = on && g_fpHideSil.load(std::memory_order_relaxed);  // s15c: never while Toad himself is shown
+            const bool fpSil = ct_vr_fp_on && ct_vr_fp_on();
+            const uint32_t curM = H ? cur(H) : 0;
+            // show again (only ours): first person off, the switch off, Toad shown, or another model. s15c: one that the game's show
+            // call did not take (clipped) stays in the list and is tried again every frame. Another course: forgotten, nothing to call.
+            if (silN && kit != silKit) {
+                LOG("[ct sil] another course: %d silhouette(s) forgotten", silN);
+                silN = 0;
+            }
+            if (silN) {
+                const char* whyShow = !fpSil ? "first person off" : !hideSil ? "switch off or Toad shown" : nullptr;
+                int shown = 0, gone = 0, pending = 0, keep = 0;
+                for (int i = 0; i < silN; ++i) {
+                    const uint32_t s = silList[i], owner = silOwner[i];
+                    if (whyShow || (curM && curM != owner)) {
+                        uint32_t found[kMaxSil];
+                        const int n = pb_guest(owner) ? walk(owner, found, nullptr) : 0;
+                        bool present = false;
+                        for (int k = 0; k < n; ++k) present |= found[k] == s;
+                        if (!present) { ++gone; continue; }
+                        if (flag(s, 5) == 1 && f_0233552C) runH(f_0233552C, s);
+                        if (flag(s, 5) == 0) { ++shown; continue; }
+                        ++pending;
+                    }
+                    silList[keep] = s, silOwner[keep] = owner, ++keep;
+                }
+                static int lastPending = 0;
+                if (shown || gone || pending != lastPending) {
+                    static int lines = 0;
+                    if (lines < 200) {
+                        ++lines;
+                        LOG("[ct sil] %s: showed %d of %d silhouette(s) again, %d gone, %d still to show", whyShow ? whyShow : "another model", shown,
+                            silN, gone, pending);
+                    }
+                }
+                lastPending = pending;
+                silN = keep;
+            }
+            if (fpSil && curM) {
+                uint32_t found[kMaxSil];
+                int walked = 0;
+                const int n = walk(curM, found, &walked);
+                static uint32_t toldM = 0, toldKit = 0;
+                if (toldM != curM || toldKit != kit) {
+                    toldM = curM, toldKit = kit;
+                    LOG("[ct sil] model 0x%08X: %d sub-actor(s) walked, %d silhouette(s); CT_VR_FP_HIDE_SILHOUETTE %d", curM, walked, n, hideSil ? 1 : 0);
+                }
+                {  // address, flag5, visible byte: first time and on change, at most once a second
+                    static uint32_t logA[kMaxSil];
+                    static int logF[kMaxSil], logV[kMaxSil], logN = 0, lines = 0;
+                    static auto lastSil = PbClock::time_point{};
+                    const auto now = PbClock::now();
+                    if (now - lastSil >= std::chrono::seconds(1)) {
+                        int f5[kMaxSil], v[kMaxSil];
+                        bool changed = n != logN;
+                        for (int i = 0; i < n; ++i) {
+                            f5[i] = flag(found[i], 5), v[i] = vis(found[i]);
+                            changed |= i >= logN || logA[i] != found[i] || logF[i] != f5[i] || logV[i] != v[i];
+                        }
+                        if (changed && lines < 400) {
+                            lastSil = now;
+                            logN = n;
+                            for (int i = 0; i < n; ++i) {
+                                logA[i] = found[i], logF[i] = f5[i], logV[i] = v[i];
+                                ++lines;
+                                LOG("[ct sil] 0x%08X flag5=%d visible=%d (model 0x%08X)", found[i], f5[i], v[i], curM);
+                            }
+                        }
+                    }
+                }
+                if (hideSil && f_02335610) {
+                    for (int i = 0; i < n; ++i) {
+                        if (flag(found[i], 5) != 0) continue;
+                        runH(f_02335610, found[i]);
+                        if (flag(found[i], 5) != 1) continue;  // dead or clipped: the game's call did nothing
+                        bool have = false;
+                        for (int k = 0; k < silN; ++k) have |= silList[k] == found[i];
+                        if (!have && silN < kMaxSil) {
+                            silOwner[silN] = curM;
+                            silList[silN++] = found[i];
+                            silKit = kit;
+                            static int hlines = 0;
+                            if (hlines < 100) { ++hlines; LOG("[ct sil] hid silhouette 0x%08X (model 0x%08X)", found[i], curM); }
+                        }
+                    }
+                }
+            }
+        }
     }
     {  // s11r: the facing, once a second (CT_TOAD_FRONT_LOG=1 on; default off since s12a)
         static const bool on = [] { const char* e = std::getenv("CT_TOAD_FRONT_LOG"); return e && *e && *e != '0'; }();
@@ -1320,7 +1457,10 @@ extern "C" void hook_0229D1CC(Cpu* c) {
 // -1 = no timer, f1 the root pane's Y in layout units; the End state runs when [this+0x5C] >= 0 and the step
 // reaches it). The in-course how-to-play tips all pass -1 and f1 = 0 (the bottom of the screen). In VR (CT_VR=1):
 // a timer (CT_VR_TIPS_FRAMES, default 180 = 3 s; 0 keeps -1) and Y moved up (CT_VR_TIPS_Y, default +550; 0 keeps
-// the position). CT_VR_TIPS=0 leaves the tip untouched. Every call is logged (re-shows are visible).
+// the position). CT_VR_TIPS=0 leaves the tip untouched.
+// s15c: Y defaults to +900 while the picture is head-tracked (the room view), +550 on the flat screen (CT_VR_TIPS_Y sets both);
+// CT_VR_TIPS_COURSES (course ids, default "3,4" = 1-1 and 1-2; "all" = every course): tips in other courses are not shown.
+// CT_VR_TIPS_TEST=1: the same in a flat run (CT_VR unset). Logged when something changes.
 // s13e: run-time values for the VR menu (any thread); seeded once from the env vars, then the menu may overwrite them
 std::atomic<bool> g_tipsOn{false}, g_wipeOn{false};
 std::atomic<float> g_hudX{-600.0f}, g_hudY{300.0f}, g_vrWide{0.0f};
@@ -1348,27 +1488,94 @@ void ct_frame_set_wipe(bool on) { (void)pb_menu_seed(); g_wipeOn.store(on); }
 void ct_frame_set_hud(float x, float y) { (void)pb_menu_seed(); g_hudX.store(x); g_hudY.store(y); }
 void ct_frame_set_wide(float a) { (void)pb_menu_seed(); g_vrWide.store(a); }
 extern "C" __attribute__((weak)) void f_020F2A7C_orig(Cpu* c);
+__attribute__((weak)) int ct_vr_flat_picture();  // ct_xr_host.cpp; 1 flat, 0 tracked, -1 not known yet
+namespace {
+struct TipsCfg {
+    double yRoom = 900.0, yFlat = 550.0;
+    bool test = false;
+    int courses[32] = {};
+    int nCourses = 0;  // 0: every course
+};
+const TipsCfg& tips_cfg() {
+    static const TipsCfg cfg = [] {
+        TipsCfg t;
+        const char* e = std::getenv("CT_VR_TIPS_Y");
+        if (e && *e) t.yRoom = t.yFlat = std::atof(e);
+        const char* vr = std::getenv("CT_VR");
+        e = std::getenv("CT_VR_TIPS_TEST");
+        t.test = e && e[0] == '1' && !(vr && vr[0] == '1');
+        e = std::getenv("CT_VR_TIPS_COURSES");
+        for (const char* p = e ? e : "3,4"; *p && t.nCourses < 32;) {
+            if (*p < '0' || *p > '9') { ++p; continue; }
+            char* end = nullptr;
+            t.courses[t.nCourses++] = int(std::strtol(p, &end, 10));
+            p = end;
+        }
+        return t;
+    }();
+    return cfg;
+}
+// the course id as the game's own getter 022A322C reads it: [[[[StageScene+0xE4]+8]+0x40]+4]. -1: not readable.
+int tips_course_id() {
+    if (!ct_toad_scene_active()) return -1;  // the scene pointer may be a course that is gone
+    uint32_t p = g_stage_scene;
+    if (!pb_guest(p)) return -1;
+    p = ld32(p + 0xE4);
+    if (!pb_guest(p)) return -1;
+    p = ld32(p + 8);
+    if (!pb_guest(p)) return -1;
+    p = ld32(p + 0x40);
+    if (!pb_guest(p)) return -1;
+    const int id = int(ld32(p + 4));
+    return id > 0 && id < 1000 ? id : -1;
+}
+}  // namespace
+void ct_frame_tips_config(char* buf, size_t cap) {
+    const TipsCfg& t = tips_cfg();
+    char list[200] = "all";
+    int at = 0;
+    for (int i = 0; i < t.nCourses && at < int(sizeof list) - 16; ++i) at += std::snprintf(list + at, sizeof list - at, "%s%d", i ? "," : "", t.courses[i]);
+    std::snprintf(buf, cap, "CT_VR_TIPS_Y=%.0f (flat screen %.0f), CT_VR_TIPS_COURSES=%s, CT_VR_TIPS_TEST=%d", t.yRoom, t.yFlat, list, t.test ? 1 : 0);
+}
 extern "C" void hook_020F2A7C(Cpu* c) {
     (void)pb_menu_seed();
-    const bool on = g_tipsOn.load(std::memory_order_relaxed);  // s13e: live
+    const TipsCfg& cfg = tips_cfg();
+    const char* tipsEnv = std::getenv("CT_VR_TIPS");
+    const bool on = g_tipsOn.load(std::memory_order_relaxed) || (cfg.test && !(tipsEnv && tipsEnv[0] == '0'));  // s13e: live; s15c: the flat test
     static const int frames = [] {
         const char* e = std::getenv("CT_VR_TIPS_FRAMES");
         return e && *e ? std::atoi(e) : 180;
     }();
-    static const double dy = [] {
-        const char* e = std::getenv("CT_VR_TIPS_Y");
-        return e && *e ? std::atof(e) : 550.0;
-    }();
     if (on) {
+        const bool room = ct_vr_flat_picture && ct_vr_flat_picture() == 0;
+        const double dy = room ? cfg.yRoom : cfg.yFlat;
+        const int id = tips_course_id();
+        bool shown = cfg.nCourses == 0 || id < 0;  // unreadable: show
+        for (int i = 0; i < cfg.nCourses; ++i) shown |= cfg.courses[i] == id;
         const int32_t oldFrames = int32_t(c->r[6]);
         const double oldY = c->f[1].ps0;
         int32_t newFrames = oldFrames;
         if (oldFrames == -1 && frames > 0) newFrames = frames;
         const double newY = oldY + dy;
+        {  // log when it changes, per icon (one caller asks again every frame)
+            const bool sc = pb_guest(g_stage_scene) && ct_toad_scene_active();
+            const int d8 = sc ? int(ld32(g_stage_scene + 0xD8)) : -1, dc = sc ? int(ld32(g_stage_scene + 0xDC)) : -1,
+                      e0 = sc ? int(ld32(g_stage_scene + 0xE0)) : -1;
+            struct Told { int id, d8, dc, e0; bool shown, set; double y; };
+            static Told told[16] = {};
+            static int lines = 0;
+            Told& t = told[c->r[4] & 15u];
+            if (lines < 300 && (!t.set || t.id != id || t.d8 != d8 || t.dc != dc || t.e0 != e0 || t.shown != shown || t.y != newY)) {
+                ++lines;
+                t = Told{id, d8, dc, e0, shown, true, newY};
+                LOG("[ct tips] %s: course id %d (scene +0xD8 %d, +0xDC %d, +0xE0 %d), icon %u, caller LR 0x%08X, frames %d->%d, y used %.1f->%.1f (%s)",
+                    shown ? "shown" : "skipped", id, d8, dc, e0, c->r[4], c->lr, int(oldFrames), int(newFrames), oldY, newY,
+                    room ? "room view" : "flat screen");
+            }
+        }
+        if (!shown) return;  // s15c: not one of CT_VR_TIPS_COURSES: the tip is not started
         c->r[6] = uint32_t(newFrames);
         c->f[1].ps0 = newY;
-        LOG("[ct tips] show: caller LR 0x%08X, icon %u, text 0x%08X, frames %d->%d, y %.1f->%.1f", c->lr, c->r[4], c->r[5],
-            int(oldFrames), int(newFrames), oldY, newY);
     }
     if (f_020F2A7C_orig) f_020F2A7C_orig(c);
 }
@@ -1559,7 +1766,8 @@ extern "C" void hook_021D01E0(Cpu* c) {
                 const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
                 if (n > 1e-6 && std::isfinite(n)) { for (double& v : d) v /= n; have = true; }
             }
-        } else if (ct_vr_fp_head_forward && ct_vr_fp_head_forward(h)) {   // gaze (s12f, now also in the cart camera)
+        }
+        if (!have && ct_vr_fp_head_forward && ct_vr_fp_head_forward(h)) {   // gaze (s12f, now also in the cart camera); s15i: also pointer mode without a tracked controller
             d[0] = h[0] * 100.0; d[1] = h[1] * 100.0 - drop; d[2] = h[2] * 100.0;
             const double n = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
             if (n > 1e-6 && std::isfinite(n)) { for (double& v : d) v /= n; have = true; }
@@ -2431,10 +2639,117 @@ bool ct_wipe_get(char* name, float* cr, int* alpha, int* col, unsigned long long
     return true;
 }
 
+// s15e: the game's one-frame screen capture ([sequence+0xA0]): +4 TV armed, +6 TV captured (0243C3B8). The TV draw 02297CCC draws the scene,
+// shows the capture if +6 (0243C4A0), then captures if armed. hook_02297CCC runs that once per eye, so the right eye found the left eye's
+// +6 and showed the left eye's picture. CT_VR_CAPTURE_SKIP (default 1; 0 = as before), frames drawn once per eye only:
+//   a short freeze (armed by the sequence state 02299D0C, return address 02299EAC): +6 is cleared before each eye, both show the live scene;
+//   any other capture: the right eye does not show what the left eye captured in this very frame.
+// Both put +6 back after the right eye's draw as the game expects it. +7 (GamePad) and the freeze's frame counter are not touched.
+namespace {
+std::atomic<bool> g_capSkip{[] { const char* e = std::getenv("CT_VR_CAPTURE_SKIP"); return !(e && e[0] == '0'); }()};
+uint32_t g_capShort = 0;  // the capture object armed as a short freeze; 0: none
+struct CapDraw {
+    uint32_t obj = 0;      // this TV draw's capture object (0: leave it alone)
+    bool act = false;      // the switch, as it was when this TV draw began
+    bool shortFreeze = false;
+    uint8_t before = 0;    // +6 before the left eye's draw
+    uint8_t after = 0;     // +6 after the left eye's draw
+    bool wrote = false;    // +6 changed by us
+} g_cap;
+void cap_begin(uint32_t sequence) {  // before the first (or only) draw of a plan B frame
+    g_cap = CapDraw{};
+    const uint32_t obj = pb_guest(sequence) ? ld32(sequence + 0xA0) : 0;
+    if (!pb_guest(obj)) return;
+    const uint8_t armed = ld8(obj + 4), taken = ld8(obj + 6);
+    if (g_capShort && (g_capShort != obj || (!armed && !taken))) g_capShort = 0;  // the game has cleared it (02298344), or another sequence
+    g_cap.obj = obj;
+    g_cap.act = g_capSkip.load(std::memory_order_relaxed);
+    g_cap.shortFreeze = g_capShort == obj;
+    g_cap.before = taken;
+}
+void cap_left() {  // the frame is one with a draw for each eye: before the left eye's scene
+    if (!g_cap.obj || !g_cap.act || !g_cap.shortFreeze) return;
+    st8(g_cap.obj + 6, 0);
+    g_cap.wrote = true;
+}
+void cap_right() {  // between the two eyes' draws
+    if (!g_cap.obj || !g_cap.act) return;
+    g_cap.after = ld8(g_cap.obj + 6);
+    // no second capture follows: the left eye's draw has used up the arm (+4), so the texture keeps the left eye's picture
+    if (g_cap.shortFreeze || (!g_cap.before && g_cap.after)) {
+        st8(g_cap.obj + 6, 0);
+        g_cap.wrote = true;
+    }
+}
+void cap_end() {  // after the right eye's draw
+    if (g_cap.obj && g_cap.act) {
+        if (g_cap.wrote) st8(g_cap.obj + 6, g_cap.before || g_cap.after ? 1 : 0);
+        // a line when what is done changes (0: nothing captured, nothing to say)
+        static int told = 0, lines = 0;
+        static unsigned long long last = 0;
+        const int what = g_cap.shortFreeze ? (g_cap.before ? 2 : g_cap.after ? 1 : 0)
+                         : g_cap.before    ? (g_cap.after ? 4 : 0)
+                                           : (g_cap.after ? 3 : 0);
+        if (what && (what != told || g_ct_lens_frame - last > 2) && lines < 400) {
+            static const char* const text[5] = {
+                "",
+                "short freeze, capture taken: left eye live, right eye live (not shown)",
+                "short freeze: left eye live, right eye live (the frozen picture is not shown)",
+                "transition, capture taken: left eye live, right eye live (the left eye's new picture is not shown)",
+                "transition: left eye and right eye show the captured picture, as before"};
+            ++lines;
+            LOG("[ct capture] frame %llu: %s", static_cast<unsigned long long>(g_ct_lens_frame), text[what]);
+        }
+        told = what;
+        last = g_ct_lens_frame;
+    }
+    g_cap = CapDraw{};
+}
+}  // namespace
+void ct_frame_set_capture_skip(bool on) { g_capSkip.store(on); }
+bool ct_frame_capture_skip() { return g_capSkip.load(); }
+
+// EUR v16 0x02298334 (r3 the stage sequence): arms the capture (0243C38C on [r3+0xA0], tag 0, clears +6 and +7). Seven call sites: the
+// sequence state 02299D0C's freeze request (return address 02299EAC) and six where the scene is ending.
+extern "C" __attribute__((weak)) void f_02298334_orig(Cpu* c);
+extern "C" void hook_02298334(Cpu* c) {
+    const uint32_t lr = c->lr, seq = c->r[3];
+    const bool shortFreeze = lr == 0x02299EACu;
+    g_capShort = shortFreeze && pb_guest(seq) ? ld32(seq + 0xA0) : 0;
+    static uint32_t lastLr = 0;
+    static unsigned long long lastFrame = 0;
+    static int lines = 0;
+    if ((lr != lastLr || g_ct_lens_frame - lastFrame > 1) && lines < 300) {
+        ++lines;
+        int left = -1;  // the freeze's frame counter, [[scene+0x80]] (read only); r31 is the state 02299D0C's object there
+        if (shortFreeze && pb_guest(c->r[31])) {
+            const uint32_t scene = ld32(c->r[31] + 0x18);
+            const uint32_t freeze = pb_guest(scene) ? ld32(scene + 0x80) : 0;
+            if (pb_guest(freeze)) left = int(ld32(freeze));
+        }
+        const char* caller = lr == 0x02299EACu   ? "02299D0C, freeze request"
+                             : lr == 0x02299E70u ? "02299D0C, scene ending"
+                             : lr == 0x0229884Cu ? "0229881C"
+                             : lr == 0x02298E78u || lr == 0x02298EE8u ? "02298DC8"
+                             : lr == 0x022994A0u ? "02299474"
+                             : lr == 0x0229AD34u ? "0229ACE4"
+                                                 : "unknown";
+        LOG("[ct capture] armed: lr %08X, frame %llu, caller %s, %s (freeze frames %d), CT_VR_CAPTURE_SKIP %d", lr,
+            static_cast<unsigned long long>(g_ct_lens_frame), caller, shortFreeze ? "short freeze" : "transition", left,
+            g_capSkip.load() ? 1 : 0);
+    }
+    lastLr = lr;
+    lastFrame = g_ct_lens_frame;
+    f_02298334_orig(c);
+}
+
 extern "C" void hook_02290ABC(Cpu* c) {
     ct_toad_probe(c);  // session 8c
     // build 2b: inside the sequence's draw in the headset, this is one eye's picture
-    if (g_pb_outer == 1 && pb_planb_begin(c)) g_pb_outer = 2;
+    if (g_pb_outer == 1 && pb_planb_begin(c)) {
+        g_pb_outer = 2;
+        cap_left();  // s15e
+    }
     if (g_pb_outer == 2 || g_pb_outer == 3) {
         pb_planb_scene(c, g_pb_outer == 3 ? 1 : 0);
         return;
@@ -2574,6 +2889,8 @@ extern "C" void hook_02297CCC(Cpu* c) {
     const uint32_t sequence = c->r[3];
     g_pb_outer = pb_planb_on() ? 1 : 0;
     g_pb_viewThisFrame = false;
+    g_cap = CapDraw{};  // s15e
+    if (g_pb_outer == 1) cap_begin(sequence);
     f_02297CCC_orig(c);
     if (g_pb_outer == 2) {
         ct_gx2_planb(0x103, unsigned(pb_sync_level()));
@@ -2582,7 +2899,9 @@ extern "C" void hook_02297CCC(Cpu* c) {
         if (g_pb_first) ++g_pb2.swapped;
         g_pb_outer = 3;
         c->r[3] = sequence;
+        cap_right();  // s15e
         f_02297CCC_orig(c);
+        cap_end();
         pb_put_view(g_pb_eyes.head);
         g_pb_planb = false;
         ++g_pb2.frames;

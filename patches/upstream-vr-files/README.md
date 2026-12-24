@@ -6,6 +6,7 @@ headset hooks, plan B's `ct_gx2_planb`, session 8b's console thread in `core.cpp
 changes in the same files), taken 2026-12-06 (session 8). Paths are relative to `upstream\`.
 
 To restore after a fresh `setup_reference.ps1`: copy this folder's `runtime\` over `upstream\runtime\`.
+(s15g: also `CMakeLists.txt` and `cmake\windows\app.rc.in`, the product name in the exe's version information.)
 Refresh the snapshot whenever one of these files changes (until P0.3, a proper ZeldaWWHDRecomp fork).
 
 Added in session 14 (s14j): `runtime/src/dynres.cpp`, `dynres.h` and `gfx/vulkan/overlay_sdl.cpp` (dynamic resolution target/budget

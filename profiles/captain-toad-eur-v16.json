@@ -32,10 +32,12 @@
     "022E5EF0",
     "0254BB50",
     "0254BF60",
-    "022F70A0"
+    "022F70A0",
+    "02298334"
   ],
   "status": "playable-android",
   "hook_notes": {
+    "02298334": "the stage sequence arms its one-frame screen capture (r3 sequence, capture object [r3+0xA0]; jumps to 0243C38C, which arms TV and GamePad and clears +6/+7): s15e, CT_VR_CAPTURE_SKIP: the return address tells a short freeze (02299EAC) from a scene ending; then the original (runtime/ct_frame.cpp)",
     "0235D76C": "is a sphere (r4 centre, f1 radius) inside the view frustum object at r3; returns 1/0: in VR everything is in view (runtime/ct_frame.cpp)",
     "022CBCAC": "the look-at camera works out its View (r3 camera with position +0x34, target +0x40, up +0x4C; r4 the 3x4 result): in VR the View of a layer camera becomes the player's head (runtime/ct_frame.cpp, runtime/ct_xr_host.cpp)",
     "02420F10": "per-frame function, at the same address as USA v16 (its call tree reaches GX2SwapScanBuffers): save states (runtime/ct_frame.cpp)",

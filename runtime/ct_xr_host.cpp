@@ -53,6 +53,14 @@ __attribute__((weak)) void ct_frame_set_wipe(bool);
 __attribute__((weak)) void ct_frame_set_hud(float, float);
 __attribute__((weak)) void ct_frame_set_wide(float);
 __attribute__((weak)) void ct_frame_set_dof(bool);  // s14o: ct_frame.cpp
+__attribute__((weak)) void ct_frame_set_silhouette(bool);  // s15b: ct_frame.cpp
+__attribute__((weak)) void ct_frame_tips_config(char*, size_t);  // s15c: ct_frame.cpp
+__attribute__((weak)) bool ct_frame_silhouette();          // s15b
+__attribute__((weak)) void ct_frame_set_capture_skip(bool);  // s15e: ct_frame.cpp
+__attribute__((weak)) bool ct_frame_capture_skip();          // s15e
+void ct_stereo_set_menu_open(bool open);  // s15b: ct_stereo.cpp
+void ct_stereo_gone_new(bool on);
+int ct_stereo_gone_frames();
 #include "input.h"                  // s13b: host_controller_values
 #include "rumble.h"                 // s14b: host_level (thread-safe)
 #define XR_USE_GRAPHICS_API_VULKAN
@@ -62,6 +70,7 @@ __attribute__((weak)) void ct_frame_set_dof(bool);  // s14o: ct_frame.cpp
 
 #include <atomic>
 #include <chrono>
+#include <cfloat>                   // s15l
 #include <cmath>
 #include <cstdio>
 #include <cstdarg>
@@ -459,6 +468,7 @@ double lens_margin() {
 }
 const bool g_menuPanel = !env_off("CT_VR_MENU_PANEL");   // s13a: 0: Minus tap pauses and unpauses, but no panel is drawn or shown
 constexpr uint32_t kMenuW = 1280, kMenuH = 720;          // s13a
+const bool g_menuLaser = !env_off("CT_VR_MENU_LASER");   // s15l: 0: the laser does nothing in the options menu (as before)
 // s13b: the menu panel's distance in metres (game thread writes, XR frame thread reads), 0.5..4.0
 const bool g_menuStick = !env_off("CT_VR_MENU_STICK");   // s13b: 0: the right stick does not move the panel
 std::atomic<float> g_menuDist{1.5f};
@@ -637,16 +647,17 @@ const double g_cartYawTau = fp_env("CT_VR_CART_YAW_TAU", 0.6, 0.0, 10.0);
 const double g_cartStickSpeed = fp_env("CT_VR_CART_STICK_SPEED", 90.0, 0.0, 720.0);
 const double g_cartCut = fp_env("CT_VR_CART_CUT", 800.0, 10.0, 1.0e6);
 std::atomic<bool> g_cartOn{false};
-// s13n: CT_VR_CART_AIM = game (0) | gaze (1, default) | pointer (2); env first, then the ini / VR menu (live). CT_VR_CART_AIM_DIST: the pointer's target distance, game units (default 1500).
+// s13n: CT_VR_CART_AIM = game (0) | gaze (1) | pointer (2, default since s15i; gaze while no controller is tracked); env first, then the ini / VR menu (live). CT_VR_CART_AIM_DIST: the pointer's target distance, game units (default 1500).
 std::atomic<int> g_cartAimMode{[] {
     const char* e = std::getenv("CT_VR_CART_AIM");
-    if (!e || !*e) return 1;
+    if (!e || !*e) return 2;
     if (!std::strcmp(e, "game") || e[0] == '0') return 0;
-    if (!std::strcmp(e, "pointer") || e[0] == '2') return 2;
-    return 1;
+    if (!std::strcmp(e, "gaze") || e[0] == '1') return 1;
+    return 2;
 }()};
 std::atomic<bool> g_cartPtrRide{false};   // s13n: game thread (ct_xr_pad): the ride is on, in FP or the cart camera, and the mode is pointer
 std::atomic<float> g_frameRt{0.0f};       // s13n: the Frame's right trigger before the laser takes it (XR thread)
+std::atomic<float> g_ltPeak{0.0f};        // s15b: highest value of the Frame's left trigger in its latest press over 0.5 (XR thread; log only)
 std::atomic<float> g_cartStick{0.0f};  // the right stick's X after the dead zone, -1..1 (right positive); ct_xr_pad
 FpState g_cartFp;                       // g_fpMutex: units (per metre), playerEye, table as first person has them
 std::atomic<double> g_headFloorY{-1.0};  // frame loop: the eyes' height above the floor space's floor, -1 = unknown
@@ -1042,6 +1053,26 @@ struct PadShared {
 float g_padGrip[2] = {0, 0};   // XR thread only (log)
 bool g_padDown[input_map::kPadCount + 2] = {};  // XR thread only (log): the last logged state per pad index, +2 for the grips
 
+// ---- s15f: Quest Touch / Index have no View, bumpers or D-pad bound. CT_VR_TOUCH_EXTRA (default 1; 0: as before). Only while such a profile is
+// active: the grip of the NON-pointer hand is a shift key (+Y = Minus, +X = D-pad down, +B = Plus, +right stick up/down = R1/L1), and in the
+// Settings menu the right stick left/right presses L1/R1 (tabs).
+const bool g_touchExtra = !env_off("CT_VR_TOUCH_EXTRA");
+std::atomic<bool> g_touchPad{false};   // the switch is on and the active profile is Touch or Index (XR thread writes, the menu reads)
+// s15n: Quest Touch only: the lower button (A) is the game's A and the upper one (B) its B. CT_VR_TOUCH_AB=0: by position, as on the Wii U (A = the game's B).
+// With the "by label" face layout chosen in the settings A is the game's A already: then nothing is swapped.
+const bool g_touchAB = !env_off("CT_VR_TOUCH_AB");
+bool g_touchOculus = false;   // XR thread: the active profile is Touch
+struct TouchExtra {   // XR thread only
+    bool shift = false;
+    int btn[3] = {0, 0, 0};   // Y, X, B: 0 up, 1 pressed as itself, 2 pressed as the shifted button, 3 hidden until released
+    int stickY = 0;           // right stick up/down: 0 centred, 1 the game's, 2 taken by the shift (hidden until centred)
+    int dir = 0;              // +1: R1 held by the stick, -1: L1
+    bool tabArmed = false;    // menu: the stick has been centred since the menu opened / the last tab press
+    bool hideX = false;       // after the menu: the stick's left/right stays hidden until centred
+    int tab = 0;              // menu: the L1/R1 press in progress
+    std::chrono::steady_clock::time_point tabEnd{};
+} g_tx;
+
 // ---- s13g: the laser pointer (right grip shows it, right trigger touches). CT_VR_LASER (default 1; 0: no aim action).
 std::atomic<bool> g_laserOn{true};   // s13h: live (VR tab); CT_VR_LASER=0 also keeps the aim actions away
 std::atomic<bool> g_laserBeam{[] { const char* e = std::getenv("CT_VR_LASER_BEAM"); return !(e && e[0] == '0'); }()};   // s13h
@@ -1233,6 +1264,194 @@ void hap_step() {
     }
 }
 
+// ---- s15l: the laser works the options menu (the VR menu panel). CT_VR_MENU_LASER (default 1; 0: as before). No grip needed: while the
+// panel is up the pointer hand's aim ray moves the overlay's mouse, its trigger is the left button, its stick (ray on the panel) scrolls.
+struct MenuQuad { bool valid = false; XrPosef pose{{0, 0, 0, 1}, {0, 0, 0}}; XrExtent2Df size{0, 0}; } g_menuQuad;   // the quad as last submitted (g.local)
+std::mutex g_menuQuadM;
+void menu_quad_set(const XrCompositionLayerQuad* q) {   // frame loop; null: no panel this frame
+    std::lock_guard<std::mutex> l(g_menuQuadM);
+    g_menuQuad.valid = q != nullptr;
+    if (q) { g_menuQuad.pose = q->pose; g_menuQuad.size = q->size; }
+}
+std::atomic<bool> g_menuCur{false}, g_menuCurDown{false};   // the dot in the menu image (XR thread writes, menu_tick reads)
+std::atomic<float> g_menuCurU{0.5f}, g_menuCurV{0.5f};
+// s15l-math-begin: ray O + t D against a quad centred at C (m: its turn, row-major; columns = right, up, normal towards the viewer), w x h metres.
+// u, v: 0..1 from the image's top left (not clamped). False: the ray does not meet the front of the quad's plane.
+bool menu_ray(const double* O, const double* D, const double* C, const double* m, double w, double h, double* u, double* v) {
+    double o[3], d[3];
+    for (int i = 0; i < 3; ++i) {
+        o[i] = m[i] * (O[0] - C[0]) + m[3 + i] * (O[1] - C[1]) + m[6 + i] * (O[2] - C[2]);
+        d[i] = m[i] * D[0] + m[3 + i] * D[1] + m[6 + i] * D[2];
+    }
+    if (!(o[2] > 0.0 && d[2] < -1e-4 && w > 0.0 && h > 0.0)) return false;
+    const double t = -o[2] / d[2];
+    *u = (o[0] + t * d[0]) / w + 0.5;
+    *v = 0.5 - (o[1] + t * d[1]) / h;   // local y is up, image rows go down
+    return std::isfinite(*u) && std::isfinite(*v);
+}
+// s15l-math-end
+struct MenuLaser {   // XR thread only
+    bool wasOpen = false, pressed = false /* a press was ever sent: send a release at the next opening */, down = false, armed = false, drag = false;
+    bool hitLogged = false, held = true, haveAnchor = false, haveS = false, haveSent = false;
+    int hand = -1, latchPad = -1 /* a trigger held when the menu closed, hidden until let go */, stick = 0 /* 1 scrolling, 2 moving the panel */;
+    bool stickLatch = false;
+    double s[2]{}, anchor[2]{}, sent[2]{}, press[2]{}, pre[2]{}, wheel = 0;   // picture pixels (kMenuW x kMenuH)
+    std::chrono::steady_clock::time_point last{}, preT{};
+} g_ml;
+// Lets go of the mouse button and hides the dot. cancel: the pointer leaves the panel first, so nothing is clicked and a slider stays.
+void menu_laser_release(const char* why, bool cancel) {
+    if (g_ml.down) {
+        if (cancel) overlay::mouse_move(-FLT_MAX, -FLT_MAX);
+        const bool sent = overlay::mouse_button(0, false);   // false: the menu is already closed (sent again at the next opening)
+        vr_logf("[ct menu laser] release (%s)%s", why, sent ? "" : ", menu already closed");
+    }
+    if (cancel) g_ml.haveSent = false;
+    g_ml.down = g_ml.drag = g_ml.armed = g_ml.haveS = false;
+    g_ml.wheel = 0;
+    g_menuCur = false;
+    g_menuCurDown = false;
+}
+// xrpad_sync, after the inputs are read and before anything takes the triggers. v: the virtual pad. True: the game's copy of RT must be 0.
+bool menu_laser_step(float* v, XrTime t) {
+    if (!g_menuLaser) return false;
+    using namespace input_map;
+    const int hand = g_laserHand.load() ? 1 : 0, pad = hand ? kPadRT : kPadLT;
+    if (g_ml.hand != hand) { if (g_ml.hand >= 0) menu_laser_release("pointer hand changed", true); g_ml.hand = hand; }
+    const float rt = v[pad];   // as read
+    const float x = v[kPadRSRight] - v[kPadRSLeft], y = v[kPadRSUp] - v[kPadRSDown];
+    const bool open = g_vrMenu && overlay::is_open();
+    bool hideRt = false;
+    if (!open && g_ml.wasOpen) {
+        g_ml.wasOpen = false;
+        menu_laser_release("menu closed", true);
+        if (rt >= 0.35f) { g_ml.latchPad = pad; vr_logf("[ct menu laser] menu closed with the trigger held: hidden from the game until released"); }
+        g_ml.stickLatch = g_ml.stick == 1;
+        g_ml.stick = 0;
+    }
+    if (g_ml.latchPad >= 0) {
+        if (v[g_ml.latchPad] < 0.35f) g_ml.latchPad = -1;
+        else { if (g_ml.latchPad == kPadRT) hideRt = true; v[g_ml.latchPad] = 0.0f; }
+    }
+    if (g_ml.stickLatch) {
+        if (std::fabs(y) < 0.2f) g_ml.stickLatch = false;
+        else v[kPadRSUp] = v[kPadRSDown] = 0.0f;
+    }
+    if (!open) return hideRt;
+    if (!g_ml.wasOpen) {
+        g_ml.wasOpen = true;
+        g_ml.armed = false;   // a trigger already held does nothing until let go
+        g_ml.held = true;     // quiet until the hand moves clearly or the trigger is pulled
+        g_ml.haveAnchor = g_ml.haveSent = g_ml.haveS = g_ml.hitLogged = false;
+        g_ml.stick = 0;
+        g_ml.preT = {};
+        if (g_ml.pressed) { overlay::mouse_move(-FLT_MAX, -FLT_MAX); if (overlay::mouse_button(0, false)) g_ml.pressed = false; }
+    }
+    if (rt >= 0.35f && pad == kPadRT) hideRt = true;   // the game is paused; its copy must not be left at "held"
+    const XrSpace space = hand ? g_aimSpace : g_aimSpaceL;
+    if (!space) { menu_laser_release("no aim pose", true); g_ml.stick = 0; return hideRt; }
+    MenuQuad q;
+    { std::lock_guard<std::mutex> l(g_menuQuadM); q = g_menuQuad; }
+    if (!q.valid) { menu_laser_release("no menu panel", true); return hideRt; }
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    const XrResult r = xrLocateSpace(space, g.local, t, &loc);
+    const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    if (XR_FAILED(r) || (loc.locationFlags & need) != need) { menu_laser_release("aim pose lost", true); return hideRt; }
+    double ma[9], mq[9];
+    rotation(loc.pose.orientation, ma);
+    rotation(q.pose.orientation, mq);
+    const double O[3] = {loc.pose.position.x, loc.pose.position.y, loc.pose.position.z};
+    const double D[3] = {-ma[2], -ma[5], -ma[8]};
+    const double C[3] = {q.pose.position.x, q.pose.position.y, q.pose.position.z};
+    double uv[2]{0.5, 0.5};
+    const bool plane = menu_ray(O, D, C, mq, q.size.width, q.size.height, &uv[0], &uv[1]);
+    const bool on = plane && uv[0] >= 0.0 && uv[0] <= 1.0 && uv[1] >= 0.0 && uv[1] <= 1.0;
+
+    const auto now = std::chrono::steady_clock::now();
+    const double dt = std::fmin(std::fmax(std::chrono::duration<double>(now - g_ml.last).count(), 0.001), 0.05);
+    g_ml.last = now;
+    const double size[2] = {double(kMenuW), double(kMenuH)};
+    const auto apart = [](const double* a, const double* b) { return std::hypot(a[0] - b[0], a[1] - b[1]); };
+
+    // pad navigation (any device, not the triggers): the pointer is held back, so hand jitter cannot take the menu away from the pad
+    float hv[kPadCount] = {};
+    input::host_controller_values(hv);
+    bool nav = false;
+    for (int p : {kPadA, kPadB, kPadX, kPadY, kPadDUp, kPadDDown, kPadDLeft, kPadDRight, kPadLB, kPadRB, kPadMenu}) nav |= v[p] > 0.5f || hv[p] > 0.5f;
+    for (int p : {kPadLSUp, kPadLSDown, kPadLSLeft, kPadLSRight}) nav |= v[p] >= 0.35f || hv[p] >= 0.35f;
+    if (nav && !g_ml.down) { g_ml.held = true; g_ml.haveAnchor = false; }
+
+    // the right stick: a push that starts with the ray on the panel scrolls, one that starts off it moves the panel (ct_xr_menu_pause)
+    if (std::fabs(y) < 0.2f) { g_ml.stick = 0; g_ml.wheel = 0; }
+    const bool newPush = g_ml.stick == 0 && std::fabs(y) >= 0.2f && std::fabs(y) > std::fabs(x);
+    if (newPush) g_ml.stick = on ? 1 : 2;
+    if (g_ml.stick == 1) v[kPadRSUp] = v[kPadRSDown] = 0.0f;
+
+    if (!(on || g_ml.down)) {   // off the panel: the trigger and stick are the pad's, as before
+        if (rt > 0.55f) g_ml.armed = false;   // pulled off the panel: it does not click when the ray comes on
+        else if (rt < 0.35f) g_ml.armed = true;
+        g_ml.haveS = false;
+        g_menuCur = false;
+        return hideRt;
+    }
+    double target[2] = {g_ml.s[0], g_ml.s[1]};
+    if (plane) for (int k = 0; k < 2; ++k) target[k] = std::fmin(std::fmax(uv[k], 0.0), 0.999) * size[k];   // a drag off the panel stays at its edge
+    if (!g_ml.haveS) { g_ml.haveS = true; g_ml.s[0] = target[0]; g_ml.s[1] = target[1]; }
+    const double a = 1.0 - std::exp(-dt / (apart(target, g_ml.s) > 80.0 ? 0.015 : 0.06));   // light smoothing, less for big moves
+    for (int k = 0; k < 2; ++k) g_ml.s[k] += a * (target[k] - g_ml.s[k]);
+    if (on && !g_ml.hitLogged) { g_ml.hitLogged = true; vr_logf("[ct menu laser] on the panel at u,v %.3f, %.3f (%s hand)", uv[0], uv[1], hand ? "right" : "left"); }
+
+    if (rt < 0.35f) g_ml.armed = true;
+    if (rt < 0.15f) { g_ml.pre[0] = g_ml.s[0]; g_ml.pre[1] = g_ml.s[1]; g_ml.preT = now; }   // where it aimed before the pull
+    bool pressNow = false, releaseNow = false;
+    if (!g_ml.down && on && g_ml.armed && rt > 0.55f) {
+        pressNow = true;
+        const bool usePre = std::chrono::duration<double>(now - g_ml.preT).count() < 0.4 && apart(g_ml.pre, g_ml.s) < 40.0;
+        for (int k = 0; k < 2; ++k) g_ml.press[k] = usePre ? g_ml.pre[k] : g_ml.s[k];
+        g_ml.drag = g_ml.armed = false;
+        g_ml.held = false;
+    } else if (g_ml.down && rt < 0.35f) {
+        releaseNow = true;
+        g_ml.armed = true;
+    }
+    if (g_ml.down && !g_ml.drag && apart(g_ml.s, g_ml.press) > 30.0) g_ml.drag = true;   // held still at the press until it clearly moves
+    const bool stuckToPress = pressNow || (g_ml.down && !g_ml.drag);
+    const double out[2] = {stuckToPress ? g_ml.press[0] : g_ml.s[0], stuckToPress ? g_ml.press[1] : g_ml.s[1]};
+    if (g_ml.held) {
+        if (!g_ml.haveAnchor) { g_ml.haveAnchor = true; g_ml.anchor[0] = g_ml.s[0]; g_ml.anchor[1] = g_ml.s[1]; }
+        else if (!nav && apart(g_ml.s, g_ml.anchor) > 60.0) g_ml.held = false;
+    }
+    if (g_ml.stick == 1 && on && std::fabs(y) >= 0.2f) g_ml.held = false;   // scrolling needs the pointer over the list
+    const float nu = float(out[0] / size[0]), nv = float(out[1] / size[1]);
+    if (!g_ml.held && (pressNow || !g_ml.haveSent || apart(out, g_ml.sent) > 4.0)) {
+        overlay::mouse_move(nu, nv);
+        g_ml.haveSent = true;
+        g_ml.sent[0] = out[0];
+        g_ml.sent[1] = out[1];
+    }
+    if (pressNow && overlay::mouse_button(0, true)) {
+        g_ml.down = g_ml.pressed = true;
+        vr_logf("[ct menu laser] press at u,v %.3f, %.3f", double(nu), double(nv));
+    }
+    if (releaseNow) {
+        overlay::mouse_button(0, false);
+        g_ml.down = g_ml.drag = false;
+        vr_logf("[ct menu laser] release (trigger) at u,v %.3f, %.3f", double(nu), double(nv));
+    }
+    if (g_ml.stick == 1 && on && std::fabs(y) >= 0.2f) {
+        const double push = (std::fabs(y) - 0.2) / 0.8 * (y > 0.0f ? 1.0 : -1.0);
+        if (newPush) { g_ml.wheel = y > 0.0f ? 0.3 : -0.3; vr_logf("[ct menu laser] scroll %s", y > 0.0f ? "up" : "down"); }
+        g_ml.wheel += push * 3.0 * dt;   // one wheel step is about five lines
+        if (std::fabs(g_ml.wheel) >= 0.1) { overlay::mouse_wheel(0.0f, float(g_ml.wheel)); g_ml.wheel = 0; }
+    }
+    g_menuCurU = nu;
+    g_menuCurV = nv;
+    g_menuCurDown = g_ml.down;
+    g_menuCur = on;
+    if (hand) hideRt = true;
+    v[pad] = 0.0f;   // the trigger is the mouse button, not a pad button
+    return hideRt;
+}
+
 void laser_clear(const char* why) {   // XR thread
     if (g_lasDown.load()) vr_logf("[ct laser] trigger touch up (%s)", why);
     if (g_lasShow) vr_logf("[ct laser] grip hide (%s)", why);
@@ -1244,14 +1463,88 @@ void laser_clear(const char* why) {   // XR thread
     g_laserOut.vis = false;
 }
 
+// s15f: release everything (focus lost, profile changed). A shifted button still held stays hidden until it is let go; so does the stick's up/down.
+void touch_extra_release() {
+    for (int& s : g_tx.btn) s = s >= 2 ? 3 : 0;
+    g_tx.shift = false;
+    g_tx.dir = 0;
+    g_tx.tab = 0;
+    g_tx.tabArmed = false;
+}
+// s15f, XR thread, in xrpad_sync after the inputs are read, before grab_step. grip[0] left, [1] right; v is the virtual pad.
+void touch_extra_step(const float* grip, float* v) {
+    if (!g_touchPad.load(std::memory_order_relaxed)) return;
+    using namespace input_map;
+    const int ptr = g_laserHand.load() ? 1 : 0, off = 1 - ptr;
+    const bool both = grip[0] > 0.5f && grip[1] > 0.5f;   // the two-grip grab wins
+    if (!g_tx.shift) g_tx.shift = grip[off] > 0.5f && grip[ptr] < 0.4f;
+    else if (grip[off] < 0.4f || grip[ptr] > 0.5f) g_tx.shift = false;
+    const char* offName = off ? "right" : "left";
+
+    static const struct { int src, dst; const char* what; } map[3] = {
+        {kPadY, kPadOptions, "Y -> Minus"}, {kPadX, kPadDDown, "X -> D-pad down"}, {kPadB, kPadMenu, "B -> Plus"}};
+    for (int i = 0; i < 3; ++i) {
+        int& s = g_tx.btn[i];
+        if (!(v[map[i].src] > 0.5f)) { s = 0; continue; }
+        if (s == 0) {   // the press edge decides, and it stays decided until the button is released
+            s = g_tx.shift ? 2 : 1;
+            if (s == 2) vr_logf("[ct xrpad] extra: %s grip + %s", offName, map[i].what);
+        }
+        if (s == 2 && both) { s = 3; vr_logf("[ct xrpad] extra: both grips: %s released", map[i].what); }
+        if (s >= 2) {
+            v[map[i].src] = 0.0f;
+            if (s == 2) v[map[i].dst] = std::fmax(v[map[i].dst], 1.0f);
+        }
+    }
+
+    const float x = v[kPadRSRight] - v[kPadRSLeft], y = v[kPadRSUp] - v[kPadRSDown];
+    const float ax = std::fabs(x), ay = std::fabs(y);
+    const auto now = std::chrono::steady_clock::now();
+    if (overlay::is_open()) {   // up/down is left alone (panel distance); left/right = one L1/R1 press per push
+        g_tx.stickY = ay < 0.2f ? 0 : 1;
+        g_tx.dir = 0;
+        g_tx.hideX = true;
+        if (ax < 0.3f) g_tx.tabArmed = true;
+        else if (g_tx.tabArmed && ax > 0.7f && ax > ay) {
+            g_tx.tabArmed = false;
+            g_tx.tab = x > 0.0f ? 1 : -1;
+            g_tx.tabEnd = now + std::chrono::milliseconds(100);   // long enough for a menu frame to see it
+            vr_logf("[ct xrpad] extra: menu, right stick %s -> %s", x > 0.0f ? "right" : "left", x > 0.0f ? "R1" : "L1");
+        }
+    } else {
+        g_tx.tabArmed = false;
+        if (g_tx.hideX) {
+            if (ax < 0.2f) g_tx.hideX = false;
+            else v[kPadRSLeft] = v[kPadRSRight] = 0.0f;
+        }
+        if (ay < 0.2f) g_tx.stickY = 0;
+        else if (g_tx.stickY == 0) g_tx.stickY = g_tx.shift ? 2 : 1;
+        int dir = 0;
+        if (g_tx.stickY == 2) {
+            const int want = y > 0.0f ? 1 : -1;
+            if (g_tx.shift && (g_tx.dir == want ? ay > 0.35f : ay > 0.5f && ay >= ax)) dir = want;
+            v[kPadRSUp] = v[kPadRSDown] = 0.0f;
+        }
+        if (dir && dir != g_tx.dir) vr_logf("[ct xrpad] extra: %s grip + right stick %s -> %s", offName, dir > 0 ? "up" : "down", dir > 0 ? "R1" : "L1");
+        g_tx.dir = dir;
+        if (dir) { const int p = dir > 0 ? kPadRB : kPadLB; v[p] = std::fmax(v[p], 1.0f); }
+    }
+    if (g_tx.tab) {
+        if (now < g_tx.tabEnd) { const int p = g_tx.tab > 0 ? kPadRB : kPadLB; v[p] = std::fmax(v[p], 1.0f); }
+        else g_tx.tab = 0;
+    }
+}
+
 void xrpad_clear() {
     std::lock_guard<std::mutex> l(g_padShared.m);
     std::fill(std::begin(g_padShared.cur), std::end(g_padShared.cur), 0.0f);
     std::fill(std::begin(g_padShared.pend), std::end(g_padShared.pend), false);
     g_padShared.live = false;
     laser_clear("input lost");  // s13g
+    menu_laser_release("input lost", true);  // s15l
     grab_end("input lost");  // s13l
     hap_stop("input lost / focus lost");  // s14b
+    touch_extra_release();  // s15f
 }
 const char* xrpad_pad_name(int p) {
     for (const auto& a : g_pa) if (a.pad == p) return a.id;
@@ -1377,6 +1670,8 @@ void xrpad_setup() {
         if (XR_FAILED(r)) { vr_logf("[ct haptics] xrCreateAction(haptic) failed: %s (no vibration)", result_text(r)); g_hapAct = XR_NULL_HANDLE; }
     }
     vr_logf("[ct laser] CT_VR_LASER=%d: right grip shows the pointer, right trigger touches (and is not RT then)%s", g_laserOn ? 1 : 0, g_laserOn && !g_aimAct ? " [aim action not created]" : "");
+    vr_logf("[ct menu laser] CT_VR_MENU_LASER=%d: %s", g_menuLaser ? 1 : 0, !g_menuLaser ? "off, the laser does nothing in the options menu" :
+        !g_aimAct ? "no aim action (laser off)" : "the pointer works the options menu (trigger clicks, right stick scrolls, no grip needed)");
     int accepted = 0;
     if (g_xrpadExt) {
         for (const char* name : {"/interaction_profiles/valve/frame_controller_valve", "/interaction_profiles/valve/frame_controller"}) {
@@ -1425,14 +1720,24 @@ void xrpad_state(XrSessionState st) {   // frame loop, every session state chang
 }
 void xrpad_profile_event() {   // XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED
     if (!g_xrpadOn || !g_padReady) return;
+    bool touch = false;  // s15f
+    bool oculus = false;  // s15n
     for (int h = 0; h < 2; ++h) {
         XrInteractionProfileState ps{XR_TYPE_INTERACTION_PROFILE_STATE};
         XrResult r = xrGetCurrentInteractionProfile(g.session, g_handPath[h], &ps);
         char buf[XR_MAX_PATH_LENGTH] = "none";
         uint32_t n = 0;
         if (XR_SUCCEEDED(r) && ps.interactionProfile != XR_NULL_PATH) xrPathToString(g.instance, ps.interactionProfile, sizeof buf, &n, buf);
+        touch |= !std::strcmp(buf, "/interaction_profiles/oculus/touch_controller") || !std::strcmp(buf, "/interaction_profiles/valve/index_controller");  // s15f
+        oculus |= !std::strcmp(buf, "/interaction_profiles/oculus/touch_controller");  // s15n
         vr_logf("[ct xrpad] %s hand profile: %s%s%s", h ? "right" : "left", XR_SUCCEEDED(r) ? buf : "error ", XR_SUCCEEDED(r) ? "" : result_text(r), "");
     }
+    touch_extra_release();  // s15f: a profile change releases everything
+    if (oculus != g_touchOculus) vr_logf("[ct xrpad] CT_VR_TOUCH_AB=%d: Touch A = the game's %s", g_touchAB ? 1 : 0, oculus && g_touchAB ? "A, B = B" : "B, B = A (by position)");
+    g_touchOculus = oculus;
+    touch = touch && g_touchExtra;
+    if (g_touchPad.exchange(touch) != touch)
+        vr_logf("[ct xrpad] Touch/Index extra controls %s", touch ? "ON (other grip + Y = Minus, + X = D-pad down, + B = Plus, + right stick up/down = R1/L1; menu: right stick left/right = tabs)" : "off");
 }
 // s13n, XR thread: the mine-cart ride in pointer mode. The aim pose is located every frame (no grip needed) and published for the game thread;
 // the beam / dot show along the ray at 3 m; the laser's touch stays quiet (no touch, RT is left alone: ct_xr_pad turns it into A).
@@ -1600,9 +1905,18 @@ void xrpad_sync(XrTime t) {
         if (a.pad >= 0) v[a.pad] = std::fmax(v[a.pad], val);
         else grip[a.id[0] == 'r' ? 1 : 0] = val;   // grips: bound, mapped to nothing yet (chunk 2: right grip = laser touch)
     }
+    touch_extra_step(grip, v);  // s15f: Touch / Index only
+    if (g_touchOculus && g_touchAB && input_map::face_input(input_map::kA) == input_map::kPadB) std::swap(v[input_map::kPadA], v[input_map::kPadB]);  // s15n: after the grip combinations, which mean the real buttons
     float lg[2] = {grip[0], grip[1]};
     if (grab_step(grip, v, t)) lg[0] = lg[1] = 0.0f;  // s13l: both grips = grabbing: no pointer, no touch
-    g_frameRt.store(v[input_map::kPadRT], std::memory_order_relaxed);  // s13n: before the laser may zero it
+    const bool menuRt = menu_laser_step(v, t);  // s15l: the options menu's pointer (may zero the trigger and the right stick's up/down)
+    g_frameRt.store(menuRt ? 0.0f : v[input_map::kPadRT], std::memory_order_relaxed);  // s13n: before the laser may zero it
+    {   // s15b: the peak of each L2 press, for the first-person log
+        static bool above = false;
+        const float lt = v[input_map::kPadLT];
+        if (lt > 0.5f && (!above || lt > g_ltPeak.load())) g_ltPeak.store(lt);
+        above = lt > 0.5f;
+    }
     laser_step(lg, v, t);  // s13g: the pointer (may zero the virtual pad's RT)
     bool btn[input_map::kPadCount] = {};
     for (const auto& a : g_pa) if (a.type == XR_ACTION_TYPE_BOOLEAN_INPUT) btn[a.pad] = true;
@@ -2253,6 +2567,7 @@ bool start_instance() {
     g_xrpadLog = !env_off("CT_VR_XRPAD_LOG");
     { const char* e = std::getenv("CT_VR_XRPAD_CURSOR"); g_xrpadCursor = e && e[0] && e[0] != '0'; }
     vr_logf("[ct xrpad] CT_VR_XRPAD_CURSOR=%d (%s)", g_xrpadCursor ? 1 : 0, g_xrpadCursor ? "the Frame trigger can start the R2 cursor" : "the R2 cursor starts only from a gamepad's RT");
+    vr_logf("[ct xrpad] CT_VR_TOUCH_EXTRA=%d (%s)", g_touchExtra ? 1 : 0, g_touchExtra ? "Quest Touch / Index: grip combinations for Minus, D-pad down, Plus, R1/L1" : "off: Touch / Index as before");  // s15f
     bool frameExt = false;
     for (const auto& e : extensions) frameExt |= !std::strcmp(e.extensionName, "XR_VALVE_frame_controller_interaction");
     if (g_xrpadOn) vr_logf("[ct xrpad] CT_VR_XRPAD=1: runtime offers XR_VALVE_frame_controller_interaction: %s", frameExt ? "yes" : "no");
@@ -2357,8 +2672,26 @@ bool start_instance() {
 double degrees(float radians) { return double(radians) * 57.29577951308232; }
 
 // The headset's frame loop (P4.5a: empty frames) and the session's life, on its own thread.
+// s15b (log only): the head as last located, g.poseMutex held by the caller: place and turn in the runtime's space and from the last recentre
+void s15_head_log(const char* what) {
+    if (!g.latest.valid) { vr_logf("[ct space] %s: no head pose", what); return; }
+    double r[9];
+    rotation(g.latest.eye[0].pose.orientation, r);
+    const auto& a = g.latest.eye[0].pose.position;
+    const auto& b = g.latest.eye[1].pose.position;
+    const double p[3] = {0.5 * (a.x + b.x), 0.5 * (a.y + b.y), 0.5 * (a.z + b.z)};
+    const double yaw = std::atan2(double(r[2]), double(r[8]));
+    double rel = (yaw - std::atan2(g.refSin, g.refCos)) * 57.29577951308232;
+    while (rel > 180.0) rel -= 360.0;
+    while (rel < -180.0) rel += 360.0;
+    vr_logf("[ct space] %s: head (%.2f, %.2f, %.2f) m, yaw %.1f deg; %.1f deg from the recentre direction; first person %s", what, p[0], p[1], p[2],
+            yaw * 57.29577951308232, rel, g_fpOn.load() ? "on" : "off");
+}
 void frame_loop() {
     ct_vr_wd_thread("frame-loop");
+    XrTime s15Display = 0;      // s15b: the last predicted display time ("now" for changeTime)
+    bool s15Event = false;      // s15b: a reference space change asked for the next recentre
+    int s15After = 0;           // s15b: head pose lines left after a recentre
     bool running = false, loggedViews = false, loggedRate = false;
     int shownAs = -1, layerLogs = 0;  // 1: around the player, 0: on the screen
     int failures = 0;  // in a row: the loop gives up after 20
@@ -2412,6 +2745,19 @@ void frame_loop() {
                 // the headset's own recentre moved the seated space: start again from the head
                 std::lock_guard<std::mutex> lock(g.poseMutex);
                 g.recentre = true;
+                {  // s15b (log only)
+                    const auto& rs = *reinterpret_cast<const XrEventDataReferenceSpaceChangePending*>(&event);
+                    const auto& q = rs.poseInPreviousSpace.orientation;
+                    const auto& t = rs.poseInPreviousSpace.position;
+                    double r[9];
+                    rotation(q, r);
+                    s15Event = true;
+                    vr_logf("[ct space] reference space change pending: type %d, changeTime %+.1f ms from the last frame's display time (raw %lld), poseValid %d, "
+                            "pose in previous space (%.2f, %.2f, %.2f) m, yaw %.1f deg", int(rs.referenceSpaceType),
+                            s15Display ? double(rs.changeTime - s15Display) * 1e-6 : 0.0, (long long)rs.changeTime, int(rs.poseValid), double(t.x), double(t.y),
+                            double(t.z), std::atan2(double(r[2]), double(r[8])) * 57.29577951308232);
+                    s15_head_log("at the event");
+                }
             } else if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
                 vr_logf("[ct vr] the VR runtime is going away; the game continues flat");
                 return;
@@ -2428,6 +2774,7 @@ void frame_loop() {
         { CtWdScope wd("xrWaitFrame"); r8 = xrWaitFrame(g.session, nullptr, &fs); }
         const bool waited8 = XR_SUCCEEDED(r8);
         if (waited8) note_result(r8, "xrWaitFrame");
+        if (waited8) s15Display = fs.predictedDisplayTime;  // s15b
         {
             static xrt::clk::time_point last8{};
             const auto now8 = xrt::clk::now();
@@ -2558,7 +2905,17 @@ void frame_loop() {
                     g.latest.eye[i].pose = v[i].pose;
                     g.latest.eye[i].fov = v[i].fov;
                 }
+                if (s15After > 0) {  // s15b (log only)
+                    char what[48];
+                    std::snprintf(what, sizeof what, "frame %d after the recentre", 11 - s15After);
+                    --s15After;
+                    s15_head_log(what);
+                }
                 if (g.recentre || key) {
+                    vr_logf("[ct space] recentre, source: %s", key ? "F8" : s15Event ? "reference space change event" : "start (first tracked pose)");  // s15b
+                    s15_head_log("before the recentre");
+                    s15Event = false;
+                    s15After = 10;
                     g.recentre = false;
                     g_anchorReset.store(true, std::memory_order_relaxed);  // and the course back onto the camera's target
                     set_reference(g.latest);
@@ -2696,6 +3053,9 @@ void frame_loop() {
             menuQ.size = {menuWidth, menuWidth * float(kMenuH) / float(kMenuW)};
             layers[ei.layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&menuQ);
             ei.layers = layers;
+            menu_quad_set(&menuQ);  // s15l
+        } else {
+            menu_quad_set(nullptr);
         }
         g_showingCourse = g.hasPicture && g.shownTracked;
         {
@@ -5042,12 +5402,27 @@ bool ct_nfp_tap(int kind);   // 1 Toad, 2 other
 void ct_nfp_menu_closed();
 namespace {
 bool g_menuBroken = false;
+// s15l: the laser's dot, added to the menu's own draw data (the panel covers the eye images, so a dot there would be hidden)
+void menu_cursor_add(ImDrawData* d) {
+    static ImDrawList* list = nullptr;
+    if (!list) list = IM_NEW(ImDrawList)(ImGui::GetDrawListSharedData());
+    list->_ResetForNewFrame();
+    list->PushTexture(ImGui::GetIO().Fonts->TexRef);
+    list->PushClipRect(d->DisplayPos, ImVec2(d->DisplayPos.x + d->DisplaySize.x, d->DisplayPos.y + d->DisplaySize.y));
+    const ImVec2 c(d->DisplayPos.x + g_menuCurU.load() * d->DisplaySize.x, d->DisplayPos.y + g_menuCurV.load() * d->DisplaySize.y);
+    const float px = 1.0f / (d->FramebufferScale.x > 0.0f ? d->FramebufferScale.x : 1.0f);   // one image pixel
+    const bool down = g_menuCurDown.load();
+    list->AddCircleFilled(c, (down ? 9.0f : 11.0f) * px, IM_COL32(0, 0, 0, 255), 24);
+    list->AddCircleFilled(c, (down ? 6.0f : 8.0f) * px, down ? IM_COL32(255, 225, 0, 255) : IM_COL32(0, 255, 255, 255), 24);
+    d->AddDrawList(list);
+}
 void menu_tick() {
     using namespace gfxvk;
     if (g_menuBroken || !g_menuPanel || !g.menuChain || g.menuViews.empty() || !g.running.load()) return;
     try {
         ImDrawData* d = overlay::frame(float(kMenuW), float(kMenuH), overlay_renderer_init);
         if (!d) return;
+        if (g_menuLaser && g_menuCur.load()) menu_cursor_add(d);  // s15l
         uint32_t index = 0;
         {
             CtXrSite queue(CtXrSite::XrOnly, "queue lock wait: menu, acquiring the menu image", "queue lock held: menu, acquiring the menu image",
@@ -5127,6 +5502,8 @@ void menu_tick() {
 enum class OptKind { Bool, Int, Float, Choice, Choice3, Res, Hand, Preset, ChoiceN };   // s13h: Hand; s14j: Preset
 void fp_eye_change(double delta);  // s13d
 void fp_eye_save();
+struct VrOpt;
+const char* touch_help(const VrOpt& o);  // s15f
 struct VrOpt {
     OptKind kind;
     const char* name;   // for the log
@@ -5153,11 +5530,18 @@ struct VrOpt {
     std::function<bool(const std::string&, double&)> parse;  // s13d: settings.ini text -> value (default: a number)
     std::function<std::string(double)> toIni;                // s13d: value -> settings.ini text (default: %g)
 };
+// s15f: the two texts that name L1/R1 for height get a Touch / Index wording while such controllers are active
+const char* touch_help(const VrOpt& o) {
+    if (g_touchPad.load() && o.name) {
+        if (!std::strcmp(o.name, "table_height")) return "Raises or lowers the course (while playing: grip of the non-pointing hand + right stick up/down). Kept in save/ct_vr_scale.txt.";
+        if (!std::strcmp(o.name, "fp_eye")) return "Toad's eye height in first person (there also: grip of the non-pointing hand + right stick up/down). Kept in save/ct_vr_fp.txt.";
+    }
+    return o.help;
+}
 std::vector<VrOpt> g_vrOpts;
 bool g_vrShakeUi = false;
 bool g_vrHideUi = [] { const char* e = std::getenv("CT_VR_FP_HIDE_MODEL"); return !(e && e[0] == '0'); }();  // s13d
 // s13e: menu-side copies of ct_frame.cpp's run-time values (same env seeds)
-bool g_vrTipsUi = [] { const char* e = std::getenv("CT_VR_TIPS"); return !(e && e[0] == '0'); }();
 long g_vrHudX = [] { const char* e = std::getenv("CT_VR_HUD_X"); return e && *e ? std::lround(std::atof(e)) : -600L; }();
 long g_vrHudY = [] { const char* e = std::getenv("CT_VR_HUD_Y"); return e && *e ? std::lround(std::atof(e)) : 300L; }();
 double g_vrWideUi = [] {
@@ -5178,6 +5562,26 @@ struct AbItem {
     bool dual;                // keep both sets of eye images so that the flip has no pause
     bool needsOut;            // only means something with the output pass on (then it is switched on while comparing)
 };
+std::atomic<bool> g_cutSync{!env_off("CT_VR_CUT_SYNC")};  // s15b: CT_VR_CUT_SYNC (default 1; 0 = as before)
+// s15c: CT_VR_STAR_CLOSEUP (default 1 = as before; 0: no close-up at a camera cut inside a course, the star pickup)
+std::atomic<bool> g_starClose{!env_off("CT_VR_STAR_CLOSEUP")};
+bool ab_get_star() { return g_starClose.load(); }
+void ab_set_star(bool on) { g_starClose.store(on); LOG("[ct ab] CT_VR_STAR_CLOSEUP now %d", on ? 1 : 0); }
+// s15c: CT_VR_WARP_SNAP (default 1; 0 = as before): Toad moved more than CT_VR_WARP_UNITS (default 3000) game units at once: the anchor goes with him
+const bool g_warpSnap = !env_off("CT_VR_WARP_SNAP");
+const double g_warpUnits = [] {
+    const char* e = std::getenv("CT_VR_WARP_UNITS");
+    const double v = e && *e ? std::atof(e) : 3000.0;
+    return v > 0.0 ? v : 3000.0;
+}();
+bool ab_get_cut() { return g_cutSync.load(); }
+void ab_set_cut(bool on) { g_cutSync.store(on); LOG("[ct ab] CT_VR_CUT_SYNC now %d", on ? 1 : 0); }
+bool ab_get_gone() { return ct_stereo_gone_frames() < 5; }
+void ab_set_gone(bool on) { ct_stereo_gone_new(on); LOG("[ct ab] CT_VR_GONE_FRAMES now %d", ct_stereo_gone_frames()); }
+bool ab_get_sil() { return ct_frame_silhouette && ct_frame_silhouette(); }
+void ab_set_sil(bool on) { if (ct_frame_set_silhouette) ct_frame_set_silhouette(on); LOG("[ct ab] CT_VR_FP_HIDE_SILHOUETTE now %d", on ? 1 : 0); }
+bool ab_get_capture() { return ct_frame_capture_skip && ct_frame_capture_skip(); }  // s15e
+void ab_set_capture(bool on) { if (ct_frame_set_capture_skip) ct_frame_set_capture_skip(on); LOG("[ct ab] CT_VR_CAPTURE_SKIP now %d", on ? 1 : 0); }
 bool ab_get_pic() { return g_opOn.load(); }
 void ab_set_pic(bool on) { g_opOn.store(on); }
 bool ab_get_sharp() { return !g_abSharpOff.load(); }
@@ -5189,6 +5593,11 @@ const AbItem kAbItems[] = {
     {"Sharpening", ab_get_sharp, ab_set_sharp, false, true},
     {"Background blur", ab_get_blur, ab_set_blur, false, false},
     {"Sharper textures", gfxvk::ct_texpack_on, gfxvk::ct_set_texpack, false, false},   // s14s
+    {"Size in step at camera cuts", ab_get_cut, ab_set_cut, false, false},              // s15b
+    {"Flat picture sooner after a course", ab_get_gone, ab_set_gone, false, false},     // s15b
+    {"Hide Toad's silhouette in first person", ab_get_sil, ab_set_sil, false, false},   // s15b
+    {"Close-up at the star", ab_get_star, ab_set_star, false, false},                   // s15c
+    {"Live picture at screen captures", ab_get_capture, ab_set_capture, false, false},  // s15e
 };
 constexpr int kAbCount = int(sizeof(kAbItems) / sizeof(kAbItems[0]));
 int ab_parse(const char* s) {   // -1: not a choice
@@ -5199,6 +5608,11 @@ int ab_parse(const char* s) {   // -1: not a choice
     if (t == "2" || t == "sharpen" || t == "sharpening") return 2;
     if (t == "3" || t == "blur") return 3;
     if (t == "4" || t == "textures") return 4;   // s14s
+    if (t == "5" || t == "cutsync") return 5;      // s15b
+    if (t == "6" || t == "goneframes") return 6;
+    if (t == "7" || t == "silhouette") return 7;
+    if (t == "8" || t == "starclose") return 8;    // s15c
+    if (t == "9" || t == "capture") return 9;      // s15e
     return -1;
 }
 std::atomic<int> g_abWant{[] { const char* e = std::getenv("CT_VR_AB"); const int v = e && *e ? ab_parse(e) : 0; return v < 0 ? 0 : v; }()};   // the chosen comparison, 0 = off
@@ -5350,7 +5764,7 @@ void vr_opts_build() {
     o.set = [](double x) { g_fpTurnSpeed.store(x); };
     v.push_back(o);
     o = VrOpt{OptKind::Bool, "fp_hide_model", "ct_vr_fp_hide_model", "CT_VR_FP_HIDE_MODEL", "Hide Toad in first person"};
-    o.help = "Hides Toad's own model while you look through his eyes. Off shows it again at once.";
+    o.help = "Hides Toad's own model, and the outline of him seen through walls, while you look through his eyes. Off shows both again at once.";
     o.def = 1;
     o.get = [] { return g_vrHideUi ? 1.0 : 0.0; };
     o.set = [](double x) { g_vrHideUi = x > 0.5; if (ct_frame_set_fp_hide) ct_frame_set_fp_hide(g_vrHideUi); };
@@ -5369,12 +5783,7 @@ void vr_opts_build() {
     o.get = [] { return g_touchSpeed.load(); };
     o.set = [](double x) { g_touchSpeed.store(x); };
     v.push_back(o);
-    o = VrOpt{OptKind::Bool, "tips", "ct_vr_tips", "CT_VR_TIPS", "Movement tips"};
-    o.help = "The how-to-play tips in a course: shown higher up and for 3 seconds. Off leaves them as the game does. Applies to the next tip shown.";
-    o.def = 1;
-    o.get = [] { return g_vrTipsUi ? 1.0 : 0.0; };
-    o.set = [](double x) { g_vrTipsUi = x > 0.5; if (ct_frame_set_tips) ct_frame_set_tips(g_vrTipsUi); };
-    v.push_back(o);
+    // s15i: no "tips" row: always on (1-1 and 1-2 only); a ct_vr_tips line left in settings.ini is ignored. CT_VR_TIPS=0 still turns it off for tests.
     o = VrOpt{OptKind::Int, "hud_x", "ct_vr_hud_x", "CT_VR_HUD_X", "HUD counters: X", "%d"};
     o.help = "Where the player / coin / item counters sit, left (-) to right (+), in screen layout units (1280 x 720). Default -600.";
     o.def = -600; o.lo = -640; o.hi = 640;
@@ -5437,8 +5846,8 @@ void vr_opts_build() {
 
     o = VrOpt{OptKind::Choice3, "cart_aim", "ct_vr_cart_aim", "CT_VR_CART_AIM", "Throw aim"};   // s13n
     o.group = "Mine cart";
-    o.help = "Where a turnip goes in the mine-cart ride. Game: the game's own aim. Gaze: where you look. Pointer: where the right controller points (a beam shows; the Frame's right trigger throws).";
-    o.def = 1; o.lo = 0; o.hi = 2;
+    o.help = "Where a turnip goes in the mine-cart ride. Game: the game's own aim. Gaze: where you look. Pointer: where the right controller points (a beam shows; the right trigger throws); without VR controllers it is where you look.";
+    o.def = 2; o.lo = 0; o.hi = 2;
     o.ch[0] = "Game"; o.ch[1] = "Gaze"; o.ch[2] = "Pointer";
     o.get = [] { return double(g_cartAimMode.load()); };
     o.set = [](double x) { g_cartAimMode = int(std::lround(x)); };
@@ -5489,12 +5898,14 @@ void vr_opts_build() {
              "the right controller buzzes = ON, the left one = OFF. The game does not see R3 while a comparison is chosen. The flip is not saved; Off puts back what was set before. "
              "Sharper picture keeps both sets of eye images so the flip has no pause. Off: nothing changes.";
     o.after = "Applies at once. Needs the Controller vibration setting above 0 for the buzz.";
-    o.def = 0; o.lo = 0; o.hi = 4;
-    o.chv = {"Off", "Sharper picture (output pass)", "Sharpening (0 against the set value)", "Background blur", "Sharper textures"};
+    o.def = 0; o.lo = 0; o.hi = 9;
+    o.chv = {"Off", "Sharper picture (output pass)", "Sharpening (0 against the set value)", "Background blur", "Sharper textures",
+             "Size in step at camera cuts", "Flat picture sooner after a course", "Hide Toad's silhouette in first person", "Close-up at the star",
+             "Live picture at screen captures"};
     o.get = [] { return double(g_abWant.load()); };
     o.set = [](double x) { g_abWant.store(int(std::lround(x))); ab_tick(); };
     o.parse = [](const std::string& s, double& x) { const int k = ab_parse(s.c_str()); if (k < 0) return false; x = k; return true; };
-    o.toIni = [](double x) { return std::string(x > 3.5 ? "textures" : x > 2.5 ? "blur" : x > 1.5 ? "sharpen" : x > 0.5 ? "picture" : "off"); };
+    o.toIni = [](double x) { return std::string(x > 8.5 ? "capture" : x > 7.5 ? "starclose" : x > 6.5 ? "silhouette" : x > 5.5 ? "goneframes" : x > 4.5 ? "cutsync" : x > 3.5 ? "textures" : x > 2.5 ? "blur" : x > 1.5 ? "sharpen" : x > 0.5 ? "picture" : "off"); };
     v.push_back(o);
     o = VrOpt{OptKind::Preset, "preset", "ct_vr_preset", "CT_VR_PRESET", "Standalone preset"};   // s14j
     o.group = "Picture & speed";
@@ -5685,7 +6096,7 @@ void vr_tab_draw() {
         }
         }
         ImGui::EndDisabled();
-        if (o.help) W::help(o.help);
+        if (o.help) W::help(touch_help(o));
         if (changed && !off) {
             o.set(nv);
             o.dirty = true;
@@ -5740,6 +6151,7 @@ bool ct_xr_menu_pause() {
     if (!g_vrMenu || !g.running.load() || !overlay::is_open()) return false;
     const auto start = std::chrono::steady_clock::now();
     vr_logf("[ct menu] menu opened: game paused (panel %s)", g_menuPanel ? "on" : "off, CT_VR_MENU_PANEL=0");
+    ct_stereo_set_menu_open(true);  // s15b
     auto lastLog = start;
     menu_dist_load();  // s13b
     vr_opts_snapshot();  // s13c
@@ -5779,6 +6191,7 @@ bool ct_xr_menu_pause() {
         hostui::post([d] { hostui::set("ct_vr_menu_dist", std::to_string(d)); });
     }
     g.menuShown = false;  // the frame loop stops sending the quad
+    ct_stereo_set_menu_open(false);  // s15b
     vr_logf("[ct menu] menu closed: game resumed after %.1f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     return true;
 }
@@ -5952,6 +6365,17 @@ std::atomic<bool> g_noCulling{false};
 bool ct_xr_no_culling() { return g_noCulling.load(std::memory_order_relaxed); }
 
 void ct_xr_game_frame() {
+    static bool s15Told = false;  // s15b
+    if (!s15Told && g.instance) {
+        s15Told = true;
+        vr_logf("[ct s15b] CT_VR_CUT_SYNC=%d, CT_VR_GONE_FRAMES=%d, CT_VR_FP_HIDE_SILHOUETTE=%d", g_cutSync.load() ? 1 : 0, ct_stereo_gone_frames(),
+                ct_frame_silhouette && ct_frame_silhouette() ? 1 : 0);
+        char tips[320] = "tips: not available";
+        if (ct_frame_tips_config) ct_frame_tips_config(tips, sizeof tips);
+        vr_logf("[ct s15c] CT_VR_WARP_SNAP=%d, CT_VR_WARP_UNITS=%.0f, CT_VR_STAR_CLOSEUP=%d, CT_VR_FP_HIDE_SILHOUETTE=%d, %s", g_warpSnap ? 1 : 0, g_warpUnits,
+                g_starClose.load() ? 1 : 0, ct_frame_silhouette && ct_frame_silhouette() ? 1 : 0, tips);
+        vr_logf("[ct s15e] CT_VR_CAPTURE_SKIP=%d", ct_frame_capture_skip && ct_frame_capture_skip() ? 1 : 0);
+    }
     // With the game's own lens set to the headset's (CT_VR_DRIVE=2, headset test 13 on) the game's test
     // is right by itself again, and it also hides things the game never means to show, so it is kept.
     // CT_VR_CULL=0 switches it off anyway, CT_VR_CULL=1 keeps it in every mode.
@@ -6018,6 +6442,7 @@ bool ct_toad_front(float* fx, float* fz);  // s11r (ct_frame.cpp)
 bool ct_toad_turn(double dLeftDeg, double* yawAfter);  // s12n/s12o (ct_frame.cpp); yawAfter in degrees
 bool ct_toad_turn_report(char* buf, size_t cap);  // s12o (ct_frame.cpp)
 bool ct_truck_active();  // s12j (ct_frame.cpp)
+bool ct_toad_ids(uint32_t* kit, uint32_t* actor);  // s15c (ct_frame.cpp)
 unsigned long long ct_iris_serial();  // session 8n (ct_frame.cpp)
 namespace {
 const bool g_startOnToad = [] { const char* e = std::getenv("CT_VR_START"); return !(e && !std::strcmp(e, "middle")); }();
@@ -6374,6 +6799,20 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             std::memcpy(slot->ahead, ahead, sizeof ahead);
             slot->frame = g_gameFrames;
         }
+        // s15c: the course scene (actor kit) the course test below has found; 0: none since the first view or the last pause
+        static uint32_t knownKit = 0;
+        static bool warpHave = false;  // s15c: CT_VR_WARP_SNAP holds a remembered point of Toad
+        if (why && (why[0] == 'a' || why[0] == 'f')) knownKit = 0;
+        // s15b: one "[ct cut]" line per re-anchoring cut (written below, once the size is known)
+        static unsigned long long cutDoneFrame = ~0ull;  // s15c: the second run of the hook in a frame does not ask again
+        static const char* cutWhy = nullptr;
+        static unsigned long long cutFrame = 0;
+        static double cutBefore = 0.0;
+        if (why && !cutWhy && !(cutDoneFrame != ~0ull && g_gameFrames - cutDoneFrame <= 1)) {
+            cutWhy = why;
+            cutFrame = g_gameFrames;
+            cutBefore = g_gameFrame.unitsPerMetre;
+        }
         {
             double lo[3], hi[3];
             unsigned seq = 0;
@@ -6455,6 +6894,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 }
                 if (other) {
                     an.course = an.probe;
+                    warpHave = false;  // s15c: a new course
                     double toad[3];
                     if (toad_point(toad)) {  // session 8h: the course starts centred on Captain Toad
                         default_size("a new course");  // session 8i
@@ -6467,6 +6907,10 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 } else {
                     an.course.add(an.probe.lo, an.probe.hi);
                     say("is the one seen before, staying", &an.course);
+                }
+                {  // s15c
+                    uint32_t actor = 0;
+                    if (!ct_toad_ids(&knownKit, &actor)) knownKit = 0;
                 }
             } else if (an.probeForced) {
                 // a view without a course in it (a menu): where its camera looks
@@ -6485,6 +6929,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             static double openSize = 0.0;  // session 8j: the size the close-up ended with
             float tp[4][3];
             bool now = false;
+            bool byIris = false;  // s15c: the game set a start wipe's hole: a real course opening
             double headPt[3] = {0, 0, 0};
             static unsigned long long irisSeen = 0, irisDone = 0;  // session 8n
             static double irisCam[3] = {0, 0, 0};
@@ -6497,7 +6942,7 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                 }
                 double moved = 0;
                 for (int k = 0; k < 3; ++k) moved += (cam[k] - irisCam[k]) * (cam[k] - irisCam[k]);
-                if (std::sqrt(moved) < 50.0) now = true;
+                if (std::sqrt(moved) < 50.0) now = true, byIris = true;
                 else irisDone = id;
             } else if (g_startOnToad && ct_toad_positions(tp, 4) >= 1) {  // session 8n: the 8i close-up test, back on (1-1)
                 headPt[0] = tp[0][0];
@@ -6510,6 +6955,28 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
                     dc += (cam[k] - headPt[k]) * (cam[k] - headPt[k]);
                 }
                 now = std::sqrt(dt) < 150.0 && std::sqrt(dc) < 1200.0 && std::isfinite(dt + dc);
+            }
+            {   // s15c: CT_VR_STAR_CLOSEUP. A close-up without a start wipe, in a course that was already found (no pause or first view
+                // since) and that was not already in a close-up, is a cut inside the course: the star pickup. A course's own opening
+                // comes with the start wipe, or before the course is found.
+                static unsigned long long closeLast = 0, refusedLast = 0;
+                uint32_t kit = 0, actor = 0;
+                if (now && !byIris && knownKit && !(closeLast && g_gameFrames - closeLast <= 30) && ct_toad_ids(&kit, &actor) && kit == knownKit) {
+                    static int starLines = 0;
+                    if (!g_starClose.load(std::memory_order_relaxed)) {
+                        if ((!refusedLast || g_gameFrames - refusedLast > 30) && starLines < 200) {
+                            ++starLines;
+                            vr_logf("[ct starclose] refused (CT_VR_STAR_CLOSEUP=0): a close-up at a cut inside the course, Toad (%.0f, %.0f, %.0f); "
+                                    "size and follow continue", headPt[0], headPt[1], headPt[2]);
+                        }
+                        refusedLast = g_gameFrames;
+                        now = false;
+                    } else if (!opening && starLines < 200) {
+                        ++starLines;
+                        vr_logf("[ct starclose] taken: a close-up at a cut inside the course, Toad (%.0f, %.0f, %.0f)", headPt[0], headPt[1], headPt[2]);
+                    }
+                }
+                if (now) closeLast = g_gameFrames;
             }
             if (now && !opening) {
                 default_size("the course's opening");
@@ -6557,6 +7024,57 @@ int ct_xr_drive_camera(float* view, float pivot, float* lens, unsigned camera) {
             // session 8k: and at the HUD panel's distance during the close-up
             g_gameFrame.table[2] = -(g_layout.table[0] * g_reach.load() * (1.0 - lift) + (g_layout.hud[0] + 0.05) * lift) + g_panZ.load() * (1.0 - lift);  // s13l: + the grab's pan
             g_gameFrame.table[0] = g_panX.load() * (1.0 - lift);  // s13l
+        }
+        {   // s15b: CT_VR_CUT_SYNC: a size the block above changed is used by this frame's View too (it was one frame late)
+            const double want = g_unitsPerMetre.load();
+            const bool differs = std::fabs(g_gameFrame.unitsPerMetre - want) > 0.5;
+            const char* no = !g_cutSync.load() ? "not synced (CT_VR_CUT_SYNC=0)" : g_fpOn.load() ? "not synced (first person)"
+                             : g_cartOn.load() ? "not synced (cart camera)" : g_truth.load() > 0 ? "not synced (F6 capture)" : nullptr;
+            if (differs && !no) g_gameFrame.unitsPerMetre = want;
+            if (cutWhy && (differs || g_gameFrames - cutFrame >= 2)) {
+                static int cutLines = 0;
+                if (cutLines < 200) {
+                    ++cutLines;
+                    vr_logf("[ct cut] %s: size before %.0f, after %.0f game units to a metre, %s", cutWhy, cutBefore, want,
+                            !differs ? "unchanged, nothing to sync" : no ? no : "synced");
+                }
+                cutWhy = nullptr;
+                cutDoneFrame = g_gameFrames;  // s15c
+            }
+        }
+        // s15c: CT_VR_WARP_SNAP: a pipe moves Toad across the course in one frame; follow would drag the anchor after him for seconds.
+        // Once a game frame: compared with a reading at most 6 frames old, of the same course and player. Size, pan and height offset stay.
+        {
+            static unsigned long long warpTried = ~0ull, warpSeen = 0;
+            static double warpPt[3];
+            static uint32_t warpKit = 0, warpActor = 0;
+            if (g_warpSnap && g_gameFrames != warpTried) {
+                warpTried = g_gameFrames;
+                double toad[3];
+                uint32_t kit = 0, actor = 0;
+                if (ct_toad_scene_active() && ct_toad_ids(&kit, &actor) && toad_point(toad)) {
+                    if (warpHave && kit == warpKit && actor == warpActor && g_gameFrames - warpSeen <= 6 && an.set && !openingNow && !snappedNow &&
+                        !g_anchorReset.load(std::memory_order_relaxed)) {
+                        double d = 0;
+                        for (int k = 0; k < 3; ++k) d += (toad[k] - warpPt[k]) * (toad[k] - warpPt[k]);
+                        d = std::sqrt(d);
+                        if (d > g_warpUnits) {
+                            static int warpLines = 0;
+                            if (warpLines < 200) {
+                                ++warpLines;
+                                vr_logf("[ct warp] Toad (%.0f, %.0f, %.0f) -> (%.0f, %.0f, %.0f), %.0f units; anchor (%.0f, %.0f, %.0f) -> (%.0f, %.0f, %.0f); "
+                                        "follow %s; first person %s", warpPt[0], warpPt[1], warpPt[2], toad[0], toad[1], toad[2], d, an.p[0], an.p[1], an.p[2],
+                                        toad[0], toad[1], toad[2], g_followOn.load() ? "on" : "off", g_fpOn.load() ? "on" : "off");
+                            }
+                            std::memcpy(an.p, toad, sizeof toad);
+                            an.gliding = false;
+                        }
+                    }
+                    std::memcpy(warpPt, toad, sizeof toad);
+                    warpKit = kit, warpActor = actor, warpSeen = g_gameFrames;
+                    warpHave = true;
+                }
+            }
         }
         if (an.gliding) {
             const double u = double(g_gameFrames - an.glideStart) / 60.0;
@@ -7325,11 +7843,24 @@ void ct_xr_pad(uint32_t* buttons, float* rx, float* ry) {
     }
     {  // s11n: L2 (kZL 0x80) toggles first person (rising edge); the game does not see it while a course is shown
         static bool was = false;
+        const bool zlRaw = (*buttons & 0x80u) != 0;  // s15b: before it is hidden from the game
+        static const char* toggled = nullptr;        // s15b: a press that toggled, until its release
+        static std::chrono::steady_clock::time_point toggledAt;
+        if (toggled && !zlRaw) {
+            vr_logf("[ct fp] L2 press that turned first person %s released: held %.3f s, Frame trigger peak %.2f (0 = not the Frame's trigger)", toggled,
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - toggledAt).count(), double(g_ltPeak.exchange(0.0f)));
+            toggled = nullptr;
+        }
         if (g_fpAllowed && g_showingCourse.load()) {
             const bool zl = (*buttons & 0x80u) != 0;
             if (zl && !was) {
+                const bool before = g_fpOn.load();
                 if (g_fpOn.load()) fp_leave("L2 pressed");
                 else fp_enter();
+                if (g_fpOn.load() != before) {
+                    toggled = before ? "OFF" : "ON";
+                    toggledAt = std::chrono::steady_clock::now();
+                }
             }
             was = zl;
             *buttons &= ~0x80u;

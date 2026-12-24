@@ -1,0 +1,11 @@
+{
+  "name": "Treasure Tracker VR",
+  "version": "0.9",
+  "game": "Captain Toad: Treasure Tracker",
+  "exe": "data\\runtime\\wwhd.exe",
+  "diskSpaceGB": 3,
+  "links": {
+    "project": "https://github.com/CorrieDivitt/CaptainToadRecompVR",
+    "issues": "https://github.com/CorrieDivitt/CaptainToadRecompVR/issues"
+  }
+}

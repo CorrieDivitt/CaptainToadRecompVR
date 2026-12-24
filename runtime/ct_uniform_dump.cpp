@@ -17,7 +17,7 @@
 // Session 6: with CT_DUMP_UNIFORMS set, F7 (the 120-frame burst, ct_xr_host.cpp) also starts a capture of
 // all its frames (no record or time limit) with marker records (byte count 0): kind 0xFF, address = the
 // burst's frame number (as in trace-N.txt and the pictures); kind 0xFE, address = plan B eye + 1 (0 none,
-// 1 left, 2 right) whenever the eye being drawn changes. Analyser: F:\TTT\tools\s6\dumpframes.py.
+// 1 left, 2 right) whenever the eye being drawn changes. Analyser: tools\s6\dumpframes.py (not part of the source).
 // Built only into the full reference runtime (CT_EXTRA_SOURCES); draw.cpp calls it through a weak
 // declaration, so builds without this file are unchanged.
 #include "runtime.h"

@@ -49,3 +49,41 @@ No Nintendo game assets or generated game code are included in this repository.
 - Scan-buffer/ring calculations were checked against the reference and Cemu's `GX2_shader_legacy.cpp`; display-list write status was checked against Cemu's `GX2_Command.cpp`. HiZ enable's signature was checked against devkitPro/wut `include/gx2/surface.h`; no wut source was incorporated.
 - The build reuses the reference's Cemu-derived surface calculator, AddrLib, texture-register helpers and GX2 state setters from the separate checkout. Their MPL-2.0 notices remain there. It also uses vendored fmt headers (MIT), with their license in the reference checkout.
 - `runtime/vulkan_device.cpp` implements the project's device bootstrap and synthetic GPU transfer test. These operations do not include game assets or shaders.
+
+## Everything shipped in the release package (tools/release_vr)
+
+The package holds no Nintendo files and no game code. Licence texts are in its `licences/` folder. The source of the
+MPL-2.0 parts is in the `-source.zip` published with it (see `SOURCE.txt`).
+
+In the program (the runtime built into the player's `wwhd.exe`, and the DLLs next to it):
+
+| Component | Version | Licence |
+|---|---|---|
+| ZeldaWWHDRecomp runtime and recompiler, with this project's changes | 59aa6dd | MPL-2.0 |
+| This project's runtime (`runtime/`) and tools | | MPL-2.0 |
+| Cemu: GPU address library, shader decompiler and related parts | as vendored upstream | MPL-2.0; AMD address library notices in the files |
+| Boost container headers (used by the Cemu parts) | as vendored upstream | BSL-1.0 |
+| SDL3 (with hidapi, taken under its BSD terms, and yuv2rgb) | 3.4.18 | zlib, BSD-3-Clause |
+| OpenXR loader (Khronos), with jsoncpp | 1.1.63 | Apache-2.0 OR MIT; jsoncpp public domain / MIT |
+| glslang | 16.0.0 | BSD-3-Clause, BSD-2-Clause, MIT, Apache-2.0; the generated parser GPL-3.0 with the Bison exception |
+| zlib | 1.3.1 | zlib |
+| LZ4 (library only) | 1.10.0 | BSD-2-Clause |
+| Zstandard | 1.5.7 | BSD-3-Clause |
+| fmt, Dear ImGui (with its built-in font and stb parts), ImGuizmo | as vendored upstream | MIT |
+| xxHash | as vendored upstream | BSD-2-Clause |
+| stb_image | as vendored upstream and in `runtime/ct_stb_image.h` | MIT or public domain |
+| Vulkan headers (declarations only) | 1.4.363 | Apache-2.0 OR MIT |
+| LLVM libc++, libunwind, compiler-rt | 23 | Apache-2.0 with LLVM exceptions |
+| mingw-w64 C runtime and winpthreads | llvm-mingw 20261202 | see `licences/mingw-w64` |
+
+Tools in the package (they run on the player's PC to build the program):
+
+| Component | Version | Licence |
+|---|---|---|
+| llvm-mingw: clang, lld, llvm-ar, Windows headers and libraries (no busybox, no make) | 20261202 | Apache-2.0 with LLVM exceptions; mingw-w64 licences; llvm-mingw's own wrapper program (ISC, see `licences/llvm-mingw`) |
+| Python, embeddable package (with OpenSSL, libffi, zstd and others listed in its LICENSE.txt) | 3.14.8 | PSF-2.0 and the licences listed there |
+
+Launcher:
+
+- Parts adapted from the launcher of the Sky Odyssey beta (MIT) and from ps2-native-recomp (MIT): `launcher/NOTICES.md`.
+- `launcher/engine/wua.py` reads Cemu's archive format as described by ZArchive (https://github.com/Exzap/ZArchive, MIT-0).

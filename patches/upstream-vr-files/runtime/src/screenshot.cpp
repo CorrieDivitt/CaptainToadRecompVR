@@ -173,11 +173,11 @@ void worker() {
     }
 }
 
-// a file name not in use: WindWakerHD_YYYY-MM-DD_HH-MM-SS[_n]
+// a file name not in use: TreasureTrackerVR_YYYY-MM-DD_HH-MM-SS[_n]
 std::string reserve_base() {
     char stamp[64];
     time_t t = time(nullptr);
-    strftime(stamp, sizeof stamp, "WindWakerHD_%Y-%m-%d_%H-%M-%S", localtime(&t));
+    strftime(stamp, sizeof stamp, "TreasureTrackerVR_%Y-%m-%d_%H-%M-%S", localtime(&t));
     const std::string d = dir() + "/";
     std::error_code ec;
     std::filesystem::create_directories(d, ec);

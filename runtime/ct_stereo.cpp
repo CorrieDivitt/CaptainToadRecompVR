@@ -74,6 +74,15 @@ unsigned g_seenRun = 0;  // session 7h: frames running in which the camera was s
 std::atomic<bool> g_pausedNow{false};
 bool g_pauseLatched = false;
 double g_pauseCentre[3]{}, g_pauseFacing[3]{};
+// s15b: CT_VR_GONE_FRAMES (1..5, default 2; 5 = as before): frames without the course camera until frames are no longer placed in the
+// room. Always 5 while the game is paused (its pause menu, or our VR menu).
+const int g_goneEnv = [] {
+    const char* e = std::getenv("CT_VR_GONE_FRAMES");
+    const int v = e && *e ? std::atoi(e) : 2;
+    return v < 1 ? 1 : v > 5 ? 5 : v;
+}();
+std::atomic<int> g_goneFrames{g_goneEnv};
+std::atomic<bool> g_menuOpen{false};
 bool g_loggedCamera = false;
 uint64_t g_cameraId = 0;
 // The headset's eyes for the frame being drawn (ct_stereo_set_eyes) and the matrices made from them for
@@ -547,14 +556,16 @@ Snapshot snapshot() {
     // session 7i: a plan B eye counts again: the pause stays in the room (the owner's choice)
     const uint64_t seen = std::max<uint64_t>(g_cameraSeen, g_planbSeen.load(std::memory_order_relaxed));
     // session 7h: once gone, back only after 10 frames running with the camera (the exit draws a few stray ones)
-    const bool gone = g_camera.valid && (g_cameraGone ? g_seenRun < 10 : g_frameNo > seen + 5);
+    const int goneAfter = g_pausedNow.load(std::memory_order_relaxed) || g_menuOpen.load(std::memory_order_relaxed)
+                              ? 5 : g_goneFrames.load(std::memory_order_relaxed);  // s15b
+    const bool gone = g_camera.valid && (g_cameraGone ? g_seenRun < 10 : g_frameNo > seen + uint64_t(goneAfter));
     if (gone != g_cameraGone) {
         g_cameraGone = gone;
         static int told = 0;
         if (told < 20) {
             ++told;
-            LOG("[ct stereo] %s", gone ? "no course camera for 5 frames: frames are no longer placed in the room (layouts drawn as the game draws them)"
-                                       : "the course camera is seen again (10 frames running)");
+            if (gone) LOG("[ct stereo] no course camera for %d frames: frames are no longer placed in the room (layouts drawn as the game draws them)", goneAfter);
+            else LOG("[ct stereo] the course camera is seen again (10 frames running)");
         }
     }
     if (gone) return s;
@@ -759,6 +770,10 @@ void ct_stereo_set_eyes(const CtVrFrame* frame) {
 
 unsigned ct_stereo_take_tracked() { return g_tracked.exchange(0); }
 void ct_stereo_set_paused(bool paused) { g_pausedNow.store(paused, std::memory_order_relaxed); }  // session 7i (game thread)
+// s15b: ct_xr_host.cpp (our VR menu, the R3 comparison, the start log)
+void ct_stereo_set_menu_open(bool open) { g_menuOpen.store(open, std::memory_order_relaxed); }
+void ct_stereo_gone_new(bool on) { g_goneFrames.store(on ? (g_goneEnv < 5 ? g_goneEnv : 2) : 5); }
+int ct_stereo_gone_frames() { return g_goneFrames.load(); }
 
 void ct_stereo_set_lookup(CtVrLookup lookup) {
     std::lock_guard<std::mutex> lock(g_mutex);
