@@ -1526,7 +1526,28 @@ HLE(gx2, GX2GetSwapStatus) {
     if (arg(c, 3)) st64(arg(c, 3), timebase::guest_now());
 }
 HLE(gx2, GX2SetSwapInterval) { g_swap_interval = std::max<uint32>(arg(c, 0), 1); }
+// Captain Toad VR s16b, diagnostic, off unless CT_DIAG_LOCKWAIT is set: how GX2WaitForVsync returned
+static void ct_diag_vsync(bool late, std::chrono::steady_clock::time_point t0) {
+    static const bool on = getenv("CT_DIAG_LOCKWAIT") != nullptr;
+    if (!on) return;
+    static std::mutex m;
+    static unsigned n[2], quick[2];
+    static double ms[2];
+    static auto last = t0;
+    const auto now = std::chrono::steady_clock::now();
+    const double d = std::chrono::duration<double, std::milli>(now - t0).count();
+    std::lock_guard<std::mutex> lk(m);
+    n[late]++; ms[late] += d; quick[late] += d < 0.1;
+    const double s = std::chrono::duration<double>(now - last).count();
+    if (s < 1) return;
+    LOG("[ct diag vsync] per second: late-picture return %.1f (%.1f under 0.1 ms; %.1f ms in all), slept to the vsync %.1f (%.1f ms in all)",
+        n[1] / s, quick[1] / s, ms[1] / s, n[0] / s, ms[0] / s);
+    n[0] = n[1] = quick[0] = quick[1] = 0; ms[0] = ms[1] = 0; last = now;
+}
+// Captain Toad VR s16c: guest threads waiting in OSFastMutex_Lock (ct/runtime/fast_mutex.cpp; absent in other builds)
+__attribute__((weak)) int ct_fast_mutex_waiters();
 HLE(gx2, GX2WaitForVsync) {
+    const auto ctDiagStart = std::chrono::steady_clock::now();  // s16b
     if(uncapped_benchmark()) {
         BlockingScope b;
         // The queue fence follows earlier swaps, whose presentation path waits
@@ -1580,7 +1601,15 @@ HLE(gx2, GX2WaitForVsync) {
     }();
     const uint64_t granule = vsync_granule();
     const auto deadline = tick_time((vsync_index() / granule + 1) * granule);  // the next (virtual) vsync
-    if (wait_for_late_flip(deadline)) return;
+    if (wait_for_late_flip(deadline)) {
+        // s16c: with slow presents the game comes here late every time and takes its draw lock again at once, so a
+        // thread waiting for that lock never got it (the white screen). Give the core up for 1 ms, only then.
+        static const bool yieldOn = [] { const char* e = getenv("CT_LATE_VSYNC_YIELD"); return !e || !*e || atoi(e) != 0; }();
+        if (yieldOn && ct_fast_mutex_waiters && ct_fast_mutex_waiters() > 0)
+            threads::park_sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+        ct_diag_vsync(true, ctDiagStart);
+        return;
+    }
 #ifdef WWHD_HAS_VULKAN
     static const bool readyFlipPark = [] {
         const char* value = getenv("WWHD_VK_READY_FLIP_PARK");
@@ -1591,6 +1620,7 @@ HLE(gx2, GX2WaitForVsync) {
 #else
     threads::park_sleep_until(deadline, preciseSleep);
 #endif
+    ct_diag_vsync(false, ctDiagStart);  // s16b
     std::lock_guard<std::mutex> lk(g_flip_mutex);
     update_flips();
     static uint64_t calls = 0;

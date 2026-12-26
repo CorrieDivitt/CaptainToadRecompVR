@@ -1797,11 +1797,24 @@ static void make_swapchain(Screen &s) {
     }
   if (&s == &R.tv) set_present_modes_offered(offered);
   const int wanted = effective_present_mode();
-  const int chosen = offered >> wanted & 1 ? wanted : kPresentFifo;
+  int chosen = offered >> wanted & 1 ? wanted : kPresentFifo;
+  // Captain Toad VR s16c: a fifo present waits for the screen, and these windows are presented one after the
+  // other on the render thread, so they can hold the game up. Mailbox instead where offered: both windows in VR,
+  // the GamePad window when flat. CT_DESKTOP_NOBLOCK=0: as before. The saved setting is not changed.
+  static const bool noBlock = [] { const char* e = getenv("CT_DESKTOP_NOBLOCK"); return !e || !*e || atoi(e) != 0; }();
+  static const bool vrOn = [] { const char* e = getenv("CT_VR"); return e && e[0] == '1'; }();
+  const bool unblocked = noBlock && chosen == kPresentFifo && (offered >> kPresentMailbox & 1) && (vrOn || &s == &R.drc);
+  if (unblocked) {
+    chosen = kPresentMailbox;
+    // (mailbox needs a third image, or getting the next one waits for the screen again)
+    ci.minImageCount = std::max(ci.minImageCount, 3u);
+    if (caps.maxImageCount) ci.minImageCount = std::min(ci.minImageCount, caps.maxImageCount);
+  }
   ci.presentMode = kModes[chosen];
   if (chosen != s.presentMode || wanted != s.presentWanted)
-    LOG("[vulkan] %s present mode %s (available: %s)%s", &s == &R.tv ? "TV" : "GamePad", present_mode_name(chosen),
-        offeredNames.c_str(), chosen != wanted ? " - the requested mode is not offered" : "");
+    LOG("[vulkan] %s present mode %s (available: %s)%s%s", &s == &R.tv ? "TV" : "GamePad", present_mode_name(chosen),
+        offeredNames.c_str(), !(offered >> wanted & 1) ? " - the requested mode is not offered" : "",
+        unblocked ? " - instead of fifo, so this window cannot hold the game up (CT_DESKTOP_NOBLOCK=0: fifo)" : "");
   s.presentMode = chosen;
   s.presentWanted = wanted;
   // frame interpolation caps 120/240 fps to the display's refresh rate only when presenting waits
@@ -2401,6 +2414,25 @@ static void register_observed_present(Screen &s, uint32_t observedPresentId, uin
   pendingObservedPresents.emplace(observedPresentId, ObservedPresent{s.swapchainGeneration, frame});
   present_observer::google_present(s.swapchainGeneration, observedPresentId, frame);
 }
+// Captain Toad VR s16a, diagnostic, off unless CT_DIAG_PRESENT_DELAY_MS is set: each desktop present takes
+// n ms longer, inside the queue lock like a slow vsync wait; 0 = only the once-a-second count line.
+static void ct_diag_present_delay(bool tv) {
+  static const int ms = [] { const char* e = getenv("CT_DIAG_PRESENT_DELAY_MS"); return e && *e ? std::clamp(atoi(e), 0, 1000) : -1; }();
+  if (ms < 0) return;
+  using clock = std::chrono::steady_clock;
+  static const auto start = clock::now();  // (render thread only)
+  static auto last = start;
+  static unsigned tvCount = 0, drcCount = 0;
+  ++(tv ? tvCount : drcCount);
+  const auto now = clock::now();
+  if (now - last >= std::chrono::seconds(1)) {
+    const double s = std::chrono::duration<double>(now - last).count();
+    LOG("[ct diag present] t=%.1f s, delay %d ms per present: TV %.1f/s, GamePad %.1f/s",
+        std::chrono::duration<double>(now - start).count(), ms, tvCount / s, drcCount / s);
+    last = now; tvCount = drcCount = 0;
+  }
+  if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+}
 static VkResult queue_present(Screen &s, VkSwapchainKHR swapchain, uint32_t index, VkSemaphore wait,
                               const void* pNext, uint32_t observedPresentId, uint64_t frame, bool secondary,
                               bool registered = false) {
@@ -2432,6 +2464,7 @@ static VkResult queue_present(Screen &s, VkSwapchainKHR swapchain, uint32_t inde
       }
     }
     CtWdQueueLock queueLock("queue lock wait: vkQueuePresentKHR","vkQueuePresentKHR (queue lock held)");
+    ct_diag_present_delay(&s == &R.tv);  // s16a
     VkResult result=vkQueuePresentKHR(R.queue, &pi);
 #ifdef __ANDROID__
     if(secondary)result=secondary_present_result(result);

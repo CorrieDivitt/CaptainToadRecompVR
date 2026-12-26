@@ -1,5 +1,5 @@
-TREASURE TRACKER VR 0.9
-=======================
+TREASURE TRACKER VR 0.9.1
+=========================
 
 Play Captain Toad: Treasure Tracker (Wii U) in a PC VR headset.
 This is a test version. Things will go wrong; please report them.

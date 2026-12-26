@@ -20,3 +20,5 @@ and s14l changed that block's condition to `if((WIN32 OR (UNIX AND NOT APPLE)) A
 Added in session 14 (s14r): `runtime/src/gfx/vulkan/texpack.cpp` and `texpack.h` (texture replacement at upload time, CT_VR_TEXPACK), and the s14r hooks in
 `backend.h` (Surface::replacement, packKey), `surfaces.cpp` (upload_surface, destroy_surface_image, sampled_texture_view) and `backend.cpp` (texpack_frame in swap).
 The CMake glob `runtime/src/gfx/vulkan/*.cpp` picks texpack.cpp up (Windows and Linux ARM64).
+
+Added in session 15 (s15r): `cmake/windows/app.ico` and the ICON line in `app.rc.in` (the program icon).

@@ -58,6 +58,7 @@ foreach ($m in [regex]::Matches([IO.File]::ReadAllText((Join-Path $script:Dir 'w
 }
 $U = $script:Ui
 $win.Title = "$($script:App.name) $($script:App.version)"
+try { $win.Icon = [Windows.Media.Imaging.BitmapFrame]::Create((New-Object Uri((Join-Path $script:Dir 'icon.ico'))), 'None', 'OnLoad') } catch { }   # without it Windows shows a standard icon
 $U.BrandName.Text = $script:App.name
 $U.BrandVersion.Text = "   $($script:App.version)"
 $U.ArtNameText.Text = $script:App.name
@@ -530,6 +531,11 @@ function New-HelpReport {
     Show-When $U.ReportDone $true
     if (-not $script:Testing) { Start-Process explorer.exe -ArgumentList "/select,`"$zip`"" }
 }
+function Add-Shortcut {
+    $path = New-DesktopShortcut $script:P.Root $script:App.name ([Environment]::GetFolderPath('Desktop'))
+    Write-LLog "shortcut made: $path"
+    Show-Sheet 'Shortcut made' "`"$($script:App.name)`" is on your desktop and opens this launcher. If you move the game folder, make a new one." @(@{ Text = 'Close'; Primary = $true })
+}
 function Show-Uninstall {
     if (Test-GameRunning $script:P) { Show-Sheet 'Close the game first' 'The game is still running.' @(@{ Text = 'Close' }); return }
     if ($script:S.Job -eq 'build') { Show-Sheet 'The build is running' 'Stop the build first (Install tab).' @(@{ Text = 'Close' }); return }
@@ -546,7 +552,7 @@ function Invoke-DoUninstall([bool]$saves) {
     $script:S.Check = $null; $script:S.Game = ''
     Set-InstallState 'norom'; Update-Art
     if ($failed.Count) { Show-Sheet 'Not everything was deleted' ("Windows would not delete:`r`n" + ($failed -join "`r`n")) @(@{ Text = 'Close' }) }
-    else { Show-Sheet 'Deleted' 'The built game is gone. To remove the launcher as well, delete the game folder.' @(@{ Text = 'Close' }) }
+    else { Show-Sheet 'Deleted' 'The built game is gone. To remove the launcher as well, delete the game folder and the desktop shortcut if you made one.' @(@{ Text = 'Close' }) }
     [void][IO.Directory]::CreateDirectory($script:P.Logs)
     $script:LogFile = Join-Path $script:P.Logs 'launcher.log'
 }
@@ -573,6 +579,7 @@ $U.ModeVr.Add_Checked({ Invoke-Safe 'mode' { if (-not $script:S.Loading) { Set-L
 $U.ModeFlat.Add_Checked({ Invoke-Safe 'mode' { if (-not $script:S.Loading) { Set-LauncherState 'mode' 'flat'; Update-Play } } })
 $U.BtnReport.Add_Click({ Invoke-Safe 'report' { New-HelpReport } })
 $U.BtnOpenFolder.Add_Click({ Invoke-Safe 'open folder' { Start-Process explorer.exe -ArgumentList "`"$($script:P.Root)`"" } })
+foreach ($b in $U.BtnShortcut, $U.BtnShortcut2) { $b.Add_Click({ Invoke-Safe 'shortcut' { Add-Shortcut } }) }
 $U.BtnUninstall.Add_Click({ Invoke-Safe 'uninstall' { Show-Uninstall } })
 foreach ($pair in @(@('BtnProject', 'project'), @('BtnIssues', 'issues'))) {
     $url = [string]$script:App.links.($pair[1])

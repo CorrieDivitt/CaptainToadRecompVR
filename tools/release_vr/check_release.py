@@ -46,6 +46,11 @@ NOTICE_LINE = b'Copyright (c) 2026 Corrie' b'Divitt and Ultimate Sky Odyssey Rec
 PROJECT_URL = re.compile(rb'https://github\.com/Corrie' rb'Divitt/CaptainToadRecompVR(?:/issues)?(?![A-Za-z0-9_./-])')
 
 
+# our own icon (drawn for this project, files/icon.svg): these places, and only this very file
+OWN_ICON = re.compile(r'^(launcher/icon|(upstream|patches/upstream-vr-files)/cmake/windows/app)\.ico$')
+OWN_ICON_SHA = 'dbf37d7c1f870e96d0cd6b3ffc3d67c4aae93edd2464f3c47453d8e065414814'
+
+
 def personal_patterns(extra=()):
     words = {os.environ.get('USERNAME', ''), 'Corrie' 'Divitt'} - {''}
     parts = [r'(?<![A-Za-z])%s(?![A-Za-z])' % re.escape(w) for w in sorted(words)]
@@ -75,6 +80,8 @@ def file_hashes(folder):
 def check_entry(name, data, problems, personal, game, depth=0):
     for rx, why in BAD_NAMES:
         if PYTHON_OWN.search(name):     # type checker settings that are part of Python's standard library
+            continue
+        if why == 'picture or video' and OWN_ICON.search(name) and hashlib.sha256(data).hexdigest() == OWN_ICON_SHA:
             continue
         if rx.search(name):
             problems.append('%s: %s' % (name, why))

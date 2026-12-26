@@ -232,6 +232,7 @@
                       <TextBlock x:Name="DoneText" Style="{StaticResource P}" Margin="0,0,0,16" Text="Building is a one-time job. From now on just press Play."/>
                       <WrapPanel>
                         <Button x:Name="BtnGoPlay" Style="{StaticResource Primary}" Content="Go to Play" Margin="0,0,12,8"/>
+                        <Button x:Name="BtnShortcut" Style="{StaticResource Alt}" Content="Make a desktop shortcut" Margin="0,0,12,8"/>
                         <Button x:Name="BtnRebuild" Style="{StaticResource Alt}" Content="Build again" Margin="0,0,0,8"/>
                       </WrapPanel>
                     </StackPanel>
@@ -286,7 +287,8 @@
                   <StackPanel Margin="44,38,44,24">
                     <TextBlock Style="{StaticResource H2}" Text="Your game folder"/>
                     <TextBlock Style="{StaticResource P}" Text="The built game, your saves, settings and logs are all in one folder."/>
-                    <Button x:Name="BtnOpenFolder" Style="{StaticResource Alt}" Content="Open the game folder" HorizontalAlignment="Left" Margin="0,14,0,30"/>
+                    <Button x:Name="BtnOpenFolder" Style="{StaticResource Alt}" Content="Open the game folder" HorizontalAlignment="Left" Margin="0,14,0,10"/>
+                    <Button x:Name="BtnShortcut2" Style="{StaticResource Alt}" Content="Make a desktop shortcut" HorizontalAlignment="Left" Margin="0,0,0,30"/>
                     <TextBlock Style="{StaticResource H2}" Text="Uninstall"/>
                     <TextBlock Style="{StaticResource P}" Text="Deletes the built game. Your own copy stays, and so do your saves unless you choose otherwise. You see a list first."/>
                     <Button x:Name="BtnUninstall" Style="{StaticResource Alt}" Content="Uninstall..." HorizontalAlignment="Left" Margin="0,14,0,0"/>

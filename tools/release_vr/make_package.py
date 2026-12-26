@@ -15,7 +15,7 @@ import check_release
 
 START = 'Start Treasure Tracker VR.cmd'     # ct/launcher -> the top of the zip
 LAUNCHER = ['app.json', 'check_rom.ps1', 'core.ps1', 'get_art.ps1', 'install.ps1', 'launcher.ps1', 'window.xaml',
-            'NOTICES.md', 'engine/install.py', 'engine/romcheck.py', 'engine/wua.py']
+            'NOTICES.md', 'icon.ico', 'engine/install.py', 'engine/romcheck.py', 'engine/wua.py']
 # in ct/launcher but not for the tester: stand-ins used without a kit, tests, notes for developers
 NOT_SHIPPED = ['install_sim.ps1', 'check_rom_basic.ps1', 'selftest.ps1', 'engine/selftest_engine.py', 'KIT.md',
                '.gitattributes']

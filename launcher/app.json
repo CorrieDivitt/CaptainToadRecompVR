@@ -1,6 +1,6 @@
 {
   "name": "Treasure Tracker VR",
-  "version": "0.9",
+  "version": "0.9.1",
   "game": "Captain Toad: Treasure Tracker",
   "exe": "data\\runtime\\wwhd.exe",
   "diskSpaceGB": 3,

@@ -444,6 +444,18 @@ function Remove-Tree([string]$path) {   # a link or junction is removed itself, 
         [IO.File]::Delete($path)
     }
 }
+# A shortcut to the start file, with our icon (a .cmd file cannot have one). $root holds the start file; the icon is next to this script.
+function New-DesktopShortcut([string]$root, [string]$name, [string]$desktop) {
+    $start = @(Get-ChildItem -LiteralPath $root -File -Filter 'Start *.cmd')[0]
+    if (-not $start) { throw 'The start file is not in the game folder.' }
+    $path = Join-Path $desktop "$name.lnk"
+    $lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+    $lnk.TargetPath = $start.FullName
+    $lnk.WorkingDirectory = $root
+    $lnk.IconLocation = (Join-Path $PSScriptRoot 'icon.ico') + ',0'
+    $lnk.Save()
+    $path
+}
 function Invoke-Uninstall($paths, [bool]$saves) {
     if ([IO.Path]::GetPathRoot($paths.Root).TrimEnd('\') -eq $paths.Root.TrimEnd('\')) { throw 'The launcher will not delete from the top of a drive.' }
     $failed = @()

@@ -242,7 +242,11 @@ Check 'a change writes that key only' ($ini.ct_vr_fp_turn -eq 'toad' -and $ini.c
 $env:TT_SIM_SPEED = ''
 
 Write-Host 'files'
-$bad = @(Get-ChildItem -LiteralPath $here -File -Force -Recurse | Where-Object { [IO.File]::ReadAllText($_.FullName) -match '[^\x00-\x7F]|(?<!\r)\n' })
+$bad = @(Get-ChildItem -LiteralPath $here -File -Force -Recurse | Where-Object { $_.Extension -ne '.ico' -and [IO.File]::ReadAllText($_.FullName) -match '[^\x00-\x7F]|(?<!\r)\n' })
+$sc = New-DesktopShortcut $here $app.name $base
+$lnk = (New-Object -ComObject WScript.Shell).CreateShortcut($sc)
+Check 'desktop shortcut: start file, folder, icon' ((Test-Path -LiteralPath $lnk.TargetPath) -and $lnk.WorkingDirectory -eq $here -and $lnk.IconLocation -like '*icon.ico,0')
+Check 'window has the icon' ($null -ne $win.Icon)
 Check 'all files plain ASCII with CRLF' (-not $bad.Count)
 $named = @(Get-ChildItem -LiteralPath $here -File -Force -Recurse | Where-Object { $_.Name -ne 'app.json' -and [IO.File]::ReadAllText($_.FullName).Contains($app.name) })
 Check 'product name only in app.json' (-not $named.Count)

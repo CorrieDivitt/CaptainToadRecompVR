@@ -2,7 +2,7 @@
 
 Play *Captain Toad: Treasure Tracker* (Wii U) in a PC VR headset: look around the levels as small worlds in front of you, or go down to first person. It is a fork of [CaptainToadRecomp](https://github.com/rhemfur/CaptainToadRecomp) by rhemfur, which runs the game as a native program, with a VR mode, a launcher and controls for VR controllers added.
 
-**Version 0.9 is a test version.** Things will go wrong; reports help.
+**This is a test version.** Things will go wrong; reports help.
 
 **There are no game files here.** You need your own copy of the game. The launcher translates it and builds the program on your own PC.
 
@@ -15,7 +15,7 @@ Play *Captain Toad: Treasure Tracker* (Wii U) in a PC VR headset: look around th
 
 ## Install and play
 
-1. Download `TreasureTrackerVR-0.9.zip` from the [Releases page](../../releases) and unzip the whole file into a folder with a short path, for example `C:\Games`. Not a OneDrive folder.
+1. Download `TreasureTrackerVR-0.9.1.zip` from the [Releases page](../../releases) and unzip the whole file into a folder with a short path, for example `C:\Games`. Not a OneDrive folder.
 2. Double-click `Start Treasure Tracker VR.cmd`.
 3. On the Install tab, choose your copy of the game. The build takes a few minutes and needs no internet connection.
 4. Start your headset software, then press Play.

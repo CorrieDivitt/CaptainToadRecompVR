@@ -4,7 +4,7 @@ Parts of the program in this package are under the Mozilla Public License 2.0
 (ZeldaWWHDRecomp, the code taken from Cemu, and this project's own runtime and
 tools). Their source code, exactly as built, is in
 
-    TreasureTrackerVR-0.9-source.zip
+    TreasureTrackerVR-0.9.1-source.zip
 
 offered on the same page as this package, at no charge. If you cannot find it
 there, ask the person or the page you got the package from. The licence text is
